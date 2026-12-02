@@ -477,7 +477,7 @@ func TestRoleAwareDispatchAndXPBTBatchDeterminism(t *testing.T) {
 	if err := coll.Put("single", Entry{Text: "alpha"}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if err := coll.PutBatch([]BatchEntry{{ID: "batched", Entry: Entry{Text: "beta"}}}); err != nil {
+	if err := coll.PutBatch([]BatchEntry{{ID: "batched", Text: "beta"}}); err != nil {
 		t.Fatalf("PutBatch: %v", err)
 	}
 	if _, err := coll.Search("gamma", 2); err != nil {

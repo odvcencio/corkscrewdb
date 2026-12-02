@@ -273,7 +273,7 @@ func (c *corkScrewDBClient) ResolveRebalance(ctx context.Context, in *ResolveReb
 }
 
 // CorkScrewDBServer is the server API for CorkScrewDB service.
-// All implementations must embed UnimplementedCorkScrewDBServer
+// All implementations should embed UnimplementedCorkScrewDBServer
 // for forward compatibility.
 type CorkScrewDBServer interface {
 	Info(context.Context, *InfoRequest) (*InfoResponse, error)
@@ -295,10 +295,9 @@ type CorkScrewDBServer interface {
 	FreezeRebalance(context.Context, *FreezeRebalanceRequest) (*Empty, error)
 	AbortRebalance(context.Context, *AbortRebalanceRequest) (*Empty, error)
 	ResolveRebalance(context.Context, *ResolveRebalanceRequest) (*ResolveRebalanceResponse, error)
-	mustEmbedUnimplementedCorkScrewDBServer()
 }
 
-// UnimplementedCorkScrewDBServer must be embedded to have
+// UnimplementedCorkScrewDBServer should be embedded to have
 // forward compatible implementations.
 //
 // NOTE: this should be embedded by value instead of pointer to avoid a nil
@@ -362,8 +361,7 @@ func (UnimplementedCorkScrewDBServer) AbortRebalance(context.Context, *AbortReba
 func (UnimplementedCorkScrewDBServer) ResolveRebalance(context.Context, *ResolveRebalanceRequest) (*ResolveRebalanceResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ResolveRebalance not implemented")
 }
-func (UnimplementedCorkScrewDBServer) mustEmbedUnimplementedCorkScrewDBServer() {}
-func (UnimplementedCorkScrewDBServer) testEmbeddedByValue()                     {}
+func (UnimplementedCorkScrewDBServer) testEmbeddedByValue() {}
 
 // UnsafeCorkScrewDBServer may be embedded to opt out of forward compatibility for this service.
 // Use of this interface is not recommended, as added methods to CorkScrewDBServer will
