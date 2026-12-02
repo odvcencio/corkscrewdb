@@ -33,6 +33,7 @@ message Empty {}
 message EmbeddingConfig {
   string id = 1;
   int32 dim = 2;
+  string backend_fingerprint = 3;
 }
 
 message CollectionInfo {

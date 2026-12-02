@@ -108,11 +108,12 @@ func (*Empty) Descriptor() ([]byte, []int) {
 }
 
 type EmbeddingConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Dim           int32                  `protobuf:"varint,2,opt,name=dim,proto3" json:"dim,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Id                 string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Dim                int32                  `protobuf:"varint,2,opt,name=dim,proto3" json:"dim,omitempty"`
+	BackendFingerprint string                 `protobuf:"bytes,3,opt,name=backend_fingerprint,json=backendFingerprint,proto3" json:"backend_fingerprint,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *EmbeddingConfig) Reset() {
@@ -157,6 +158,13 @@ func (x *EmbeddingConfig) GetDim() int32 {
 		return x.Dim
 	}
 	return 0
+}
+
+func (x *EmbeddingConfig) GetBackendFingerprint() string {
+	if x != nil {
+		return x.BackendFingerprint
+	}
+	return ""
 }
 
 type CollectionInfo struct {
@@ -2631,10 +2639,11 @@ var File_corkscrewdb_proto protoreflect.FileDescriptor
 const file_corkscrewdb_proto_rawDesc = "" +
 	"\n" +
 	"\x11corkscrewdb.proto\x12\x18corkscrewdb.transport.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\a\n" +
-	"\x05Empty\"3\n" +
+	"\x05Empty\"d\n" +
 	"\x0fEmbeddingConfig\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
-	"\x03dim\x18\x02 \x01(\x05R\x03dim\"A\n" +
+	"\x03dim\x18\x02 \x01(\x05R\x03dim\x12/\n" +
+	"\x13backend_fingerprint\x18\x03 \x01(\tR\x12backendFingerprint\"A\n" +
 	"\x0eCollectionInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\tbit_width\x18\x02 \x01(\x05R\bbitWidth\"_\n" +

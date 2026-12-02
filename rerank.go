@@ -54,6 +54,9 @@ type rerankContext interface {
 	rerankDim() int
 	rerankBitWidth() int
 	rerankSeed() int64
+	// rerankQuantizer returns a cached *turboquant.IPQuantizer matching the
+	// snapshot's (dim, bitWidth, seed), or nil if uncached.
+	rerankQuantizer() *turboquant.IPQuantizer
 	// rerankFloats derives raw float32 vectors for the given candidates. Returns
 	// (nil, err) on whole-batch failure; rerankExact falls back to quantized scores.
 	rerankFloats(cands []candidate) ([][]float32, error)
@@ -77,12 +80,14 @@ type liveRerankCtx struct {
 	bitWidth    int
 	seed        int64
 	rerankDepth int
+	quantizer   *turboquant.IPQuantizer
 }
 
-func (l *liveRerankCtx) rerankColdTier() coldTierMode { return l.coldTier }
-func (l *liveRerankCtx) rerankDim() int               { return l.dim }
-func (l *liveRerankCtx) rerankBitWidth() int          { return l.bitWidth }
-func (l *liveRerankCtx) rerankSeed() int64            { return l.seed }
+func (l *liveRerankCtx) rerankColdTier() coldTierMode            { return l.coldTier }
+func (l *liveRerankCtx) rerankDim() int                          { return l.dim }
+func (l *liveRerankCtx) rerankBitWidth() int                     { return l.bitWidth }
+func (l *liveRerankCtx) rerankSeed() int64                       { return l.seed }
+func (l *liveRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return l.quantizer }
 func (l *liveRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 	return coldFloatsCollection(l.c, cands)
 }
@@ -93,18 +98,20 @@ func (l *liveRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 // rerankExact without duplicating drift-check logic. The view history is a
 // point-in-time snapshot copy made in At() — no lock is needed to read it.
 type viewRerankCtx struct {
-	encoder  *encoder
-	coldTier coldTierMode
-	dim      int
-	bitWidth int
-	seed     int64
-	history  map[string][]Version // point-in-time snapshot; immutable after At()
+	encoder   *encoder
+	coldTier  coldTierMode
+	dim       int
+	bitWidth  int
+	seed      int64
+	quantizer *turboquant.IPQuantizer
+	history   map[string][]Version // point-in-time snapshot; immutable after At()
 }
 
-func (v *viewRerankCtx) rerankColdTier() coldTierMode { return v.coldTier }
-func (v *viewRerankCtx) rerankDim() int               { return v.dim }
-func (v *viewRerankCtx) rerankBitWidth() int          { return v.bitWidth }
-func (v *viewRerankCtx) rerankSeed() int64            { return v.seed }
+func (v *viewRerankCtx) rerankColdTier() coldTierMode            { return v.coldTier }
+func (v *viewRerankCtx) rerankDim() int                          { return v.dim }
+func (v *viewRerankCtx) rerankBitWidth() int                     { return v.bitWidth }
+func (v *viewRerankCtx) rerankSeed() int64                       { return v.seed }
+func (v *viewRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return v.quantizer }
 
 // rerankFloats for a view supports only coldRecompute (the view has no raw store).
 // coldRaw and coldNone fall through to an error, triggering §5.4 codes-only fallback.
@@ -116,7 +123,7 @@ func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 	for i, cand := range cands {
 		texts[i] = cand.text
 	}
-	encoded, err := v.encoder.EncodeBatch(texts)
+	encoded, err := v.encoder.EncodeDocuments(texts)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +154,7 @@ func coldFloatsCollection(c *Collection, cands []candidate) ([][]float32, error)
 		for i, cand := range cands {
 			texts[i] = cand.text
 		}
-		encoded, err := c.encoder.EncodeBatch(texts)
+		encoded, err := c.encoder.EncodeDocuments(texts)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +270,10 @@ func rerankExact(ctx rerankContext, cands []candidate, qvec []float32, k int) []
 		return cands
 	}
 
-	q := turboquant.NewIPWithSeed(ctx.rerankDim(), ctx.rerankBitWidth(), ctx.rerankSeed())
+	q := ctx.rerankQuantizer()
+	if q == nil {
+		q = turboquant.NewIPWithSeed(ctx.rerankDim(), ctx.rerankBitWidth(), ctx.rerankSeed())
+	}
 
 	// Score each candidate.
 	scores := make([]float32, len(cands))

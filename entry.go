@@ -2,6 +2,7 @@ package corkscrewdb
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"m31labs.dev/turboquant"
@@ -9,6 +10,15 @@ import (
 
 // Entry is the input payload for Put operations.
 type Entry struct {
+	Text     string
+	Vector   []float32
+	Metadata map[string]string
+	Sparse   *SparseVector
+}
+
+// BatchEntry pairs an entry ID with its payload for Collection.PutBatch.
+type BatchEntry struct {
+	ID       string
 	Text     string
 	Vector   []float32
 	Metadata map[string]string
@@ -85,22 +95,116 @@ func sortSearchResults(results []SearchResult) {
 	})
 }
 
-// FilterOption restricts search results by exact metadata match.
+type filterOp uint8
+
+const (
+	filterEq filterOp = iota
+	filterNeq
+	filterIn
+	filterPrefix
+	filterRange
+)
+
+// FilterOption restricts search results by metadata predicate.
 type FilterOption struct {
-	key   string
-	value string
+	op     filterOp
+	key    string
+	value  string
+	maxVal string
+	values []string
+	hasMin bool
+	hasMax bool
 }
 
-// Filter creates a metadata filter for search operations.
+// Filter creates an exact equality metadata filter (meta[key] == value).
 func Filter(key, value string) FilterOption {
-	return FilterOption{key: key, value: value}
+	return FilterOption{op: filterEq, key: key, value: value}
+}
+
+// FilterNotEqual restricts search results to entries where meta[key] != value.
+func FilterNotEqual(key, value string) FilterOption {
+	return FilterOption{op: filterNeq, key: key, value: value}
+}
+
+// FilterIn restricts search results to entries where meta[key] is one of values.
+func FilterIn(key string, values ...string) FilterOption {
+	cp := make([]string, len(values))
+	copy(cp, values)
+	return FilterOption{op: filterIn, key: key, values: cp}
+}
+
+// FilterPrefix restricts search results to entries where meta[key] starts with prefix.
+func FilterPrefix(key, prefix string) FilterOption {
+	return FilterOption{op: filterPrefix, key: key, value: prefix}
+}
+
+// FilterRange restricts search results to entries where meta[key] falls within
+// the inclusive lexicographic range [min, max]. An empty min or max leaves that
+// bound open.
+func FilterRange(key, min, max string) FilterOption {
+	return FilterOption{
+		op:     filterRange,
+		key:    key,
+		value:  min,
+		maxVal: max,
+		hasMin: min != "",
+		hasMax: max != "",
+	}
 }
 
 func (f FilterOption) matches(meta map[string]string) bool {
-	if meta == nil {
+	switch f.op {
+	case filterEq:
+		if meta == nil {
+			return false
+		}
+		return meta[f.key] == f.value
+	case filterNeq:
+		if meta == nil {
+			return true
+		}
+		return meta[f.key] != f.value
+	case filterIn:
+		if meta == nil {
+			return false
+		}
+		v, ok := meta[f.key]
+		if !ok {
+			return false
+		}
+		for _, cand := range f.values {
+			if v == cand {
+				return true
+			}
+		}
 		return false
+	case filterPrefix:
+		if meta == nil {
+			return false
+		}
+		v, ok := meta[f.key]
+		return ok && strings.HasPrefix(v, f.value)
+	case filterRange:
+		if meta == nil {
+			return false
+		}
+		v, ok := meta[f.key]
+		if !ok {
+			return false
+		}
+		if f.hasMin && v < f.value {
+			return false
+		}
+		if f.hasMax && v > f.maxVal {
+			return false
+		}
+		return true
+	default:
+		if meta == nil {
+			return false
+		}
+		return meta[f.key] == f.value
 	}
-	return meta[f.key] == f.value
 }
 
 type putVectorConfig struct {
@@ -207,9 +311,14 @@ type collectionConfig struct {
 	coldTier      coldTierMode
 	coldTierSet   bool
 	recomputeSet  bool // set by WithRecomputeRawFromText; survives later option application
-	rerankDepth   int
-	sparseEnabled bool
-	scorer        Scorer // optional injected scorer; flat path uses defaultScorer when nil
+	rerankDepth        int
+	sparseEnabled      bool
+	autoBM25           bool
+	autoGPUScorer      bool
+	matryoshkaEnabled  bool
+	matryoshkaSpec     turboquant.MatryoshkaSpec
+	matryoshkaShortMul int
+	scorer             Scorer // optional injected scorer; flat path uses defaultScorer when nil
 }
 
 // HNSWParams is the persisted HNSW configuration.
@@ -303,6 +412,32 @@ func WithRerank(depth int) CollectionOption {
 // WithSparse enables the sparse channel for this collection.
 func WithSparse() CollectionOption {
 	return collectionOptionFunc(func(cfg *collectionConfig) { cfg.sparseEnabled = true })
+}
+
+// WithAutoBM25 enables the per-collection native code-aware BM25F inverted index.
+// When enabled, SearchMulti with Text automatically fuses dense + BM25F channels
+// (without requiring manual SparseVector construction).
+func WithAutoBM25() CollectionOption {
+	return collectionOptionFunc(func(cfg *collectionConfig) { cfg.autoBM25 = true })
+}
+
+// WithAutoGPUScorer enables automatic CUDA GPU scorer acceleration on flat
+// collections when a CUDA-enabled build and GPU are available, transparently
+// falling back to the parallel CPU scorer when unavailable.
+func WithAutoGPUScorer() CollectionOption {
+	return collectionOptionFunc(func(cfg *collectionConfig) { cfg.autoGPUScorer = true })
+}
+
+// WithMatryoshkaPrefixFunnel enables turboquant's band-major MatryoshkaIPQuantizer
+// two-stage prefix funnel (B0 FastScan shortlist -> B1..Bm exact expansion) on
+// flat collections. shortlistFactor controls the Stage-1 overfetch multiplier
+// (<= 0 defaults to 6, with a floor of 64 candidates).
+func WithMatryoshkaPrefixFunnel(spec turboquant.MatryoshkaSpec, shortlistFactor int) CollectionOption {
+	return collectionOptionFunc(func(cfg *collectionConfig) {
+		cfg.matryoshkaEnabled = true
+		cfg.matryoshkaSpec = spec
+		cfg.matryoshkaShortMul = shortlistFactor
+	})
 }
 
 // ReQuantizeOption configures ReQuantize calls.

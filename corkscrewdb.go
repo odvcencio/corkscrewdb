@@ -23,11 +23,22 @@ const (
 	defaultWALMaxSize = 8 << 20
 )
 
+// WALSyncMode controls when WAL segments are fsynced to disk.
+type WALSyncMode = walpkg.SyncMode
+
+const (
+	// WALSyncEvery fsyncs after every WAL commit (default; strongest durability).
+	WALSyncEvery WALSyncMode = walpkg.SyncEvery
+	// WALSyncOnRotate fsyncs only on segment rotation and Close (higher write throughput).
+	WALSyncOnRotate WALSyncMode = walpkg.SyncOnRotate
+)
+
 type dbConfig struct {
 	provider       EmbeddingProvider
 	providerSet    bool
 	defaultBits    int
 	walSegmentSize int64
+	walSyncMode    WALSyncMode
 	peers          []string
 	shards         []ShardAssignment
 	token          string
@@ -59,6 +70,13 @@ func WithWALSegmentSize(size int64) Option {
 	})
 }
 
+// WithWALSyncMode configures when the WAL calls fsync (WALSyncEvery or WALSyncOnRotate).
+func WithWALSyncMode(mode WALSyncMode) Option {
+	return dbOptionFunc(func(cfg *dbConfig) {
+		cfg.walSyncMode = mode
+	})
+}
+
 // WithPeers records remote peer seed addresses for future federation/cluster use.
 func WithPeers(peers ...string) Option {
 	return dbOptionFunc(func(cfg *dbConfig) {
@@ -87,6 +105,7 @@ type DB struct {
 	encoder        *encoder
 	providerSet    bool // true iff WithProvider was explicitly passed to Open (M2)
 	walSegmentSize int64
+	walSyncMode    WALSyncMode
 	peers          []string
 	token          string
 	remote         remoteClient
@@ -156,6 +175,7 @@ type collectionMeta struct {
 	Dim           int         `json:"dim"`
 	RawStore      bool        `json:"raw_store"`
 	SparseEnabled bool        `json:"sparse_enabled"`
+	AutoBM25      bool        `json:"auto_bm25,omitempty"`
 	IndexType     string      `json:"index_type"` // "flat" | "hnsw"
 	HNSW          *HNSWParams `json:"hnsw,omitempty"`
 	ColdTier      string      `json:"cold_tier,omitempty"`    // "raw" | "none" | "recompute"; absent = v0.3.x compat
@@ -201,6 +221,7 @@ func Open(path string, opts ...Option) (*DB, error) {
 		encoder:        newEncoder(cfg.provider),
 		providerSet:    cfg.providerSet,
 		walSegmentSize: cfg.walSegmentSize,
+		walSyncMode:    cfg.walSyncMode,
 		peers:          append([]string(nil), manifestData.Peers...),
 		token:          cfg.token,
 		manifest:       manifestData,
@@ -315,11 +336,26 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 				err:      fmt.Errorf("corkscrewdb: collection %q already exists with index type %q", name, indexTypeString(existing.indexType)),
 			}
 		}
-		// Re-apply a runtime-only WithScorer on the resident collection. The scorer
-		// is not persisted in meta (§10), so a post-restart reopen is the only way
-		// to (re-)inject a runtime scorer (e.g. a GPU scorer) into a live collection.
+		// Re-apply runtime-only scorer options on the resident collection.
 		if cfg.scorer != nil {
 			existing.scorer = cfg.scorer
+		}
+		if cfg.autoGPUScorer {
+			existing.autoGPUScorer = true
+		}
+		if cfg.matryoshkaEnabled {
+			existing.mu.Lock()
+			existing.matryoshka = newMatryoshkaIndex(cfg.matryoshkaSpec, existing.seed, cfg.matryoshkaShortMul)
+			existing.mu.Unlock()
+		}
+		// Enable auto-BM25 on an existing collection lazily by backfilling its
+		// inverted index from live history and persisting the manifest flag.
+		if cfg.autoBM25 && !existing.autoBM25 {
+			existing.enableAutoBM25()
+			meta := db.manifest.Collections[name]
+			meta.AutoBM25 = true
+			db.manifest.Collections[name] = meta
+			_ = db.saveManifestLocked()
 		}
 		return existing
 	}
@@ -383,6 +419,7 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		Seed:          cfg.seed,
 		RawStore:      cfg.rawStore,
 		SparseEnabled: cfg.sparseEnabled,
+		AutoBM25:      cfg.autoBM25,
 		IndexType:     indexTypeString(cfg.indexType),
 		RerankDepth:   cfg.rerankDepth,
 	}
@@ -409,6 +446,10 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		return &Collection{db: db, name: name, encoder: db.encoder, err: err}
 	}
 	coll.scorer = cfg.scorer // runtime-only injection (§10); not persisted in meta
+	coll.autoGPUScorer = cfg.autoGPUScorer
+	if cfg.matryoshkaEnabled {
+		coll.matryoshka = newMatryoshkaIndex(cfg.matryoshkaSpec, coll.seed, cfg.matryoshkaShortMul)
+	}
 	meta.Seed = coll.seed
 	db.collections[name] = coll
 	db.manifest.Collections[name] = meta
@@ -678,6 +719,7 @@ func (db *DB) persistCollectionMeta(name string, c *Collection) error {
 	meta.Seed = c.seed
 	meta.RawStore = c.rawStoreEnabled
 	meta.SparseEnabled = c.sparseEnabled
+	meta.AutoBM25 = c.autoBM25
 	meta.IndexType = indexTypeString(c.indexType)
 	meta.RerankDepth = c.rerankDepth
 	// Persist cold-tier mode.
@@ -811,6 +853,7 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 	}
 
 	walBeyondSnapshot := false
+	var walTailIDs []string
 	segments, err := walpkg.ListSegments(db.collectionWALDir(name))
 	if err != nil {
 		return nil, err
@@ -826,6 +869,7 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 				continue
 			}
 			walBeyondSnapshot = true
+			walTailIDs = append(walTailIDs, entry.VectorID)
 			if err := coll.loadVersion(entry.VectorID, Version{
 				Quantized:    fromWALQuantized(entry.Quantized),
 				RawHash:      append([]byte(nil), entry.RawHash...),
@@ -859,12 +903,10 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 			return nil, err
 		}
 	}
-	// HNSW cache adoption / build (D6). The graph build was deferred; the live
-	// search structure is currently a flat *index over the live codes. Adopt a fresh
-	// cached graph when possible, else build the graph from the flat codes.
+	// HNSW cache adoption / incremental WAL catch-up / build (D6).
 	if coll.indexType == IndexHNSW {
 		coll.deferHNSWBuild = false
-		if err := db.finishHNSWLoad(coll, snapshotMax, walBeyondSnapshot); err != nil {
+		if err := db.finishHNSWLoad(coll, snapshotMax, walBeyondSnapshot, walTailIDs); err != nil {
 			return nil, err
 		}
 	}
@@ -880,13 +922,12 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 	return coll, nil
 }
 
-// finishHNSWLoad adopts a fresh graph.hnsw cache for an HNSW collection, or builds
-// the graph from the flat live codes. Adoption is gated on: WAL empty beyond the
-// snapshot, a sibling .tqi cache fresh at the snapshot lamport, a present
-// graph.hnsw, and matching live node counts. Any miss falls back to a clean
-// rebuild — the snapshot+WAL stay authoritative, so a stale/corrupt cache only
-// costs a rebuild, never a wrong result.
-func (db *DB) finishHNSWLoad(coll *Collection, snapshotMax uint64, walBeyondSnapshot bool) error {
+// finishHNSWLoad adopts a fresh graph.hnsw cache for an HNSW collection,
+// catches it up incrementally from WAL tail deltas when entries arrived after
+// the last snapshot, or falls back to a clean rebuild from the flat live codes.
+// The snapshot+WAL stay authoritative, so a stale/corrupt cache only costs a
+// rebuild, never a wrong result.
+func (db *DB) finishHNSWLoad(coll *Collection, snapshotMax uint64, walBeyondSnapshot bool, walTailIDs []string) error {
 	coll.mu.Lock()
 	defer coll.mu.Unlock()
 
@@ -903,6 +944,18 @@ func (db *DB) finishHNSWLoad(coll *Collection, snapshotMax uint64, walBeyondSnap
 
 	if flat != nil && !walBeyondSnapshot {
 		if hw := db.tryAdoptFreshHNSW(coll, flat, snapshotMax); hw != nil {
+			coll.index = hw
+			if cacheAdoptHook != nil {
+				cacheAdoptHook()
+			}
+			return nil
+		}
+	}
+
+	// Incremental HNSW WAL catch-up: adopt the base graph.hnsw at snapshotMax
+	// and apply only the WAL delta mutations instead of rebuilding the entire graph.
+	if flat != nil && walBeyondSnapshot && snapshotMax > 0 && len(walTailIDs) > 0 {
+		if hw := db.tryAdoptIncrementalHNSWLocked(coll, flat, snapshotMax, walTailIDs); hw != nil {
 			coll.index = hw
 			if cacheAdoptHook != nil {
 				cacheAdoptHook()
@@ -946,11 +999,55 @@ func (db *DB) tryAdoptFreshHNSW(coll *Collection, flat *index, snapshotMax uint6
 	return hw
 }
 
+// tryAdoptIncrementalHNSWLocked loads the base HNSW graph persisted at
+// snapshotMax and applies only the WAL tail delta IDs (adds, updates, deletes).
+// Caller holds coll.mu. Returns nil on any cache miss or mismatch so the caller
+// falls back cleanly to a full rebuild.
+func (db *DB) tryAdoptIncrementalHNSWLocked(coll *Collection, flat *index, snapshotMax uint64, walTailIDs []string) *hnswIndex {
+	hnswPath := db.collectionHNSWPath(coll.name)
+	if _, err := os.Stat(hnswPath); err != nil {
+		return nil
+	}
+	cachedFlat, idxLamport, err := db.tryLoadCollectionIndex(coll.name)
+	if err != nil || cachedFlat == nil || idxLamport != snapshotMax {
+		return nil
+	}
+	hw, err := loadHNSWFile(hnswPath, cachedFlat, coll.hnswParamsOrDefault())
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(walTailIDs))
+	for _, id := range walTailIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		versions := coll.history[id]
+		if len(versions) == 0 {
+			hw.Remove(id)
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if latest.Tombstone {
+			hw.Remove(id)
+			continue
+		}
+		if latest.Quantized == nil || len(latest.Children) > 0 {
+			return nil
+		}
+		hw.AddQuantized(id, *latest.Quantized, latest.Text, latest.Metadata, latest.LamportClock)
+	}
+	if hw.Len() != flat.Len() {
+		return nil
+	}
+	return hw
+}
+
 // rebuildHNSWFromFlatLocked builds the HNSW graph from the flat index's live codes
 // and installs it as the collection's index. Caller holds coll.mu.
 func (c *Collection) rebuildHNSWFromFlatLocked(flat *index) {
 	params := c.hnswParamsOrDefault()
-	hw := newHNSWIndex(c.dim, c.bitWidth, c.seed, params)
+	hw := newHNSWIndexWithQuantizer(c.quantizerLocked(c.dim), params)
 	if flat != nil {
 		for _, e := range flat.snapshotEntries() {
 			if e.child {
@@ -980,7 +1077,11 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 	if err := os.MkdirAll(db.collectionDir(name), 0o755); err != nil {
 		return nil, err
 	}
-	manager, err := walpkg.NewManager(db.collectionWALDir(name), db.walSegmentSize)
+	manager, err := walpkg.NewManagerWithConfig(walpkg.ManagerConfig{
+		Dir:             db.collectionWALDir(name),
+		MaxSegmentBytes: db.walSegmentSize,
+		SyncMode:        db.walSyncMode,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1010,6 +1111,10 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 		}
 	}
 
+	var bm25 *bm25Index
+	if meta.AutoBM25 {
+		bm25 = newBM25Index()
+	}
 	coll := &Collection{
 		db:              db,
 		name:            name,
@@ -1018,6 +1123,8 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 		encoder:         db.encoder,
 		rawStoreEnabled: meta.RawStore,
 		sparseEnabled:   meta.SparseEnabled,
+		autoBM25:        meta.AutoBM25,
+		bm25:            bm25,
 		indexType:       indexType,
 		hnsw:            hnsw,
 		history:         make(map[string][]Version),

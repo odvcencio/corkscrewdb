@@ -32,11 +32,67 @@ type hnswIndex struct {
 	idToNode  map[string]int32 // graph-owned identity (not borrowed from flat)
 	nodeToID  []string         // node slot -> string ID
 	inbound   [][]int32        // inbound[b] = nodes holding an out-edge to b (runtime only)
+
+	// Zero-alloc generation-stamped visited buffers pooled across concurrent searches.
+	visitedPool sync.Pool
+}
+
+type hnswVisited struct {
+	marks []uint32
+	gen   uint32
+}
+
+func (h *hnswIndex) acquireVisited(n int) *hnswVisited {
+	var v *hnswVisited
+	if raw := h.visitedPool.Get(); raw != nil {
+		v = raw.(*hnswVisited)
+	} else {
+		v = &hnswVisited{}
+	}
+	if len(v.marks) < n {
+		v.marks = make([]uint32, n)
+		v.gen = 0
+	}
+	v.gen++
+	if v.gen == 0 {
+		clear(v.marks)
+		v.gen = 1
+	}
+	return v
+}
+
+func (h *hnswIndex) releaseVisited(v *hnswVisited) {
+	if v != nil {
+		h.visitedPool.Put(v)
+	}
+}
+
+// visit marks idx as visited in the current generation and returns true if it
+// was already visited.
+func (v *hnswVisited) visit(idx int32) bool {
+	i := int(idx)
+	if i < 0 {
+		return true
+	}
+	if i >= len(v.marks) {
+		grow := make([]uint32, i+1)
+		copy(grow, v.marks)
+		v.marks = grow
+	}
+	if v.marks[i] == v.gen {
+		return true
+	}
+	v.marks[i] = v.gen
+	return false
 }
 
 var _ indexer = (*hnswIndex)(nil)
 
 func newHNSWIndex(dim, bitWidth int, seed int64, params HNSWParams) *hnswIndex {
+	return newHNSWIndexWithQuantizer(turboquant.NewIPWithSeed(dim, bitWidth, seed), params)
+}
+
+func newHNSWIndexWithQuantizer(q *turboquant.IPQuantizer, params HNSWParams) *hnswIndex {
 	if params.M <= 0 {
 		params.M = 16
 	}
@@ -47,12 +103,12 @@ func newHNSWIndex(dim, bitWidth int, seed int64, params HNSWParams) *hnswIndex {
 		params.EfSearch = 50
 	}
 	return &hnswIndex{
-		flat:      newIndex(dim, bitWidth, seed),
+		flat:      newIndexWithQuantizer(q),
 		layers:    nil,
 		maxLevel:  -1,
 		entryNode: -1,
 		params:    params,
-		rng:       rand.New(rand.NewSource(seed)),
+		rng:       rand.New(rand.NewSource(q.Seed())),
 		hubFactor: 1.5,
 		idToNode:  make(map[string]int32),
 	}
@@ -348,7 +404,7 @@ func (h *hnswIndex) greedyClosest(start int, pq turboquant.PreparedQuery, level 
 	if current >= len(h.flat.entries) {
 		return start
 	}
-	bestScore := h.flat.quantizer.InnerProductPrepared(h.flat.entries[current].qv, pq)
+	bestScore := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[current].qv, pq)
 	for {
 		improved := false
 		for _, ni := range h.layers[level][current] {
@@ -356,7 +412,7 @@ func (h *hnswIndex) greedyClosest(start int, pq turboquant.PreparedQuery, level 
 			if n >= len(h.flat.entries) || h.isTombstoned(n) {
 				continue
 			}
-			score := h.flat.quantizer.InnerProductPrepared(h.flat.entries[n].qv, pq)
+			score := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[n].qv, pq)
 			if score > bestScore {
 				bestScore = score
 				current = n
@@ -389,10 +445,11 @@ func (h *hnswIndex) searchLayer(entry int, pq turboquant.PreparedQuery, ef int, 
 		return nil
 	}
 
-	visited := make(map[int32]bool)
-	visited[int32(entry)] = true
+	visited := h.acquireVisited(len(h.flat.entries))
+	defer h.releaseVisited(visited)
+	visited.visit(int32(entry))
 
-	entryScore := h.flat.quantizer.InnerProductPrepared(h.flat.entries[entry].qv, pq)
+	entryScore := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[entry].qv, pq)
 
 	// candidates: max-heap (best on top for expansion)
 	candidates := &hnswMaxHeap{}
@@ -413,16 +470,15 @@ func (h *hnswIndex) searchLayer(entry int, pq turboquant.PreparedQuery, ef int, 
 			continue
 		}
 		for _, neighbor := range h.layers[level][ni] {
-			if visited[neighbor] {
+			if visited.visit(neighbor) {
 				continue
 			}
-			visited[neighbor] = true
 
 			n := int(neighbor)
 			if n >= len(h.flat.entries) || h.isTombstoned(n) {
 				continue
 			}
-			score := h.flat.quantizer.InnerProductPrepared(h.flat.entries[n].qv, pq)
+			score := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[n].qv, pq)
 
 			if results.Len() < ef || score > (*results)[0].score {
 				heap.Push(candidates, hnswCandidate{neighbor, score})
@@ -455,10 +511,11 @@ func (h *hnswIndex) searchLayerCandidates(entry int, pq turboquant.PreparedQuery
 		return nil
 	}
 
-	visited := make(map[int32]bool)
-	visited[int32(entry)] = true
+	visited := h.acquireVisited(len(h.flat.entries))
+	defer h.releaseVisited(visited)
+	visited.visit(int32(entry))
 
-	entryScore := h.flat.quantizer.InnerProductPrepared(h.flat.entries[entry].qv, pq)
+	entryScore := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[entry].qv, pq)
 
 	candidates := &hnswMaxHeap{}
 	heap.Push(candidates, hnswCandidate{int32(entry), entryScore})
@@ -477,16 +534,15 @@ func (h *hnswIndex) searchLayerCandidates(entry int, pq turboquant.PreparedQuery
 			continue
 		}
 		for _, neighbor := range h.layers[level][ni] {
-			if visited[neighbor] {
+			if visited.visit(neighbor) {
 				continue
 			}
-			visited[neighbor] = true
 
 			n := int(neighbor)
 			if n >= len(h.flat.entries) || h.isTombstoned(n) {
 				continue
 			}
-			score := h.flat.quantizer.InnerProductPrepared(h.flat.entries[n].qv, pq)
+			score := h.flat.quantizer.InnerProductPreparedTrusted(h.flat.entries[n].qv, pq)
 
 			if results.Len() < ef || score > (*results)[0].score {
 				heap.Push(candidates, hnswCandidate{neighbor, score})
@@ -855,6 +911,44 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 
 	pq := h.flat.quantizer.PrepareQuery(query)
 
+	// Selectivity-guided roaring bitset pre-filtering: if the filter matches 0
+	// entries, short-circuit; if selectivity is low, bypass graph traversal and
+	// score only the matching bitset entries directly for 100% recall + O(matched) speed.
+	var filterBits *roaringBitset
+	var filterTotalLive int
+	if len(filters) > 0 && h.flat.metaIdx != nil {
+		h.flat.mu.RLock()
+		filterBits, filterTotalLive = h.flat.metaIdx.Match(filters)
+		matchedCount := filterBits.Count()
+		if matchedCount == 0 {
+			h.flat.mu.RUnlock()
+			return nil, query
+		}
+		fallbackCutoff := h.params.EfSearch
+		if k*4 > fallbackCutoff {
+			fallbackCutoff = k * 4
+		}
+		if matchedCount <= fallbackCutoff || (filterTotalLive > 0 && float64(matchedCount)/float64(filterTotalLive) < 0.05) {
+			ds := newDefaultScorer(h.flat.quantizer)
+			hits := ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: h.flat.entries}, pq, k, filterBits, filterTotalLive)
+			cands := make([]candidate, 0, len(hits))
+			for _, hit := range hits {
+				entry := &h.flat.entries[hit.Index]
+				cands = append(cands, candidate{
+					id:             entry.id,
+					storedCode:     entry.qv,
+					text:           entry.text,
+					quantizedScore: hit.Score,
+					version:        entry.version,
+					metadata:       cloneMetadata(entry.metadata),
+				})
+			}
+			h.flat.mu.RUnlock()
+			return cands, query
+		}
+		h.flat.mu.RUnlock()
+	}
+
 	current := h.entryNode
 	if h.isTombstoned(current) {
 		current = h.pickLiveEntry()
@@ -889,7 +983,11 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 		if entry.child {
 			continue
 		}
-		if !matchesFilters(entry.metadata, filters) {
+		if filterBits != nil {
+			if !filterBits.Contains(idx) {
+				continue
+			}
+		} else if !matchesFilters(entry.metadata, filters) {
 			continue
 		}
 		if resultHeap.Len() == k {
@@ -898,7 +996,7 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 				continue
 			}
 		}
-		score := h.flat.quantizer.InnerProductPrepared(entry.qv, pq)
+		score := h.flat.quantizer.InnerProductPreparedTrusted(entry.qv, pq)
 		r := SearchResult{
 			ID:      entry.id,
 			Score:   score,
@@ -910,6 +1008,26 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 			(*resultHeap)[0] = r
 			heap.Fix(resultHeap, 0)
 		}
+	}
+
+	// If filtered HNSW traversal under-returned due to graph sparsity, fall back
+	// to exact bitset scoring to guarantee full top-k coverage.
+	if filterBits != nil && resultHeap.Len() < k && filterBits.Count() > resultHeap.Len() {
+		ds := newDefaultScorer(h.flat.quantizer)
+		hits := ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: h.flat.entries}, pq, k, filterBits, filterTotalLive)
+		cands := make([]candidate, 0, len(hits))
+		for _, hit := range hits {
+			entry := &h.flat.entries[hit.Index]
+			cands = append(cands, candidate{
+				id:             entry.id,
+				storedCode:     entry.qv,
+				text:           entry.text,
+				quantizedScore: hit.Score,
+				version:        entry.version,
+				metadata:       cloneMetadata(entry.metadata),
+			})
+		}
+		return cands, query
 	}
 
 	// Build candidates from the surviving results, copying storedCode BY VALUE
@@ -981,6 +1099,42 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 
 	pq := h.flat.quantizer.PrepareQuery(query)
 
+	// Selectivity-guided roaring bitset pre-filtering.
+	var filterBits *roaringBitset
+	var filterTotalLive int
+	if len(filters) > 0 && h.flat.metaIdx != nil {
+		h.flat.mu.RLock()
+		filterBits, filterTotalLive = h.flat.metaIdx.Match(filters)
+		matchedCount := filterBits.Count()
+		if matchedCount == 0 {
+			h.flat.mu.RUnlock()
+			return nil
+		}
+		fallbackCutoff := h.params.EfSearch
+		if k*4 > fallbackCutoff {
+			fallbackCutoff = k * 4
+		}
+		if matchedCount <= fallbackCutoff || (filterTotalLive > 0 && float64(matchedCount)/float64(filterTotalLive) < 0.05) {
+			ds := newDefaultScorer(h.flat.quantizer)
+			hits := ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: h.flat.entries}, pq, k, filterBits, filterTotalLive)
+			results := make([]SearchResult, 0, len(hits))
+			for _, hit := range hits {
+				entry := &h.flat.entries[hit.Index]
+				results = append(results, SearchResult{
+					ID:       entry.id,
+					Score:    hit.Score,
+					Text:     entry.text,
+					Metadata: cloneMetadata(entry.metadata),
+					Version:  entry.version,
+				})
+			}
+			h.flat.mu.RUnlock()
+			sortSearchResults(results)
+			return results
+		}
+		h.flat.mu.RUnlock()
+	}
+
 	// Ensure the entry node is live (it may have been tombstoned).
 	current := h.entryNode
 	if h.isTombstoned(current) {
@@ -1019,7 +1173,11 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 		if entry.child {
 			continue
 		}
-		if !matchesFilters(entry.metadata, filters) {
+		if filterBits != nil {
+			if !filterBits.Contains(idx) {
+				continue
+			}
+		} else if !matchesFilters(entry.metadata, filters) {
 			continue
 		}
 		if resultHeap.Len() == k { // heap full: proven upper-bound early-out (D3)
@@ -1028,7 +1186,7 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 				continue // exact <= bound <= kthBest: cannot displace the k-th member
 			}
 		}
-		score := h.flat.quantizer.InnerProductPrepared(entry.qv, pq)
+		score := h.flat.quantizer.InnerProductPreparedTrusted(entry.qv, pq)
 		r := SearchResult{
 			ID:       entry.id,
 			Score:    score,
@@ -1042,6 +1200,25 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 			(*resultHeap)[0] = r
 			heap.Fix(resultHeap, 0)
 		}
+	}
+
+	// Selectivity-guided fallback when HNSW graph misses matches under filtering.
+	if filterBits != nil && resultHeap.Len() < k && filterBits.Count() > resultHeap.Len() {
+		ds := newDefaultScorer(h.flat.quantizer)
+		hits := ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: h.flat.entries}, pq, k, filterBits, filterTotalLive)
+		results := make([]SearchResult, 0, len(hits))
+		for _, hit := range hits {
+			entry := &h.flat.entries[hit.Index]
+			results = append(results, SearchResult{
+				ID:       entry.id,
+				Score:    hit.Score,
+				Text:     entry.text,
+				Metadata: cloneMetadata(entry.metadata),
+				Version:  entry.version,
+			})
+		}
+		sortSearchResults(results)
+		return results
 	}
 
 	results := make([]SearchResult, resultHeap.Len())

@@ -161,6 +161,84 @@ func (s *Store) Put(raw []byte) ([]byte, error) {
 	return append([]byte(nil), key...), nil
 }
 
+// PutBatch writes multiple raw blobs content-addressed by blake3-256 with a
+// single coalesced write and single fsync per touched segment, returning the
+// content hashes in input order. Duplicate blobs are deduplicated cleanly.
+func (s *Store) PutBatch(raws [][]byte) ([][]byte, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	keys := make([][]byte, len(raws))
+	for i, raw := range raws {
+		sum := blake3.Sum256(raw)
+		k := make([]byte, len(sum))
+		copy(k, sum[:])
+		keys[i] = k
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	type pendingLoc struct {
+		key string
+		loc location
+	}
+	var buf bytes.Buffer
+	var pending []pendingLoc
+	flush := func() error {
+		if buf.Len() == 0 {
+			return nil
+		}
+		if _, err := s.active.Write(buf.Bytes()); err != nil {
+			return err
+		}
+		if err := s.active.Sync(); err != nil {
+			return err
+		}
+		s.activeSz += int64(buf.Len())
+		for _, p := range pending {
+			s.index[p.key] = p.loc
+		}
+		buf.Reset()
+		pending = pending[:0]
+		return nil
+	}
+
+	inBatch := make(map[string]struct{}, len(raws))
+	for i, raw := range raws {
+		key := keys[i]
+		keyStr := string(key)
+		if _, ok := s.index[keyStr]; ok {
+			continue
+		}
+		if _, dup := inBatch[keyStr]; dup {
+			continue
+		}
+		frameLen := int64(keyLen + 4 + len(raw))
+		if s.activeSz+int64(buf.Len()) > headerLen && s.activeSz+int64(buf.Len())+frameLen > maxSegmentBytes {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			if err := s.rotateLocked(); err != nil {
+				return nil, err
+			}
+		}
+		offset := s.activeSz + int64(buf.Len())
+		if err := writeFrame(&buf, key, raw); err != nil {
+			return nil, err
+		}
+		pending = append(pending, pendingLoc{
+			key: keyStr,
+			loc: location{segment: s.activeNum, offset: offset},
+		})
+		inBatch[keyStr] = struct{}{}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 // Get returns the raw bytes for key, verifying integrity by re-hashing.
 func (s *Store) Get(key []byte) ([]byte, error) {
 	s.mu.Lock()

@@ -19,6 +19,7 @@
 
 # Private working notes
 .claude/
+.tiller/
 docs/blog-outlines/
 docs/plans/
 docs/superpowers/

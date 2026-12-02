@@ -157,18 +157,59 @@ func (h *SearchHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Parse optional search mode: "hybrid" (default when local WithAutoBM25 is
+	// supported), "dense", or "bm25".
+	mode := strings.ToLower(strings.TrimSpace(query.Get("mode")))
+	switch mode {
+	case "", "hybrid", "dense", "bm25":
+	default:
+		h.writeError(w, http.StatusBadRequest, "mode must be hybrid, dense, or bm25")
+		return
+	}
+
 	// Pick client based on staleness opt-in. Search bypasses the
 	// read-your-writes guarantee only when the caller explicitly asks.
 	staleOK := r.Header.Get("X-Read-Staleness") == "replica-ok"
 	db := h.clients.ReadClient(staleOK)
-	coll := db.Collection(collection)
 
 	var results []corkscrewdb.SearchResult
 	var searchErr error
-	if hasAt {
-		results, searchErr = coll.At(atHLC).Search(q, k, filters...)
-	} else {
-		results, searchErr = coll.Search(q, k, filters...)
+	switch mode {
+	case "dense":
+		coll := db.Collection(collection)
+		if hasAt {
+			results, searchErr = coll.At(atHLC).Search(q, k, filters...)
+		} else {
+			results, searchErr = coll.Search(q, k, filters...)
+		}
+	case "bm25":
+		coll := db.Collection(collection, corkscrewdb.WithAutoBM25())
+		if hasAt {
+			results, searchErr = coll.At(atHLC).SearchMulti(corkscrewdb.MultiQuery{
+				Text:    q,
+				Filters: filters,
+				Fusion:  corkscrewdb.WeightedFusion{Dense: 0, Sparse: 1},
+			}, k)
+		} else {
+			results, searchErr = coll.SearchBM25(q, k, filters...)
+		}
+	default: // "" or "hybrid": fuse dense + native code-aware BM25F
+		coll := db.Collection(collection, corkscrewdb.WithAutoBM25())
+		mq := corkscrewdb.MultiQuery{
+			Text:    q,
+			Filters: filters,
+		}
+		if hasAt {
+			results, searchErr = coll.At(atHLC).SearchMulti(mq, k)
+			if searchErr != nil && strings.Contains(searchErr.Error(), "unsupported") {
+				results, searchErr = coll.At(atHLC).Search(q, k, filters...)
+			}
+		} else {
+			results, searchErr = coll.SearchMulti(mq, k)
+			if searchErr != nil && strings.Contains(searchErr.Error(), "unsupported") {
+				results, searchErr = coll.Search(q, k, filters...)
+			}
+		}
 	}
 	if searchErr != nil {
 		// Don't log filter values — they can carry PII-ish metadata

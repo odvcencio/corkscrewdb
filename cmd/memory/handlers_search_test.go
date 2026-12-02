@@ -393,3 +393,49 @@ func TestSearchHandler_EmptyResultsJSON(t *testing.T) {
 		t.Errorf("results should be empty: %v", results)
 	}
 }
+
+func TestSearchHandler_ModesAndCodeAwareBM25(t *testing.T) {
+	sh, mh := newSearchHandler(t)
+	seedEntries(t, mh, []struct {
+		ID   string
+		Text string
+		Meta map[string]string
+	}{
+		{ID: "doc-router", Text: "func parseHTTPRequest handles mux routing", Meta: map[string]string{"lang": "go"}},
+		{ID: "doc-wal", Text: "func append_wal_batch writes segment fsync", Meta: map[string]string{"lang": "go"}},
+		{ID: "doc-ui", Text: "renderDarkThemePalette styles buttons", Meta: map[string]string{"lang": "ts"}},
+	})
+
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{"collection=t&q=http+request&mode=hybrid", "doc-router"},
+		{"collection=t&q=wal+batch&mode=bm25", "doc-wal"},
+		{"collection=t&q=parseHTTPRequest&mode=dense", "doc-router"},
+	} {
+		rec, body := searchGET(t, sh, tc.query, "birch", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.query, rec.Code, rec.Body.String())
+		}
+		results, _ := body["results"].([]any)
+		if len(results) == 0 {
+			t.Fatalf("%s: expected results, got %v", tc.query, body)
+		}
+		if tc.query != "collection=t&q=parseHTTPRequest&mode=dense" {
+			first, _ := results[0].(map[string]any)
+			if first["id"] != tc.wantID {
+				t.Errorf("%s: top id = %v, want %s", tc.query, first["id"], tc.wantID)
+			}
+		}
+	}
+
+	// Invalid mode returns 400.
+	rec, body := searchGET(t, sh, "collection=t&q=hello&mode=invalid", "birch", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid mode status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	if body == nil || body["error"] == nil {
+		t.Errorf("missing error key: %v", body)
+	}
+}

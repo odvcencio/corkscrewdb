@@ -1,7 +1,6 @@
 package corkscrewdb
 
 import (
-	"container/heap"
 	"errors"
 	"sort"
 	"sync"
@@ -40,18 +39,88 @@ type indexEntry struct {
 	dead bool
 }
 
+const fastScanMinRows = 256
+
 type index struct {
-	mu        sync.RWMutex
-	quantizer *turboquant.IPQuantizer
-	entries   []indexEntry
-	idIndex   map[string]int
+	mu          sync.RWMutex
+	quantizer   *turboquant.IPQuantizer
+	entries     []indexEntry
+	idIndex     map[string]int
+	metaIdx     *metaIndex
+	mutationGen uint64 // incremented under mu.Lock() on every mutation
+
+	// Lazily packed 32-vector transposed FastScanCorpus for SIMD ADC scans.
+	// Lock order invariant: always idx.mu -> idx.fsMu (never reversed).
+	fsMu        sync.Mutex
+	fsGen       uint64
+	fsCorpus    *turboquant.FastScanCorpus
+	fsRowToSlot []int
+	fsScorePool sync.Pool
+}
+
+func (idx *index) ensureFastScanLocked() (*turboquant.FastScanCorpus, []int) {
+	if idx.quantizer == nil || idx.quantizer.BitWidth() > 5 {
+		return nil, nil
+	}
+	idx.fsMu.Lock()
+	defer idx.fsMu.Unlock()
+	if idx.fsCorpus != nil && idx.fsGen == idx.mutationGen {
+		return idx.fsCorpus, idx.fsRowToSlot
+	}
+	liveCount := 0
+	for i := range idx.entries {
+		if !idx.entries[i].child && !idx.entries[i].dead {
+			liveCount++
+		}
+	}
+	if liveCount < fastScanMinRows {
+		idx.fsCorpus = nil
+		idx.fsRowToSlot = nil
+		idx.fsGen = idx.mutationGen
+		return nil, nil
+	}
+	fs := turboquant.NewFastScanCorpusCap(idx.quantizer, liveCount)
+	rowToSlot := make([]int, 0, liveCount)
+	for i := range idx.entries {
+		e := &idx.entries[i]
+		if e.child || e.dead {
+			continue
+		}
+		fs.Append(e.qv)
+		rowToSlot = append(rowToSlot, i)
+	}
+	idx.fsCorpus = fs
+	idx.fsRowToSlot = rowToSlot
+	idx.fsGen = idx.mutationGen
+	return fs, rowToSlot
+}
+
+func (idx *index) acquireScoreBuf(n int) []float32 {
+	if raw := idx.fsScorePool.Get(); raw != nil {
+		buf := raw.([]float32)
+		if cap(buf) >= n {
+			return buf[:n]
+		}
+	}
+	return make([]float32, n)
+}
+
+func (idx *index) releaseScoreBuf(buf []float32) {
+	if buf != nil {
+		idx.fsScorePool.Put(buf)
+	}
 }
 
 func newIndex(dim, bitWidth int, seed int64) *index {
+	return newIndexWithQuantizer(turboquant.NewIPWithSeed(dim, bitWidth, seed))
+}
+
+func newIndexWithQuantizer(q *turboquant.IPQuantizer) *index {
 	return &index{
-		quantizer: turboquant.NewIPWithSeed(dim, bitWidth, seed),
+		quantizer: q,
 		entries:   make([]indexEntry, 0),
 		idIndex:   make(map[string]int),
+		metaIdx:   newMetaIndex(),
 	}
 }
 
@@ -79,12 +148,19 @@ func (idx *index) AddBatch(ids []string, vecs [][]float32, texts []string, metas
 			version:  versions[i],
 		}
 		if pos, ok := idx.idIndex[id]; ok {
+			if !idx.entries[pos].child && !idx.entries[pos].dead {
+				idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+			}
 			idx.entries[pos] = entry
+			idx.metaIdx.SetSlot(pos, entry.metadata)
 			continue
 		}
-		idx.idIndex[id] = len(idx.entries)
+		pos := len(idx.entries)
+		idx.idIndex[id] = pos
 		idx.entries = append(idx.entries, entry)
+		idx.metaIdx.SetSlot(pos, entry.metadata)
 	}
+	idx.mutationGen++
 }
 
 func (idx *index) Remove(id string) bool {
@@ -94,13 +170,7 @@ func (idx *index) Remove(id string) bool {
 	if !ok {
 		return false
 	}
-	last := len(idx.entries) - 1
-	if pos != last {
-		idx.entries[pos] = idx.entries[last]
-		idx.idIndex[idx.entries[pos].id] = pos
-	}
-	idx.entries = idx.entries[:last]
-	delete(idx.idIndex, id)
+	idx.removeAtLocked(pos)
 	return true
 }
 
@@ -119,12 +189,22 @@ func (idx *index) removePackedChildren(parentID string) {
 func (idx *index) removeAtLocked(pos int) {
 	last := len(idx.entries) - 1
 	removedID := idx.entries[pos].id
+	if !idx.entries[pos].child && !idx.entries[pos].dead {
+		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+	}
 	if pos != last {
+		if !idx.entries[last].child && !idx.entries[last].dead {
+			idx.metaIdx.ClearSlot(last, idx.entries[last].metadata)
+		}
 		idx.entries[pos] = idx.entries[last]
 		idx.idIndex[idx.entries[pos].id] = pos
+		if !idx.entries[pos].child && !idx.entries[pos].dead {
+			idx.metaIdx.SetSlot(pos, idx.entries[pos].metadata)
+		}
 	}
 	idx.entries = idx.entries[:last]
 	delete(idx.idIndex, removedID)
+	idx.mutationGen++
 }
 
 func (idx *index) addQuantized(id string, qv turboquant.IPQuantized, text string, metadata map[string]string, version uint64) {
@@ -138,11 +218,19 @@ func (idx *index) addQuantized(id string, qv turboquant.IPQuantized, text string
 		version:  version,
 	}
 	if pos, ok := idx.idIndex[id]; ok {
+		if !idx.entries[pos].child && !idx.entries[pos].dead {
+			idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+		}
 		idx.entries[pos] = entry
+		idx.metaIdx.SetSlot(pos, entry.metadata)
+		idx.mutationGen++
 		return
 	}
-	idx.idIndex[id] = len(idx.entries)
+	pos := len(idx.entries)
+	idx.idIndex[id] = pos
 	idx.entries = append(idx.entries, entry)
+	idx.metaIdx.SetSlot(pos, entry.metadata)
+	idx.mutationGen++
 }
 
 func (idx *index) addPackedChild(parentID string, parent Version, child ChildVector) {
@@ -261,38 +349,40 @@ func (idx *index) Search(query []float32, k int, filters []FilterOption) []Searc
 		return nil
 	}
 	pq := idx.quantizer.PrepareQuery(query)
-	h := &searchHeap{}
-	for i := 0; i < n; i++ {
-		entry := idx.entries[i]
-		if entry.child || entry.dead {
-			continue
+	ds := newDefaultScorer(idx.quantizer)
+	corpus := liveEntryCorpus{entries: idx.entries}
+	var hits []ScoredHit
+	if len(filters) > 0 && idx.metaIdx != nil {
+		matched, totalLive := idx.metaIdx.Match(filters)
+		if matched.Count() == 0 {
+			idx.mu.RUnlock()
+			return nil
 		}
-		// §7.4 filter pushdown: predicate evaluated BEFORE InnerProductPrepared so
-		// filtered rows pay zero scoring cost.
-		if !matchesFilters(entry.metadata, filters) {
-			continue
+		if fsHits, ok := ds.scoreFastScanParallel(idx, query, pq, k, matched, totalLive); ok {
+			hits = fsHits
+		} else {
+			hits = ds.scoreTopKFilteredBitset(corpus, pq, k, matched, totalLive)
 		}
-		score := idx.quantizer.InnerProductPrepared(entry.qv, pq)
-		result := SearchResult{
+	} else {
+		if fsHits, ok := ds.scoreFastScanParallel(idx, query, pq, k, nil, 0); ok {
+			hits = fsHits
+		} else {
+			hits = ds.scoreTopKLiveUnfiltered(idx.entries, pq, k)
+		}
+	}
+	results := make([]SearchResult, 0, len(hits))
+	for _, h := range hits {
+		entry := &idx.entries[h.Index]
+		results = append(results, SearchResult{
 			ID:       entry.id,
-			Score:    score,
+			Score:    h.Score,
 			Text:     entry.text,
 			Metadata: entry.metadata, // returned by reference; callers must not mutate
 			Version:  entry.version,
-		}
-		if h.Len() < k {
-			heap.Push(h, result)
-			continue
-		}
-		if score > (*h)[0].Score {
-			(*h)[0] = result
-			heap.Fix(h, 0)
-		}
+		})
 	}
 	idx.mu.RUnlock()
 
-	results := make([]SearchResult, h.Len())
-	copy(results, *h)
 	sortSearchResults(results)
 	return results
 }
@@ -388,6 +478,9 @@ func (idx *index) putAt(pos int, id string, qv turboquant.IPQuantized, text stri
 	for len(idx.entries) <= pos {
 		idx.entries = append(idx.entries, indexEntry{dead: true})
 	}
+	if !idx.entries[pos].child && !idx.entries[pos].dead {
+		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+	}
 	if old := idx.entries[pos].id; old != "" {
 		if p, ok := idx.idIndex[old]; ok && p == pos {
 			delete(idx.idIndex, old)
@@ -401,6 +494,8 @@ func (idx *index) putAt(pos int, id string, qv turboquant.IPQuantized, text stri
 		version:  version,
 	}
 	idx.idIndex[id] = pos
+	idx.metaIdx.SetSlot(pos, idx.entries[pos].metadata)
+	idx.mutationGen++
 }
 
 // tombstoneAt marks the slot at pos dead and removes its id from idIndex. The row
@@ -411,11 +506,15 @@ func (idx *index) tombstoneAt(pos int) {
 	if pos < 0 || pos >= len(idx.entries) {
 		return
 	}
+	if !idx.entries[pos].child && !idx.entries[pos].dead {
+		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+	}
 	id := idx.entries[pos].id
 	if p, ok := idx.idIndex[id]; ok && p == pos {
 		delete(idx.idIndex, id)
 	}
 	idx.entries[pos].dead = true
+	idx.mutationGen++
 }
 
 type searchHeap []SearchResult

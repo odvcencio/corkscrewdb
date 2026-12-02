@@ -28,6 +28,15 @@ type backendFingerprintProvider interface {
 	BackendFingerprint() string
 }
 
+// roleAwareProvider is an optional capability interface that an EmbeddingProvider
+// may implement to distinguish query vs. document encoding roles across single
+// writes, batch writes, recompute, and search.
+type roleAwareProvider interface {
+	EncodeQuery(text string) ([]float32, error)
+	EncodeDocument(text string) ([]float32, error)
+	EncodeDocuments(texts []string) ([][]float32, error)
+}
+
 // providerDeterministic probes enc.provider for the deterministicProvider
 // capability and returns its answer. If the provider does not implement the
 // interface, it returns false. The probe is on enc.provider, NOT on enc
@@ -75,6 +84,36 @@ func (e *encoder) Encode(text string) ([]float32, error) {
 func (e *encoder) EncodeBatch(texts []string) ([][]float32, error) {
 	if e.provider == nil {
 		return nil, errors.New("corkscrewdb: no embedding provider configured")
+	}
+	return e.provider.EncodeBatch(texts)
+}
+
+func (e *encoder) EncodeQuery(text string) ([]float32, error) {
+	if e.provider == nil {
+		return nil, errors.New("corkscrewdb: no embedding provider configured")
+	}
+	if rp, ok := e.provider.(roleAwareProvider); ok {
+		return rp.EncodeQuery(text)
+	}
+	return e.provider.Encode(text)
+}
+
+func (e *encoder) EncodeDocument(text string) ([]float32, error) {
+	if e.provider == nil {
+		return nil, errors.New("corkscrewdb: no embedding provider configured")
+	}
+	if rp, ok := e.provider.(roleAwareProvider); ok {
+		return rp.EncodeDocument(text)
+	}
+	return e.provider.Encode(text)
+}
+
+func (e *encoder) EncodeDocuments(texts []string) ([][]float32, error) {
+	if e.provider == nil {
+		return nil, errors.New("corkscrewdb: no embedding provider configured")
+	}
+	if rp, ok := e.provider.(roleAwareProvider); ok {
+		return rp.EncodeDocuments(texts)
 	}
 	return e.provider.EncodeBatch(texts)
 }

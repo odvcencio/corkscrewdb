@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -29,12 +30,26 @@ type Collection struct {
 	rawStore        *rawstore.Store
 	rawStoreEnabled bool
 	sparseEnabled   bool
+	autoBM25        bool
+	bm25            *bm25Index
 	indexType       IndexType
 	hnsw            HNSWParams
 	coldTier        coldTierMode // raw/none/recompute (Cluster A, Task 2)
 	rerankDepth     int          // overfetch depth for exact rerank (Task 4 wires the read path)
 
-	scorer Scorer // optional injected scorer (runtime-only, not persisted in meta)
+	scorer        Scorer // optional injected scorer (runtime-only, not persisted in meta)
+	autoGPUScorer bool
+	autoGPU       *autoGPUScorer
+	autoGPUMu     sync.Mutex
+	matryoshka    *matryoshkaIndex // optional MatryoshkaIPQuantizer prefix funnel (B0 -> B1..Bm)
+
+	// Cached *turboquant.IPQuantizer for (quantizerDim, quantizerBit, quantizerSd);
+	// guarded by mu so Put, PutBatch, PutMultiVector, and rerankExact avoid
+	// rebuilding O(d^2) projection matrices on every call.
+	quantizer    *turboquant.IPQuantizer
+	quantizerDim int
+	quantizerBit int
+	quantizerSd  int64
 
 	// deferHNSWBuild, when set during reopen, makes applyVersionLocked build a flat
 	// index even for an HNSW collection so the costly graph build can be skipped
@@ -62,6 +77,9 @@ type CollectionView struct {
 	history       map[string][]Version
 	sparseSet     map[string]*SparseVector
 	sparseEnabled bool
+	autoBM25      bool
+	bm25          *bm25Index
+	quantizer     *turboquant.IPQuantizer
 	err           error
 	dim           int
 	bitWidth      int   // quantizer bit-width; copied from Collection in At() (Task 7)
@@ -71,6 +89,295 @@ type CollectionView struct {
 	atClock       uint64
 	coldTier      coldTierMode
 	rerankDepth   int
+}
+
+// quantizerLocked returns the cached *turboquant.IPQuantizer for (dim, c.bitWidth, c.seed),
+// creating and caching it on first use or after ReQuantize parameter changes.
+// Caller must hold c.mu.Lock().
+func (c *Collection) quantizerLocked(dim int) *turboquant.IPQuantizer {
+	if dim <= 0 {
+		return nil
+	}
+	if c.quantizer != nil && c.quantizerDim == dim && c.quantizerBit == c.bitWidth && c.quantizerSd == c.seed {
+		return c.quantizer
+	}
+	q := turboquant.NewIPWithSeed(dim, c.bitWidth, c.seed)
+	c.quantizer = q
+	c.quantizerDim = dim
+	c.quantizerBit = c.bitWidth
+	c.quantizerSd = c.seed
+	return q
+}
+
+// getOrCreateQuantizer returns a cached *turboquant.IPQuantizer and the (bitWidth, seed)
+// it was constructed with. Safe to call without holding c.mu.
+func (c *Collection) getOrCreateQuantizer(dim int) (*turboquant.IPQuantizer, int, int64) {
+	c.mu.RLock()
+	if c.quantizer != nil && c.quantizerDim == dim && c.quantizerBit == c.bitWidth && c.quantizerSd == c.seed {
+		q, bw, sd := c.quantizer, c.bitWidth, c.seed
+		c.mu.RUnlock()
+		return q, bw, sd
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quantizerLocked(dim), c.bitWidth, c.seed
+}
+
+// AutoBM25Enabled reports whether the collection has the native code-aware
+// BM25F inverted index enabled.
+func (c *Collection) AutoBM25Enabled() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.autoBM25
+}
+
+func (c *Collection) enableAutoBM25() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.autoBM25 && c.bm25 != nil {
+		return
+	}
+	bm := newBM25Index()
+	for id, versions := range c.history {
+		if len(versions) == 0 {
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if latest.Tombstone {
+			continue
+		}
+		bm.Upsert(id, latest.Text, latest.Metadata)
+	}
+	c.bm25 = bm
+	c.autoBM25 = true
+}
+
+// PutBatch inserts or updates multiple entries in one amortized operation:
+// encodes all text-only entries in a single EncodeBatch call, quantizes all
+// vectors in parallel using the collection's cached IPQuantizer, commits all
+// WAL records in a single batched write/fsync, and applies them atomically to
+// the in-memory indices.
+func (c *Collection) PutBatch(entries []BatchEntry) error {
+	if err := c.usable(); err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	// Remote or federated collections fall back to per-entry Put for shard routing.
+	if c.remote != nil || c.db.shouldFederate() {
+		for _, e := range entries {
+			if err := c.put(e.ID, Entry{
+				Text:     e.Text,
+				Vector:   e.Vector,
+				Metadata: e.Metadata,
+				Sparse:   e.Sparse,
+			}, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Upfront validation and text batch collection (zero partial writes on error).
+	vecs := make([][]float32, len(entries))
+	textsToEncode := make([]string, 0, len(entries))
+	encodePositions := make([]int, 0, len(entries))
+	for i, e := range entries {
+		if c.db != nil && c.db.isFrozenKey(c.name, e.ID) {
+			return ErrRebalanceInProgress
+		}
+		if strings.TrimSpace(e.ID) == "" {
+			return errors.New("corkscrewdb: id is required")
+		}
+		if e.Sparse != nil {
+			if !c.sparseEnabled {
+				return errors.New("corkscrewdb: sparse vector supplied but collection was not created WithSparse")
+			}
+			if err := validateSparseVector(e.Sparse); err != nil {
+				return err
+			}
+		}
+		if c.coldTier == coldRecompute && strings.TrimSpace(e.Text) == "" {
+			return ErrRecomputeRequiresText
+		}
+		if len(e.Vector) == 0 {
+			if e.Text == "" {
+				return errors.New("corkscrewdb: entry requires text or vector")
+			}
+			textsToEncode = append(textsToEncode, e.Text)
+			encodePositions = append(encodePositions, i)
+		} else {
+			vecs[i] = cloneVector(e.Vector)
+		}
+	}
+
+	// Encode all text-only entries in ONE batched provider call.
+	if len(textsToEncode) > 0 {
+		encoded, err := c.encoder.EncodeDocuments(textsToEncode)
+		if err != nil {
+			return err
+		}
+		if len(encoded) != len(textsToEncode) {
+			return fmt.Errorf("corkscrewdb: EncodeBatch returned %d vectors for %d texts", len(encoded), len(textsToEncode))
+		}
+		for idx, pos := range encodePositions {
+			vecs[pos] = encoded[idx]
+		}
+	}
+
+	// Validate vector dimensions consistently across the batch.
+	dim := 0
+	for _, v := range vecs {
+		if len(v) == 0 {
+			return errors.New("corkscrewdb: empty embedding")
+		}
+		if dim == 0 {
+			dim = len(v)
+		} else if len(v) != dim {
+			return fmt.Errorf("corkscrewdb: vector dimension %d does not match batch dimension %d", len(v), dim)
+		}
+	}
+	c.mu.RLock()
+	collDim := c.dim
+	c.mu.RUnlock()
+	if collDim != 0 && dim != collDim {
+		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", dim, collDim)
+	}
+
+	// Parallel quantize using the cached *turboquant.IPQuantizer.
+	q, qBit, qSeed := c.getOrCreateQuantizer(dim)
+	qvs := make([]turboquant.IPQuantized, len(entries))
+	workers := runtime.GOMAXPROCS(0)
+	if len(entries) >= 8 && workers > 1 {
+		if workers > len(entries) {
+			workers = len(entries)
+		}
+		chunk := (len(entries) + workers - 1) / workers
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			start := w * chunk
+			if start >= len(entries) {
+				break
+			}
+			end := start + chunk
+			if end > len(entries) {
+				end = len(entries)
+			}
+			wg.Add(1)
+			go func(lo, hi int) {
+				defer wg.Done()
+				for i := lo; i < hi; i++ {
+					qvs[i] = q.Quantize(vecs[i])
+				}
+			}(start, end)
+		}
+		wg.Wait()
+	} else {
+		for i := range entries {
+			qvs[i] = q.Quantize(vecs[i])
+		}
+	}
+
+	// Store raw blobs in one coalesced batch + single fsync before the WAL commit.
+	var rawHashes [][]byte
+	if c.rawStoreEnabled {
+		rawBlobs := make([][]byte, len(entries))
+		for i := range entries {
+			rawBlobs[i] = rawFloat32Bytes(vecs[i])
+		}
+		var err error
+		rawHashes, err = c.rawStore.PutBatch(rawBlobs)
+		if err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.dim != 0 && dim != c.dim {
+		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", dim, c.dim)
+	}
+	// If ReQuantize mutated (bitWidth, seed) while we were quantizing, re-quantize
+	// under lock with the current cached quantizer so codes always match collection params.
+	if c.bitWidth != qBit || c.seed != qSeed {
+		q = c.quantizerLocked(dim)
+		for i := range entries {
+			qvs[i] = q.Quantize(vecs[i])
+		}
+	}
+
+	now := time.Now().UTC()
+	versions := make([]Version, len(entries))
+	walEntries := make([]walpkg.Entry, len(entries))
+	for i, e := range entries {
+		qvCopy := qvs[i]
+		v := Version{
+			Quantized:    &qvCopy,
+			Sparse:       cloneSparseVector(e.Sparse),
+			Text:         e.Text,
+			Metadata:     cloneMetadata(e.Metadata),
+			LamportClock: c.clock.Now(),
+			ActorID:      c.clock.ActorID(),
+			WallClock:    now,
+			dim:          dim,
+		}
+		if rawHashes != nil {
+			v.RawHash = rawHashes[i]
+		}
+		if err := c.validateVersionLocked(v); err != nil {
+			return err
+		}
+		versions[i] = v
+		walEntries[i] = walpkg.Entry{
+			Kind:         walpkg.EntryPut,
+			CollectionID: c.name,
+			VectorID:     e.ID,
+			Quantized:    toWALQuantized(v.Quantized),
+			Dim:          v.dim,
+			RawHash:      v.RawHash,
+			Sparse:       toWALSparse(v.Sparse),
+			Text:         v.Text,
+			Metadata:     cloneMetadata(v.Metadata),
+			LamportClock: v.LamportClock,
+			ActorID:      v.ActorID,
+			WallClock:    v.WallClock,
+		}
+	}
+
+	// Single batched WAL write + single fsync.
+	if err := c.wal.AppendBatch(walEntries); err != nil {
+		return err
+	}
+	if c.db.streamer != nil {
+		for _, we := range walEntries {
+			c.db.streamer.Record(c.name, we)
+		}
+	}
+
+	createdDim := false
+	for i, e := range entries {
+		cd, err := c.applyVersionLocked(e.ID, versions[i], true)
+		if err != nil {
+			return err
+		}
+		if cd {
+			createdDim = true
+		}
+		if c.matryoshka != nil {
+			c.matryoshka.recordRaw(e.ID, vecs[i])
+		}
+	}
+	if createdDim {
+		return c.db.persistCollectionMeta(c.name, c)
+	}
+	return nil
 }
 
 func (c *Collection) Put(id string, entry Entry) error {
@@ -122,7 +429,7 @@ func (c *Collection) put(id string, entry Entry, federated bool) error {
 //     VERBATIM — this is a hard requirement; non-recompute codes must not change.
 func encodeWriteText(c *Collection, text string) ([]float32, error) {
 	if c.coldTier == coldRecompute {
-		encoded, err := c.encoder.EncodeBatch([]string{text})
+		encoded, err := c.encoder.EncodeDocuments([]string{text})
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +439,7 @@ func encodeWriteText(c *Collection, text string) ([]float32, error) {
 		}
 		return encoded[0], nil
 	}
-	return c.encoder.Encode(text)
+	return c.encoder.EncodeDocument(text)
 }
 
 // candidatesToSearchResults converts a reranked []candidate into []SearchResult.
@@ -208,7 +515,7 @@ func (c *Collection) PutMultiVector(parentID string, entry MultiVectorEntry) err
 		} else if len(child.Vector) != version.dim {
 			return fmt.Errorf("corkscrewdb: child vector dimension %d does not match parent dimension %d", len(child.Vector), version.dim)
 		}
-		qv := turboquant.NewIPWithSeed(len(child.Vector), c.bitWidth, c.seed).Quantize(child.Vector)
+		qv := c.quantizerLocked(len(child.Vector)).Quantize(child.Vector)
 		version.Children = append(version.Children, ChildVector{
 			ID:        childID,
 			Text:      child.Text,
@@ -286,13 +593,13 @@ func (c *Collection) search(query string, k int, filters []FilterOption, federat
 		return c.remote.Search(c.name, query, k, filters, false, 0, false)
 	}
 	if federated && c.db.shouldFederate() {
-		vector, err := c.encoder.Encode(query)
+		vector, err := c.encoder.EncodeQuery(query)
 		if err != nil {
 			return nil, err
 		}
 		return c.searchVector(vector, k, filters, true)
 	}
-	vector, err := c.encoder.Encode(query)
+	vector, err := c.encoder.EncodeQuery(query)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +608,61 @@ func (c *Collection) search(query string, k int, filters []FilterOption, federat
 
 func (c *Collection) SearchVector(query []float32, k int, filters ...FilterOption) ([]SearchResult, error) {
 	return c.searchVector(query, k, filters, true)
+}
+
+// SearchPrefixVector searches a collection configured WithMatryoshkaPrefixFunnel
+// using a Matryoshka prefix query vector (e.g., 64d or 128d query against a
+// 384d corpus) via turboquant's band-major B0 -> B1..Bm funnel.
+func (c *Collection) SearchPrefixVector(queryPrefix []float32, k int, filters ...FilterOption) ([]SearchResult, error) {
+	if err := c.usable(); err != nil {
+		return nil, err
+	}
+	if c.remote != nil || c.db.shouldFederate() {
+		return nil, errors.New("corkscrewdb: SearchPrefixVector is unsupported on remote/federated collections")
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	c.mu.RLock()
+	idx := c.index
+	mat := c.matryoshka
+	c.mu.RUnlock()
+	if mat == nil {
+		return nil, errors.New("corkscrewdb: SearchPrefixVector requires WithMatryoshkaPrefixFunnel")
+	}
+	flat, ok := idx.(*index)
+	if !ok || flat == nil {
+		return nil, nil
+	}
+	flat.mu.RLock()
+	defer flat.mu.RUnlock()
+	if len(flat.entries) == 0 {
+		return nil, nil
+	}
+	var filterBits *roaringBitset
+	if len(filters) > 0 && flat.metaIdx != nil {
+		filterBits, _ = flat.metaIdx.Match(filters)
+		if filterBits.Count() == 0 {
+			return nil, nil
+		}
+	}
+	hits, err := mat.search(flat, queryPrefix, k, filterBits)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]SearchResult, 0, len(hits))
+	for _, h := range hits {
+		entry := &flat.entries[h.Index]
+		results = append(results, SearchResult{
+			ID:       entry.id,
+			Score:    h.Score,
+			Text:     entry.text,
+			Metadata: cloneMetadata(entry.metadata),
+			Version:  entry.version,
+		})
+	}
+	sortSearchResults(results)
+	return results, nil
 }
 
 func (c *Collection) SearchParents(query string, k int, opts ...ParentSearchOption) ([]ParentSearchResult, error) {
@@ -313,7 +675,7 @@ func (c *Collection) SearchParents(query string, k int, opts ...ParentSearchOpti
 	if c.db.shouldFederate() {
 		return nil, errors.New("corkscrewdb: SearchParents is unsupported for federated collections in v1")
 	}
-	vector, err := c.encoder.Encode(query)
+	vector, err := c.encoder.EncodeQuery(query)
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +739,17 @@ func (c *Collection) searchVectorLocal(query []float32, k int, filters []FilterO
 	snapColdTier := c.coldTier
 	snapRerankDepth := c.rerankDepth
 	snapRawStoreEnabled := c.rawStoreEnabled
+	snapQuantizer := c.quantizer
+	if snapQuantizer == nil || c.quantizerDim != dim || c.quantizerBit != snapBitWidth || c.quantizerSd != snapSeed {
+		switch typed := idx.(type) {
+		case *index:
+			snapQuantizer = typed.quantizer
+		case *hnswIndex:
+			snapQuantizer = typed.flat.quantizer
+		default:
+			snapQuantizer = nil
+		}
+	}
 	c.mu.RUnlock()
 	if idx == nil {
 		return nil, nil
@@ -392,6 +765,7 @@ func (c *Collection) searchVectorLocal(query []float32, k int, filters []FilterO
 		bitWidth:    snapBitWidth,
 		seed:        snapSeed,
 		rerankDepth: snapRerankDepth,
+		quantizer:   snapQuantizer,
 	}
 	// HNSW owns its own traversal (§10); only the flat path routes through Scorer.
 	flat, isFlat := idx.(*index)
@@ -426,6 +800,21 @@ func (c *Collection) flatSearchViaScorer(flat *index, query []float32, k int, fi
 	if k <= 0 {
 		return nil
 	}
+	// Resolve optional auto-GPU scorer when enabled and no explicit scorer was injected.
+	if c.scorer == nil && c.autoGPUScorer && len(filters) == 0 {
+		c.autoGPUMu.Lock()
+		if c.autoGPU == nil {
+			c.autoGPU = newAutoGPUScorer(flat.quantizer)
+		}
+		ag := c.autoGPU
+		c.autoGPUMu.Unlock()
+		ag.mu.Lock()
+		unavail := ag.unavailable
+		ag.mu.Unlock()
+		if !unavail {
+			return c.flatSearchWithScorer(flat, ag, query, k, filters, liveCtx)
+		}
+	}
 	// No injected scorer: zero-copy live-entry scan (the hot, default path).
 	if c.scorer == nil {
 		return c.flatSearchLive(flat, query, k, filters, liveCtx)
@@ -433,22 +822,7 @@ func (c *Collection) flatSearchViaScorer(flat *index, query []float32, k int, fi
 	return c.flatSearchInjected(flat, query, k, filters, liveCtx)
 }
 
-// flatSearchLive scores the default scorer directly over the index's LIVE entries
-// with no per-query corpus copy. Row index IS the entry slot; child/dead rows and
-// filtered rows are excluded by liveAccept before scoring (§7.4 pushdown), exactly
-// reproducing the dense corpusSnapshot exclusion. Byte-identical to the inline
-// index.Search and to the snapshot-backed default scorer.
 func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
-	// When coldRecompute or coldRaw (with raw store) and rerankDepth > 1,
-	// overfetch kEff candidates and exact rerank.
-	// storedCode is copied BY VALUE under flat.mu.RLock(). The lock is released
-	// BEFORE calling rerankExact so no lock is held during EncodeBatch / getRaw.
-	// This avoids the AB-BA deadlock: putVector holds c.mu.Lock then takes
-	// flat.mu.Lock (via index.Add); the coldRaw branch takes c.mu.RLock inside
-	// rerankExact. Releasing flat.mu before rerankExact breaks the cycle.
-	// liveCtx carries a snapshot of c.bitWidth/c.seed/c.coldTier taken under
-	// c.mu.RLock in searchVectorLocal — no unsynchronized reads of mutable fields
-	// occur here (B1b fix).
 	rerankEnabled := liveCtx.rerankDepth > 1 && (liveCtx.coldTier == coldRecompute || (liveCtx.coldTier == coldRaw && c.rawStoreEnabled))
 	if rerankEnabled {
 		kEff := k * liveCtx.rerankDepth
@@ -458,16 +832,33 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 			return nil
 		}
 		pq := flat.quantizer.PrepareQuery(query)
-		corpus := liveEntryCorpus{entries: flat.entries}
-		accept := func(row int) bool {
-			entry := &flat.entries[row]
-			if entry.child || entry.dead {
-				return false
-			}
-			return matchesFilters(entry.metadata, filters)
-		}
 		ds := newDefaultScorer(flat.quantizer)
-		hits := ds.scoreTopKOver(corpus, pq, kEff, accept)
+		var hits []ScoredHit
+		if c.matryoshka != nil {
+			var filterBits *roaringBitset
+			if len(filters) > 0 && flat.metaIdx != nil {
+				filterBits, _ = flat.metaIdx.Match(filters)
+			}
+			if mh, err := c.matryoshka.search(flat, query, kEff, filterBits); err == nil {
+				hits = mh
+			}
+		}
+		if hits == nil {
+			if len(filters) > 0 && flat.metaIdx != nil {
+				matched, totalLive := flat.metaIdx.Match(filters)
+				if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, matched, totalLive); ok {
+					hits = fsHits
+				} else {
+					hits = ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: flat.entries}, pq, kEff, matched, totalLive)
+				}
+			} else {
+				if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, nil, 0); ok {
+					hits = fsHits
+				} else {
+					hits = ds.scoreTopKLiveUnfiltered(flat.entries, pq, kEff)
+				}
+			}
+		}
 		cands := make([]candidate, 0, len(hits))
 		for _, h := range hits {
 			entry := &flat.entries[h.Index] // identity mapping
@@ -491,18 +882,33 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 		return nil
 	}
 	pq := flat.quantizer.PrepareQuery(query)
-	corpus := liveEntryCorpus{entries: flat.entries}
-	// accept(row): exclude child/dead rows (corpusSnapshot exclusion) then apply the
-	// §7.4 metadata filter pushdown, all BEFORE scoring.
-	accept := func(row int) bool {
-		entry := &flat.entries[row]
-		if entry.child || entry.dead {
-			return false
-		}
-		return matchesFilters(entry.metadata, filters)
-	}
 	ds := newDefaultScorer(flat.quantizer)
-	hits := ds.scoreTopKOver(corpus, pq, k, accept)
+	var hits []ScoredHit
+	if c.matryoshka != nil {
+		var filterBits *roaringBitset
+		if len(filters) > 0 && flat.metaIdx != nil {
+			filterBits, _ = flat.metaIdx.Match(filters)
+		}
+		if mh, err := c.matryoshka.search(flat, query, k, filterBits); err == nil {
+			hits = mh
+		}
+	}
+	if hits == nil {
+		if len(filters) > 0 && flat.metaIdx != nil {
+			matched, totalLive := flat.metaIdx.Match(filters)
+			if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, k, matched, totalLive); ok {
+				hits = fsHits
+			} else {
+				hits = ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: flat.entries}, pq, k, matched, totalLive)
+			}
+		} else {
+			if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, k, nil, 0); ok {
+				hits = fsHits
+			} else {
+				hits = ds.scoreTopKLiveUnfiltered(flat.entries, pq, k)
+			}
+		}
+	}
 	results := make([]SearchResult, 0, len(hits))
 	for _, h := range hits {
 		entry := &flat.entries[h.Index] // identity mapping: Index == entry slot
@@ -518,48 +924,35 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 	return results
 }
 
-// flatSearchInjected serves the injected-scorer path (e.g. GPU). It builds the
-// row-ordered corpus snapshot the scorer requires (a device scorer adopts it once
-// via SetCorpus, lazily by cardinality), maps ScoredHit.Index back through
-// rowToEntry, and falls back to the certified default scorer if the injected
-// scorer declines the query (§6.2).
 func (c *Collection) flatSearchInjected(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
-	// When coldRecompute or coldRaw (with raw store) and rerankDepth > 1,
-	// overfetch kEff and exact rerank.
-	// storedCode is copied BY VALUE under flat.mu.RLock(); the lock is released
-	// before rerankExact so no lock is held during EncodeBatch / getRaw.
-	// liveCtx carries a snapshot of mutable fields (bitWidth/seed/coldTier) taken
-	// under c.mu.RLock in searchVectorLocal — no unsynchronized reads here (B1b fix).
+	return c.flatSearchWithScorer(flat, c.scorer, query, k, filters, liveCtx)
+}
+
+func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
 	rerankEnabled2 := liveCtx.rerankDepth > 1 && (liveCtx.coldTier == coldRecompute || (liveCtx.coldTier == coldRaw && c.rawStoreEnabled))
 	kFetch := k
 	if rerankEnabled2 {
 		kFetch = k * liveCtx.rerankDepth
 	}
 
+	if len(filters) > 0 {
+		return c.flatSearchLive(flat, query, k, filters, liveCtx)
+	}
+
 	corpus, rowToEntry := flat.corpusSnapshot()
 	if len(corpus) == 0 {
 		return nil
 	}
-	scorer := c.scorerForSearch(flat, corpus, len(filters) > 0)
+	if cs, ok := activeScorer.(corpusSetter); ok {
+		cs.SetCorpus(corpus)
+	}
 
 	flat.mu.RLock()
 	pq := flat.quantizer.PrepareQuery(query)
-	// accept(row) runs the §7.4 filter pushdown on the row's entry metadata.
-	accept := func(row int) bool {
-		entry := flat.entries[rowToEntry[row]]
-		return matchesFilters(entry.metadata, filters)
-	}
-	hits := scorer.ScoreTopK(pq, kFetch, accept)
+	hits := activeScorer.ScoreTopK(pq, kFetch, nil)
 	flat.mu.RUnlock()
-	// An injected scorer (e.g. GPU) may decline a query (k-bounds, re-pack failure)
-	// by returning empty when results were expected — fall back to the default
-	// certified scorer so the query is never silently truncated (§6.2).
 	if len(hits) == 0 && kFetch > 0 && len(corpus) > 0 {
-		ds := newDefaultScorer(flat.quantizer)
-		ds.SetCorpus(corpus)
-		flat.mu.RLock()
-		hits = ds.ScoreTopK(pq, kFetch, accept)
-		flat.mu.RUnlock()
+		return c.flatSearchLive(flat, query, k, filters, liveCtx)
 	}
 	flat.mu.RLock()
 
@@ -777,6 +1170,22 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 	view.bitWidth = c.bitWidth
 	view.seed = c.seed
 	view.dim = c.dim
+	view.autoBM25 = c.autoBM25
+	if c.autoBM25 {
+		view.bm25 = newBM25Index()
+	}
+	var cachedQ *turboquant.IPQuantizer
+	if c.quantizer != nil && c.quantizerDim == c.dim && c.quantizerBit == c.bitWidth && c.quantizerSd == c.seed {
+		cachedQ = c.quantizer
+	} else if c.dim > 0 {
+		switch idx := c.index.(type) {
+		case *index:
+			cachedQ = idx.quantizer
+		case *hnswIndex:
+			cachedQ = idx.flat.quantizer
+		}
+	}
+	view.quantizer = cachedQ
 
 	// Try the view-index cache. Historical view indices are immutable; the live
 	// head is invalidated on write (D7). On hit we reuse the shared *index and only
@@ -791,7 +1200,11 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 		}
 	}
 	if !cached && c.dim > 0 {
-		flat = newIndex(c.dim, c.bitWidth, c.seed)
+		if cachedQ != nil {
+			flat = newIndexWithQuantizer(cachedQ)
+		} else {
+			flat = newIndex(c.dim, c.bitWidth, c.seed)
+		}
 	}
 
 	for id, versions := range c.history {
@@ -815,6 +1228,9 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 		// §3.2 (view): populate the sparse active set OUTSIDE the index guard.
 		if !latest.Tombstone && latest.Sparse != nil {
 			view.sparseSet[id] = latest.Sparse
+		}
+		if !latest.Tombstone && view.bm25 != nil {
+			view.bm25.Upsert(id, latest.Text, latest.Metadata)
 		}
 		// Index population only on a cache miss (a cache hit reuses the built index).
 		if !cached && !latest.Tombstone && flat != nil {
@@ -843,7 +1259,7 @@ func (v *CollectionView) Search(query string, k int, filters ...FilterOption) ([
 	if v.remote != nil {
 		return v.remote.Search(v.name, query, k, filters, v.useAt, v.atClock, false)
 	}
-	vector, err := v.encoder.Encode(query)
+	vector, err := v.encoder.EncodeQuery(query)
 	if err != nil {
 		return nil, err
 	}
@@ -908,12 +1324,13 @@ func (v *CollectionView) SearchVector(query []float32, k int, filters ...FilterO
 			flat.mu.RUnlock() // release before rerankExact (no lock held during forward pass)
 
 			ctx := &viewRerankCtx{
-				encoder:  v.encoder,
-				coldTier: v.coldTier,
-				dim:      v.dim,
-				bitWidth: v.bitWidth,
-				seed:     v.seed,
-				history:  v.history,
+				encoder:   v.encoder,
+				coldTier:  v.coldTier,
+				dim:       v.dim,
+				bitWidth:  v.bitWidth,
+				seed:      v.seed,
+				quantizer: flat.quantizer,
+				history:   v.history,
 			}
 			reranked := rerankExact(ctx, cands, query, k)
 			return candidatesToSearchResults(reranked), nil
@@ -930,7 +1347,7 @@ func (v *CollectionView) SearchParents(query string, k int, opts ...ParentSearch
 	if v.remote != nil {
 		return nil, errors.New("corkscrewdb: SearchParents is unsupported over remote collections in v1")
 	}
-	vector, err := v.encoder.Encode(query)
+	vector, err := v.encoder.EncodeQuery(query)
 	if err != nil {
 		return nil, err
 	}
@@ -991,7 +1408,7 @@ func (c *Collection) RebuildIndex(target IndexType) error {
 		if params.M == 0 && params.EfConstruction == 0 && params.EfSearch == 0 {
 			params = defaultHNSWParams()
 		}
-		hw := newHNSWIndex(c.dim, c.bitWidth, c.seed, params)
+		hw := newHNSWIndexWithQuantizer(c.quantizerLocked(c.dim), params)
 		// Re-insert all live entries directly from stored codes (no raw vector).
 		for id, versions := range c.history {
 			if len(versions) == 0 {
@@ -1076,9 +1493,7 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 	// Step 2-8: hold c.mu for the entire in-memory phase; release before persist.
 	c.mu.Lock()
 
-	oldBitWidth := c.bitWidth
-	oldSeed := c.seed
-	oldQ := turboquant.NewIPWithSeed(c.dim, oldBitWidth, oldSeed)
+	oldQ := c.quantizerLocked(c.dim)
 	newQ := turboquant.NewIPWithSeed(c.dim, bitWidth, seed)
 
 	// Collect all (id, versionIndex) that have non-tombstone dense versions
@@ -1125,7 +1540,7 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 			texts[i] = c.history[ref.id][ref.idx].Text
 		}
 
-		encoded, err := c.encoder.EncodeBatch(texts)
+		encoded, err := c.encoder.EncodeDocuments(texts)
 		if err != nil {
 			c.mu.Unlock()
 			return fmt.Errorf("corkscrewdb: ReQuantize EncodeBatch failed: %w", err)
@@ -1173,14 +1588,18 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 		c.history[key.id][key.idx].Quantized = newCode
 	}
 
-	// Update collection params.
+	// Update collection params and cached quantizer.
 	c.bitWidth = bitWidth
 	c.seed = seed
+	c.quantizer = newQ
+	c.quantizerDim = c.dim
+	c.quantizerBit = bitWidth
+	c.quantizerSd = seed
 
 	// Rebuild the live index at new params — mirror RebuildIndex's re-add loop
 	// but using the new (bitWidth, seed) quantizer embedded in a fresh index.
 	if c.index != nil && c.dim > 0 {
-		newIdx := newIndex(c.dim, bitWidth, seed)
+		newIdx := newIndexWithQuantizer(newQ)
 		for _, id := range ids {
 			versions := c.history[id]
 			if len(versions) == 0 {
@@ -1201,7 +1620,7 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 			if params.M == 0 && params.EfConstruction == 0 && params.EfSearch == 0 {
 				params = defaultHNSWParams()
 			}
-			hw := newHNSWIndex(c.dim, bitWidth, seed, params)
+			hw := newHNSWIndexWithQuantizer(newQ, params)
 			for _, id := range ids {
 				versions := c.history[id]
 				if len(versions) == 0 {
@@ -1289,8 +1708,8 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 		ActorID:      c.clock.ActorID(),
 		WallClock:    time.Now().UTC(),
 	}
-	// Codes are always present (the hot tier).
-	qv := turboquant.NewIPWithSeed(len(vector), c.bitWidth, c.seed).Quantize(vector)
+	// Codes are always present (the hot tier), using the cached quantizer.
+	qv := c.quantizerLocked(len(vector)).Quantize(vector)
 	version.Quantized = &qv
 	version.dim = len(vector)
 	version.Sparse = cloneSparseVector(sparse)
@@ -1329,6 +1748,9 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 	createdDim, err := c.applyVersionLocked(id, version, true)
 	if err != nil {
 		return err
+	}
+	if c.matryoshka != nil {
+		c.matryoshka.recordRaw(id, vector)
 	}
 	if createdDim {
 		return c.db.persistCollectionMeta(c.name, c)
@@ -1421,10 +1843,11 @@ func (c *Collection) applyVersionLocked(id string, version Version, markDirty bo
 		if c.index == nil {
 			// During deferred reopen, build a flat index even for HNSW collections;
 			// the graph is adopted from cache or built once after the freshness check.
+			q := c.quantizerLocked(c.dim)
 			if c.indexType == IndexHNSW && len(latest.Children) == 0 && !c.deferHNSWBuild {
-				c.index = newHNSWIndex(c.dim, c.bitWidth, c.seed, c.hnsw)
+				c.index = newHNSWIndexWithQuantizer(q, c.hnsw)
 			} else {
-				c.index = newIndex(c.dim, c.bitWidth, c.seed)
+				c.index = newIndexWithQuantizer(q)
 			}
 		}
 		switch idx := c.index.(type) {
@@ -1460,6 +1883,16 @@ func (c *Collection) applyVersionLocked(id string, version Version, markDirty bo
 			c.sparseSet = make(map[string]*SparseVector)
 		}
 		c.sparseSet[id] = latest.Sparse
+	}
+	if c.autoBM25 && c.bm25 != nil {
+		if latest.Tombstone {
+			c.bm25.Delete(id)
+		} else {
+			c.bm25.Upsert(id, latest.Text, latest.Metadata)
+		}
+	}
+	if c.matryoshka != nil && latest.Tombstone {
+		c.matryoshka.deleteRaw(id)
 	}
 	c.clock.Witness(version.LamportClock)
 	if markDirty {
@@ -1691,6 +2124,15 @@ func (c *Collection) close() error {
 	}
 	if rawStore != nil {
 		if err := rawStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	c.autoGPUMu.Lock()
+	ag := c.autoGPU
+	c.autoGPU = nil
+	c.autoGPUMu.Unlock()
+	if ag != nil {
+		if err := ag.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

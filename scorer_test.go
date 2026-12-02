@@ -174,13 +174,10 @@ func referenceTopK(qz *turboquant.IPQuantizer, corpus []turboquant.IPQuantized, 
 
 func TestScoreUpperBoundPrunableContract(t *testing.T) {
 	dim := 64
-	// IP bit widths whose MSE stage (bitWidth-1) has an MSE LUT (1/2/4) are
-	// prunable: 2->1, 3->2, 5->4. The non-LUT widths (4/6/7/8 -> MSE stage 3/5/6/7)
-	// must report prunable=false. We cover {2,3,5} prunable and {4,6} non-prunable;
-	// bits 7/8 are the same non-LUT code path but their turboquant quantizers cost
-	// ~12-22s each to construct, so they are left to turboquant's own ip_test.go
-	// (which asserts prunable=false for 4/6/7/8). (Mirrors turboquant ip_test.go.)
-	prunableWidths := map[int]bool{2: true, 3: true, 5: true, 4: false, 6: false}
+	// IP bit widths whose MSE stage (bitWidth-1) has an MSE LUT (1/2/3/4) are
+	// prunable: 2->1, 3->2, 4->3, 5->4. Non-LUT widths (6/7/8 -> MSE stage 5/6/7)
+	// must report prunable=false.
+	prunableWidths := map[int]bool{2: true, 3: true, 4: true, 5: true, 6: false}
 	for bits, wantPrunable := range prunableWidths {
 		qz := turboquant.NewIPWithSeed(dim, bits, int64(1000+bits))
 		pq := qz.PrepareQuery(make([]float32, dim))
@@ -189,11 +186,8 @@ func TestScoreUpperBoundPrunableContract(t *testing.T) {
 			t.Fatalf("ipBitWidth=%d: prunable=%v want %v", bits, prunable, wantPrunable)
 		}
 
-		// For a non-prunable width the scorer must skip ZERO candidates. The prune
-		// branch is gated on `prunable`, so the disable behavior is identical for all
-		// non-LUT widths; we exercise the cheapest representative (bit 4) since
-		// constructing bit 7/8 quantizers is prohibitively slow (turboquant codebook).
-		if !wantPrunable && bits == 4 {
+		// For a non-prunable width the scorer must skip ZERO candidates.
+		if !wantPrunable && bits == 6 {
 			_, corpus := buildScorerCorpus(t, dim, bits, int64(1000+bits), 50)
 			s := newDefaultScorer(qz)
 			s.SetCorpus(corpus)

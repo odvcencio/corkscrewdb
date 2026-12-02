@@ -88,6 +88,71 @@ func (m *Manager) Append(entry Entry) error {
 	return nil
 }
 
+// AppendBatch marshals and commits a batch of WAL entries using a single write
+// and single fsync per touched segment (amortizing fsync across the whole batch).
+func (m *Manager) AppendBatch(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	encoded := make([][]byte, len(entries))
+	totalBytes := 0
+	for i, entry := range entries {
+		data, err := entry.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		encoded[i] = data
+		totalBytes += len(data)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writer == nil {
+		return os.ErrClosed
+	}
+
+	// Fast path: entire batch fits in the current segment (or segment is empty and
+	// this batch becomes its sole payload).
+	if m.activeSize == 0 || m.activeSize+int64(totalBytes) <= m.maxSegmentBytes {
+		buf := make([]byte, 0, totalBytes)
+		for _, chunk := range encoded {
+			buf = append(buf, chunk...)
+		}
+		if err := m.writer.appendEncoded(buf); err != nil {
+			return err
+		}
+		m.activeSize += int64(len(buf))
+		return nil
+	}
+
+	// Segment-boundary path: coalesce contiguous runs per segment and flush once
+	// per segment rotation.
+	var buf []byte
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		if err := m.writer.appendEncoded(buf); err != nil {
+			return err
+		}
+		m.activeSize += int64(len(buf))
+		buf = buf[:0]
+		return nil
+	}
+	for _, chunk := range encoded {
+		if m.activeSize+int64(len(buf)) > 0 && m.activeSize+int64(len(buf))+int64(len(chunk)) > m.maxSegmentBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := m.rotateLocked(); err != nil {
+				return err
+			}
+		}
+		buf = append(buf, chunk...)
+	}
+	return flush()
+}
+
 func (m *Manager) Sync() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

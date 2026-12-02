@@ -749,8 +749,9 @@ func toProtoInfoResponse(resp RPCInfoResponse) *grpcapi.InfoResponse {
 	return &grpcapi.InfoResponse{
 		PackageVersion: resp.PackageVersion,
 		Embedding: &grpcapi.EmbeddingConfig{
-			Id:  resp.Embedding.ID,
-			Dim: int32(resp.Embedding.Dim),
+			Id:                 resp.Embedding.ID,
+			Dim:                int32(resp.Embedding.Dim),
+			BackendFingerprint: resp.Embedding.BackendFingerprint,
 		},
 		Peers:       append([]string(nil), resp.Peers...),
 		Collections: toProtoCollectionInfo(resp.Collections),
@@ -770,8 +771,9 @@ func fromProtoInfoResponse(resp *grpcapi.InfoResponse) RPCInfoResponse {
 	}
 	if embedding := resp.GetEmbedding(); embedding != nil {
 		info.Embedding = embeddingConfig{
-			ID:  embedding.GetId(),
-			Dim: int(embedding.GetDim()),
+			ID:                 embedding.GetId(),
+			Dim:                int(embedding.GetDim()),
+			BackendFingerprint: embedding.GetBackendFingerprint(),
 		}
 	}
 	return info
