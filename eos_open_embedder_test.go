@@ -4,12 +4,15 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -93,14 +96,7 @@ func buildTestXPBTEosPackage(t *testing.T, modelName string, hidden int) string 
 		t.Fatalf("PlanPretrainedBERTImport: %v", err)
 	}
 
-	type stEntry struct {
-		DType   string   `json:"dtype"`
-		Shape   []int    `json:"shape"`
-		Offsets [2]int64 `json:"data_offsets"`
-	}
-	header := make(map[string]stEntry)
-	var offset int64
-	var payload []byte
+	tensors := make(map[string]eosTestTensor)
 	for ti, tensor := range plan.Tensors {
 		if !tensor.Required {
 			continue
@@ -109,7 +105,7 @@ func buildTestXPBTEosPackage(t *testing.T, modelName string, hidden int) string 
 		for _, d := range tensor.Shape {
 			elems *= d
 		}
-		buf := make([]byte, elems*4)
+		values := make([]float32, elems)
 		for i := 0; i < elems; i++ {
 			var v float32
 			if len(tensor.Shape) == 1 {
@@ -125,27 +121,11 @@ func buildTestXPBTEosPackage(t *testing.T, modelName string, hidden int) string 
 				}
 				v = scale * float32(math.Sin(float64(i*17+ti*31)))
 			}
-			binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+			values[i] = v
 		}
-		header[tensor.Name] = stEntry{
-			DType:   "F32",
-			Shape:   tensor.Shape,
-			Offsets: [2]int64{offset, offset + int64(len(buf))},
-		}
-		offset += int64(len(buf))
-		payload = append(payload, buf...)
+		tensors[tensor.Name] = eosTestTensor{shape: tensor.Shape, values: values}
 	}
-	hdrBytes, err := json.Marshal(header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stBuf []byte
-	stBuf = binary.LittleEndian.AppendUint64(stBuf, uint64(len(hdrBytes)))
-	stBuf = append(stBuf, hdrBytes...)
-	stBuf = append(stBuf, payload...)
-	if err := os.WriteFile(filepath.Join(dir, "model.safetensors"), stBuf, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeEosTestSafetensors(t, dir, tensors)
 
 	dirPlan, err := eosruntime.PlanPretrainedBERTImportFromDir(dir, modelName)
 	if err != nil {
@@ -158,6 +138,178 @@ func buildTestXPBTEosPackage(t *testing.T, modelName string, hidden int) string 
 		t.Fatalf("ExportPretrainedBERTPackageFromDirWithOptions: %v", err)
 	}
 	return outPath
+}
+
+type eosTestTensor struct {
+	shape  []int
+	values []float32
+}
+
+func writeEosTestSafetensors(t *testing.T, dir string, tensors map[string]eosTestTensor) {
+	t.Helper()
+	type tensorHeader struct {
+		DType   string `json:"dtype"`
+		Shape   []int  `json:"shape"`
+		Offsets [2]int `json:"data_offsets"`
+	}
+	header := make(map[string]tensorHeader, len(tensors))
+	var payload []byte
+	for _, name := range slices.Sorted(maps.Keys(tensors)) {
+		tensor := tensors[name]
+		offset := len(payload)
+		for _, value := range tensor.values {
+			payload = binary.LittleEndian.AppendUint32(payload, math.Float32bits(value))
+		}
+		header[name] = tensorHeader{DType: "F32", Shape: tensor.shape, Offsets: [2]int{offset, len(payload)}}
+	}
+	headerBytes, err := json.Marshal(header)
+	require.NoError(t, err)
+	data := binary.LittleEndian.AppendUint64(nil, uint64(len(headerBytes)))
+	data = append(data, headerBytes...)
+	data = append(data, payload...)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "model.safetensors"), data, 0o600))
+}
+
+func TestEosDecoderEmbedderProvider(t *testing.T) {
+	path := buildTestEosQwen3Package(t)
+	const text = "hello"
+	const instruction = "Find passages"
+
+	full, err := OpenEosDecoderEmbedderProvider(path, WithEosDecoderQueryInstruction(instruction))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, full.Close()) })
+	require.Equal(t, 4, full.Dim())
+	fullRoles := full.(roleAwareProvider)
+	fullQuery, err := fullRoles.EncodeQuery(text)
+	require.NoError(t, err)
+	fullDoc, err := fullRoles.EncodeDocument(text)
+	require.NoError(t, err)
+	require.NotEqual(t, fullQuery, fullDoc)
+	formattedDoc, err := fullRoles.EncodeDocument("Instruct: " + instruction + "\nQuery: " + text)
+	require.NoError(t, err)
+	require.Equal(t, formattedDoc, fullQuery)
+
+	t.Run("open_matryoshka", func(t *testing.T) {
+		provider, err := OpenEosDecoderEmbedderProvider(path, WithOutputDim(2), WithEosDecoderQueryInstruction(instruction))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, provider.Close()) })
+		checkEosDecoderEmbeddings(t, provider, text, fullQuery, fullDoc)
+
+		fullSpace := full.(interface{ EmbeddingSpaceID() string }).EmbeddingSpaceID()
+		require.NotEmpty(t, fullSpace)
+		require.NotEqual(t, fullSpace, provider.(interface{ EmbeddingSpaceID() string }).EmbeddingSpaceID())
+		require.NotEqual(t, describeEmbeddingProvider(full).ID, describeEmbeddingProvider(provider).ID)
+	})
+
+	t.Run("wrap_without_lm_head", func(t *testing.T) {
+		pkg, err := eosruntime.LoadPretrainedLMPackage(path)
+		require.NoError(t, err)
+		pkg.Model.LMHead = nil
+		emb, err := eosruntime.NewDecoderEmbedder(pkg.Model, instruction)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, emb.Close()) })
+		_, err = NewEosDecoderEmbedderProvider(emb, WithOutputDim(5))
+		require.ErrorContains(t, err, "outside [0, 4]")
+		provider, err := NewEosDecoderEmbedderProvider(emb, WithOutputDim(2), WithEosProviderID("test-qwen3"))
+		require.NoError(t, err)
+		require.Equal(t, "test-qwen3", describeEmbeddingProvider(provider).ID)
+		checkEosDecoderEmbeddings(t, provider, text, fullQuery, fullDoc)
+
+		require.NoError(t, provider.Close())
+		require.NoError(t, provider.Close())
+		_, err = provider.Encode(text)
+		require.ErrorContains(t, err, "closed")
+		_, err = emb.Embed(t.Context(), eosruntime.EmbeddingRoleDocument, text)
+		require.ErrorContains(t, err, "closed")
+	})
+}
+
+func checkEosDecoderEmbeddings(t *testing.T, provider EmbeddingProvider, text string, fullQuery, fullDoc []float32) {
+	t.Helper()
+	require.Equal(t, 2, provider.Dim())
+	roles := provider.(roleAwareProvider)
+	query, err := roles.EncodeQuery(text)
+	require.NoError(t, err)
+	doc, err := roles.EncodeDocument(text)
+	require.NoError(t, err)
+	for _, pair := range []struct{ full, prefix []float32 }{{fullQuery, query}, {fullDoc, doc}} {
+		want := slices.Clone(pair.full[:2])
+		normalizeVector(want)
+		require.InDeltaSlice(t, want, pair.prefix, 1e-6)
+	}
+	encoded, err := provider.Encode(text)
+	require.NoError(t, err)
+	require.Equal(t, query, encoded)
+	other, err := roles.EncodeDocument("world")
+	require.NoError(t, err)
+	require.NotEqual(t, doc, other)
+	texts := []string{text, "  ", "world", text}
+	docs, err := roles.EncodeDocuments(texts)
+	require.NoError(t, err)
+	require.Equal(t, [][]float32{doc, {0, 0}, other, doc}, docs)
+	batch, err := provider.EncodeBatch(texts)
+	require.NoError(t, err)
+	require.Equal(t, docs, batch)
+}
+
+func buildTestEosQwen3Package(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	vocab := map[string]int{"Ġ": 0, "Ċ": 1}
+	for ch := '!'; ch <= '~'; ch++ {
+		vocab[string(ch)] = len(vocab)
+	}
+	tokenizer, err := json.Marshal(map[string]any{
+		"model": map[string]any{"type": "BPE", "vocab": vocab, "merges": []string{}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tokenizer.json"), tokenizer, 0o600))
+
+	const hidden = 4
+	config, err := json.Marshal(map[string]any{
+		"architectures": []string{"Qwen3ForCausalLM"}, "model_type": "qwen3",
+		"vocab_size": len(vocab), "hidden_size": hidden, "intermediate_size": hidden,
+		"num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
+		"head_dim": hidden, "max_position_embeddings": 128,
+		"rms_norm_eps": 1e-6, "rope_theta": 1000000, "tie_word_embeddings": true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), config, 0o600))
+
+	ones := eosTestTensor{shape: []int{hidden}, values: []float32{1, 1, 1, 1}}
+	zero := eosTestTensor{shape: []int{hidden, hidden}, values: make([]float32, hidden*hidden)}
+	identity := eosTestTensor{shape: zero.shape, values: make([]float32, hidden*hidden)}
+	for i := range hidden {
+		identity.values[i*hidden+i] = 1
+	}
+	embeddings := make([]float32, len(vocab)*hidden)
+	for i := range embeddings {
+		embeddings[i] = float32(math.Sin(float64(i*i + i + 1)))
+	}
+	const layer = "model.layers.0."
+	// Zero query and key projections make the last token attend to the
+	// preceding instruction tokens uniformly, so query formatting affects it.
+	writeEosTestSafetensors(t, dir, map[string]eosTestTensor{
+		"model.embed_tokens.weight":               {shape: []int{len(vocab), hidden}, values: embeddings},
+		"model.norm.weight":                       ones,
+		layer + "input_layernorm.weight":          ones,
+		layer + "post_attention_layernorm.weight": ones,
+		layer + "self_attn.q_norm.weight":         ones,
+		layer + "self_attn.k_norm.weight":         ones,
+		layer + "self_attn.q_proj.weight":         zero,
+		layer + "self_attn.k_proj.weight":         zero,
+		layer + "self_attn.v_proj.weight":         identity,
+		layer + "self_attn.o_proj.weight":         identity,
+		layer + "mlp.gate_proj.weight":            zero,
+		layer + "mlp.up_proj.weight":              zero,
+		layer + "mlp.down_proj.weight":            zero,
+	})
+	path := filepath.Join(t.TempDir(), "qwen3-embedder.mll")
+	_, err = eosruntime.ImportPretrainedLMFromDir(eosruntime.PretrainedLMImportOptions{
+		SourceDir: dir, OutPath: path, WeightFormat: eosruntime.WeightFormatF32,
+	})
+	require.NoError(t, err)
+	return path
 }
 
 func verifyProviderDeterminismGate(t *testing.T, p EmbeddingProvider) {

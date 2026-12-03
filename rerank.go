@@ -9,6 +9,33 @@ import (
 	"m31labs.dev/turboquant"
 )
 
+// Reranker scores and reorders search candidates by their relevance to a query.
+// The returned results retain the candidate fields and carry the new scores.
+type Reranker interface {
+	Rerank(query string, candidates []SearchResult) ([]SearchResult, error)
+}
+
+// SearchReranked retrieves up to candidateDepth filtered candidates with Search,
+// reranks them on the caller's side, and returns up to k results. The candidate
+// depth is raised to k when needed.
+func (c *Collection) SearchReranked(query string, k, candidateDepth int, reranker Reranker, filters ...FilterOption) ([]SearchResult, error) {
+	if reranker == nil {
+		return nil, errors.New("corkscrewdb: reranker is required")
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	candidates, err := c.Search(query, max(k, candidateDepth), filters...)
+	if err != nil || len(candidates) == 0 {
+		return candidates, err
+	}
+	results, err := reranker.Rerank(query, candidates)
+	if err != nil {
+		return nil, err
+	}
+	return results[:min(k, len(results))], nil
+}
+
 // candidate is a prospective search result carrying the stored quantized code
 // and source text needed for the drift-check exact rerank (§5, Task 4).
 // storedCode is a BY-VALUE copy of the IPQuantized struct. Copying the struct

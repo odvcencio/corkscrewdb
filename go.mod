@@ -7,7 +7,7 @@ require (
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.11
 	lukechampine.com/blake3 v1.4.1
-	m31labs.dev/eos v0.3.0
+	m31labs.dev/eos v0.4.0
 	m31labs.dev/mll v0.1.0
 	m31labs.dev/turboquant v0.3.0
 )

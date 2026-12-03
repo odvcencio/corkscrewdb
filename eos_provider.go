@@ -23,15 +23,16 @@ var (
 	mllTagXPBT = [4]byte{'X', 'P', 'B', 'T'}
 )
 
-// EosEmbedderOption configures OpenEosEmbedderProvider.
+// EosEmbedderOption configures an Eos embedding provider.
 type EosEmbedderOption func(*eosEmbedderConfig)
 
 type eosEmbedderConfig struct {
-	providerID string
-	outputDim  int
-	maxLength  int
-	batchSize  int
-	hostOnly   bool
+	providerID         string
+	outputDim          int
+	maxLength          int
+	batchSize          int
+	hostOnly           bool
+	decoderInstruction string
 }
 
 // WithOutputDim requests Matryoshka prefix truncation (and L2 re-normalization)
@@ -71,6 +72,24 @@ func WithEosHostOnly() EosEmbedderOption {
 	}
 }
 
+// WithEosDecoderQueryInstruction sets the retrieval instruction for
+// OpenEosDecoderEmbedderProvider. Empty uses Eos's model default.
+func WithEosDecoderQueryInstruction(instruction string) EosEmbedderOption {
+	return func(cfg *eosEmbedderConfig) {
+		cfg.decoderInstruction = strings.TrimSpace(instruction)
+	}
+}
+
+func collectEosEmbedderOptions(opts []EosEmbedderOption) eosEmbedderConfig {
+	var cfg eosEmbedderConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
 // OpenEosEmbedderProvider opens any unified Eos embedder package (single-file
 // XSTE static embedders, XPBT pretrained BERT packages, or legacy sealed
 // embedding packages) via eosruntime.OpenEmbedder.
@@ -83,11 +102,9 @@ func OpenEosEmbedderProvider(artifactPath string, opts ...EosEmbedderOption) (Em
 	if strings.TrimSpace(artifactPath) == "" {
 		return nil, fmt.Errorf("corkscrewdb: Eos artifact path is required")
 	}
-	var cfg eosEmbedderConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
+	cfg := collectEosEmbedderOptions(opts)
+	if cfg.decoderInstruction != "" {
+		return nil, fmt.Errorf("corkscrewdb: decoder query instructions require OpenEosDecoderEmbedderProvider")
 	}
 	eosOpts := make([]eosruntime.OpenEmbedderOption, 0, 4)
 	if cfg.outputDim > 0 {
@@ -159,6 +176,101 @@ func OpenEosEmbedderProvider(artifactPath string, opts ...EosEmbedderOption) (Em
 		isXPBT:      isXPBT,
 		batchSize:   batchSize,
 	}, nil
+}
+
+// OpenEosDecoderEmbedderProvider opens a sealed Eos decoder .mll package.
+// It supports WithOutputDim, WithEosProviderID and WithEosDecoderQueryInstruction.
+// Eos selects the backend, sequence length and serial batching.
+func OpenEosDecoderEmbedderProvider(path string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("corkscrewdb: Eos decoder artifact path is required")
+	}
+	cfg := collectEosEmbedderOptions(opts)
+	if cfg.hostOnly || cfg.maxLength != 0 || (cfg.batchSize != 0 && cfg.batchSize != 1) {
+		return nil, fmt.Errorf("corkscrewdb: Eos decoder embedders use automatic backend selection, the model's maximum length and serial batches")
+	}
+	if cfg.outputDim < 0 {
+		return nil, fmt.Errorf("corkscrewdb: output dim must be >= 0, got %d", cfg.outputDim)
+	}
+	emb, err := eosruntime.OpenDecoderEmbedder(path, cfg.decoderInstruction)
+	if err != nil {
+		return nil, fmt.Errorf("corkscrewdb: open Eos decoder embedder: %w", err)
+	}
+	provider, err := newEosDecoderEmbedderProvider(path, emb, cfg)
+	if err != nil {
+		_ = emb.Close()
+		return nil, err
+	}
+	return provider, nil
+}
+
+// NewEosDecoderEmbedderProvider takes ownership of an Eos decoder embedder
+// on success. It supports WithOutputDim and WithEosProviderID. Use a distinct
+// provider ID for in-memory models that lack a package identity.
+func NewEosDecoderEmbedderProvider(emb *eosruntime.DecoderEmbedder, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	cfg := collectEosEmbedderOptions(opts)
+	if cfg.decoderInstruction != "" || cfg.hostOnly || cfg.maxLength != 0 || (cfg.batchSize != 0 && cfg.batchSize != 1) {
+		return nil, fmt.Errorf("corkscrewdb: wrapped Eos decoder embedders use their existing execution and query settings")
+	}
+	return newEosDecoderEmbedderProvider("", emb, cfg)
+}
+
+func newEosDecoderEmbedderProvider(path string, emb *eosruntime.DecoderEmbedder, cfg eosEmbedderConfig) (EmbeddingProvider, error) {
+	if emb == nil || emb.Dim() <= 0 {
+		return nil, fmt.Errorf("corkscrewdb: a valid Eos decoder embedder is required")
+	}
+	identity := emb.Identity()
+	if cfg.outputDim < 0 || cfg.outputDim > identity.Dim {
+		return nil, fmt.Errorf("corkscrewdb: decoder output dim %d outside [0, %d]", cfg.outputDim, identity.Dim)
+	}
+	if cfg.outputDim > 0 && cfg.outputDim != identity.Dim {
+		identity.Dim = cfg.outputDim
+		if identity.EmbeddingSpaceID != "" {
+			identity.EmbeddingSpaceID += ":d" + strconv.Itoa(identity.Dim)
+		}
+	}
+	id := cfg.providerID
+	if id == "" {
+		id = deriveOpenEmbedderProviderID(path, identity)
+		if identity.EmbeddingSpaceID != "" {
+			id += ":" + identity.EmbeddingSpaceID
+		}
+	}
+	return &eosOpenEmbedderProvider{
+		id:        id,
+		dim:       identity.Dim,
+		embedder:  &eosDecoderEmbedderAdapter{DecoderEmbedder: emb, identity: identity},
+		identity:  identity,
+		queryRole: eosruntime.EmbeddingRoleQuery,
+		docRole:   eosruntime.EmbeddingRoleDocument,
+	}, nil
+}
+
+type eosDecoderEmbedderAdapter struct {
+	*eosruntime.DecoderEmbedder
+	identity eosruntime.EmbedderIdentity
+}
+
+func (e *eosDecoderEmbedderAdapter) Dim() int                              { return e.identity.Dim }
+func (e *eosDecoderEmbedderAdapter) Identity() eosruntime.EmbedderIdentity { return e.identity }
+
+func (e *eosDecoderEmbedderAdapter) Embed(ctx context.Context, role, text string) ([]float32, error) {
+	return e.EmbedWithDim(ctx, role, text, e.Dim())
+}
+
+func (e *eosDecoderEmbedderAdapter) EmbedBatch(ctx context.Context, role string, texts []string) ([][]float32, error) {
+	if e.Dim() == e.DecoderEmbedder.Dim() {
+		return e.DecoderEmbedder.EmbedBatch(ctx, role, texts)
+	}
+	rows := make([][]float32, len(texts))
+	for i, text := range texts {
+		vec, err := e.Embed(ctx, role, text)
+		if err != nil {
+			return nil, fmt.Errorf("embed text %d: %w", i, err)
+		}
+		rows[i] = vec
+	}
+	return rows, nil
 }
 
 func openEosCatalogProvider(alias, modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
@@ -266,13 +378,23 @@ type eosOpenEmbedderProvider struct {
 	isXPBT      bool
 	batchSize   int
 
-	closeMu sync.Mutex
+	closeMu sync.RWMutex
 	closed  bool
 }
+
+var (
+	_ EmbeddingProvider = (*eosOpenEmbedderProvider)(nil)
+	_ roleAwareProvider = (*eosOpenEmbedderProvider)(nil)
+)
 
 func (p *eosOpenEmbedderProvider) encodeRole(role, text string) ([]float32, error) {
 	if p == nil || p.embedder == nil {
 		return nil, fmt.Errorf("corkscrewdb: nil Eos embedder provider")
+	}
+	p.closeMu.RLock()
+	defer p.closeMu.RUnlock()
+	if p.closed {
+		return nil, fmt.Errorf("corkscrewdb: Eos embedder provider is closed")
 	}
 	if strings.TrimSpace(text) == "" {
 		return make([]float32, p.dim), nil
@@ -290,6 +412,11 @@ func (p *eosOpenEmbedderProvider) encodeRole(role, text string) ([]float32, erro
 func (p *eosOpenEmbedderProvider) encodeBatchRole(role string, texts []string) ([][]float32, error) {
 	if p == nil || p.embedder == nil {
 		return nil, fmt.Errorf("corkscrewdb: nil Eos embedder provider")
+	}
+	p.closeMu.RLock()
+	defer p.closeMu.RUnlock()
+	if p.closed {
+		return nil, fmt.Errorf("corkscrewdb: Eos embedder provider is closed")
 	}
 	out := make([][]float32, len(texts))
 	nonblank := make([]string, 0, len(texts))
@@ -370,6 +497,10 @@ func (p *eosOpenEmbedderProvider) ProviderID() string {
 
 func (p *eosOpenEmbedderProvider) Deterministic() bool {
 	if p == nil {
+		return false
+	}
+	// The decoder API does not expose its active backend for recompute pinning.
+	if p.identity.Kind == eosruntime.EmbedderKindDecoder {
 		return false
 	}
 	return !(p.isXPBT && p.batchSize > 1)
