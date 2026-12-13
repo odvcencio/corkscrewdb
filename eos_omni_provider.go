@@ -1,0 +1,249 @@
+package corkscrewdb
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"m31labs.dev/corkscrewdb/internal/omni"
+)
+
+// eosOmniProvider is an EmbeddingProvider backed by a pure-Go Omni embedder
+// model decoded entirely in memory. No temporary extraction directory is
+// required.
+type eosOmniProvider struct {
+	id     string
+	dim    int
+	rawDim int
+	sha256 string
+	mu     sync.RWMutex
+	closed bool
+	model  *omni.Model
+}
+
+var _ EmbeddingProvider = (*eosOmniProvider)(nil)
+
+// newEmbeddedOmniProvider reads an Omni model from assets, verifies its
+// SHA-256 (when expectedSHA256 is non-empty), and decodes it in memory.
+func newEmbeddedOmniProvider(id string, assets fs.FS, path, expectedSHA256 string) (*eosOmniProvider, error) {
+	if assets == nil {
+		return nil, fmt.Errorf("corkscrewdb: embedded Omni assets are required")
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("corkscrewdb: embedded Omni path is required")
+	}
+	data, err := fs.ReadFile(assets, path)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
+	if expected := strings.TrimSpace(expectedSHA256); expected != "" && !strings.EqualFold(sumHex, expected) {
+		return nil, fmt.Errorf("corkscrewdb: embedded Omni SHA-256 mismatch for %q: got %s, want %s", path, sumHex, expected)
+	}
+	model, err := omni.Decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("corkscrewdb: decode Omni model %q: %w", path, err)
+	}
+	if model == nil || model.Dim() <= 0 {
+		return nil, fmt.Errorf("corkscrewdb: Omni model %q returned invalid dimension", path)
+	}
+	return &eosOmniProvider{
+		id:     id,
+		dim:    model.Dim(),
+		rawDim: model.Dim(),
+		sha256: sumHex,
+		model:  model,
+	}, nil
+}
+
+// OpenEosOmniProvider opens a pure-Go Omni embedder (.omni) from disk. It
+// supports Matryoshka truncation via WithOutputDim (with re-normalization)
+// and WithEosProviderID. Decoder query instructions are not supported.
+func OpenEosOmniProvider(path string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("corkscrewdb: Omni artifact path is required")
+	}
+	cfg := collectEosEmbedderOptions(opts)
+	if cfg.decoderInstruction != "" {
+		return nil, fmt.Errorf("corkscrewdb: decoder query instructions require OpenEosDecoderEmbedderProvider")
+	}
+	if cfg.outputDim < 0 {
+		return nil, fmt.Errorf("corkscrewdb: output dim must be >= 0, got %d", cfg.outputDim)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
+	model, err := omni.Decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("corkscrewdb: decode Omni model %q: %w", path, err)
+	}
+	if model == nil || model.Dim() <= 0 {
+		return nil, fmt.Errorf("corkscrewdb: Omni model %q returned invalid dimension", path)
+	}
+	dim := model.Dim()
+	if cfg.outputDim > 0 {
+		if cfg.outputDim > model.Dim() {
+			return nil, fmt.Errorf("corkscrewdb: output dim %d exceeds Omni model dim %d", cfg.outputDim, model.Dim())
+		}
+		dim = cfg.outputDim
+	}
+	providerID := cfg.providerID
+	if providerID == "" {
+		providerID = "eos-omni:" + filepath.Base(path) + ":d" + strconv.Itoa(dim)
+	}
+	if providerID == defaultEosProviderID || providerID == legacyDefaultEosProviderID {
+		providerID = "eos-open:" + providerID
+	}
+	return &eosOmniProvider{
+		id:     providerID,
+		dim:    dim,
+		rawDim: model.Dim(),
+		sha256: sumHex,
+		model:  model,
+	}, nil
+}
+
+// OpenDefaultOmniProvider opens the embedded default Omni embedder. It
+// supports Matryoshka truncation via WithOutputDim (with re-normalization)
+// and WithEosProviderID. Decoder query instructions are not supported.
+// Unless a custom provider ID is given, the provider ID is
+// defaultEosProviderID at the model's raw dimension, or that ID suffixed
+// with ":d<dim>" when truncated.
+func OpenDefaultOmniProvider(opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	cfg := collectEosEmbedderOptions(opts)
+	if cfg.decoderInstruction != "" {
+		return nil, fmt.Errorf("corkscrewdb: decoder query instructions require OpenEosDecoderEmbedderProvider")
+	}
+	if cfg.outputDim < 0 {
+		return nil, fmt.Errorf("corkscrewdb: output dim must be >= 0, got %d", cfg.outputDim)
+	}
+	providerID := cfg.providerID
+	if providerID == "" {
+		providerID = defaultEosProviderID
+	}
+	prov, err := newEmbeddedOmniProvider(providerID, defaultOmniEmbedderAssets, defaultOmniEmbedderAssetPath, defaultOmniEmbedderSHA256)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.outputDim > 0 {
+		if cfg.outputDim > prov.rawDim {
+			return nil, fmt.Errorf("corkscrewdb: output dim %d exceeds Omni model dim %d", cfg.outputDim, prov.rawDim)
+		}
+		prov.dim = cfg.outputDim
+	}
+	if cfg.providerID == "" && prov.dim != prov.rawDim {
+		prov.id = defaultEosProviderID + ":d" + strconv.Itoa(prov.dim)
+	}
+	return prov, nil
+}
+
+func (p *eosOmniProvider) Encode(text string) ([]float32, error) {
+	if p == nil {
+		return nil, fmt.Errorf("corkscrewdb: nil Omni embedder provider")
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return nil, fmt.Errorf("corkscrewdb: Omni embedder provider is closed")
+	}
+	if p.model == nil {
+		return nil, fmt.Errorf("corkscrewdb: nil Omni embedder provider")
+	}
+	if strings.TrimSpace(text) == "" {
+		return make([]float32, p.dim), nil
+	}
+	vec := p.model.Embed(text)
+	if p.dim < p.rawDim {
+		if len(vec) < p.dim {
+			return nil, fmt.Errorf("corkscrewdb: Omni embedder returned dim=%d, want %d", len(vec), p.rawDim)
+		}
+		out := make([]float32, p.dim)
+		copy(out, vec[:p.dim])
+		normalizeVector(out)
+		return out, nil
+	}
+	if len(vec) != p.dim {
+		return nil, fmt.Errorf("corkscrewdb: Omni embedder returned dim=%d, want %d", len(vec), p.dim)
+	}
+	return append([]float32(nil), vec...), nil
+}
+
+func (p *eosOmniProvider) EncodeBatch(texts []string) ([][]float32, error) {
+	// Encode per item for bit-exact parity between Encode and EncodeBatch.
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		vec, err := p.Encode(text)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = vec
+	}
+	return out, nil
+}
+
+func (p *eosOmniProvider) Dim() int {
+	if p == nil {
+		return 0
+	}
+	return p.dim
+}
+
+func (p *eosOmniProvider) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	p.model = nil
+	return nil
+}
+
+func (p *eosOmniProvider) ProviderID() string {
+	if p == nil {
+		return ""
+	}
+	return p.id
+}
+
+// Deterministic reports that this provider's EncodeBatch output is
+// deterministic: EncodeBatch loops single Encode calls, so single==batch
+// is exact by construction.
+func (p *eosOmniProvider) Deterministic() bool {
+	return true
+}
+
+// BackendFingerprint identifies the Omni artifact. It is empty for a nil
+// or closed provider.
+func (p *eosOmniProvider) BackendFingerprint() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed || p.model == nil {
+		return ""
+	}
+	sha := p.sha256
+	if len(sha) > 12 {
+		sha = sha[:12]
+	}
+	fingerprint := "eos-omni:" + sha
+	if p.dim != p.rawDim {
+		fingerprint += ":d" + strconv.Itoa(p.dim)
+	}
+	return fingerprint
+}

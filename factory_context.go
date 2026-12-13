@@ -42,14 +42,27 @@ func WithFactoryContextLanguageFilter(enabled bool) FactoryRepoContextOption {
 	}
 }
 
+// WithFactoryContextReranker attaches a second-stage Reranker (for example
+// *EosCrossEncoderReranker) to FactoryRepoContextProvider. candidateDepth <= 0
+// defaults to max(k*4, 20).
+func WithFactoryContextReranker(r Reranker, candidateDepth int) FactoryRepoContextOption {
+	return func(p *FactoryRepoContextProvider) {
+		p.reranker = r
+		p.rerankDepth = candidateDepth
+	}
+}
+
 // FactoryRepoContextProvider adapts an in-process CorkscrewDB Collection to
 // eosruntime.RepoContextProvider using hybrid Dense + native code-aware BM25F
-// retrieval (falling back to dense Search when AutoBM25 is not enabled).
+// retrieval (falling back to dense Search when AutoBM25 is not enabled), with
+// optional cross-encoder reranking.
 type FactoryRepoContextProvider struct {
 	coll           *Collection
 	topK           int
 	maxBytes       int
 	filterLanguage bool
+	reranker       Reranker
+	rerankDepth    int
 }
 
 // NewFactoryRepoContextProvider constructs an in-process CorkscrewDB
@@ -118,23 +131,30 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 
 	var results []SearchResult
 	var err error
-	if p.coll.hasAutoBM25() {
-		results, err = p.coll.SearchMulti(MultiQuery{
-			Text:    queryText,
-			Filters: filters,
-		}, k)
-	} else {
-		results, err = p.coll.Search(queryText, k, filters...)
+	searchOnce := func(f []FilterOption) ([]SearchResult, error) {
+		if p.coll.hasAutoBM25() {
+			return p.coll.SearchMulti(MultiQuery{
+				Text:             queryText,
+				Filters:          f,
+				Reranker:         p.reranker,
+				RerankCandidates: p.rerankDepth,
+			}, k)
+		}
+		if p.reranker != nil {
+			depth := p.rerankDepth
+			if depth <= 0 {
+				depth = max(k*4, 20)
+			}
+			return p.coll.SearchReranked(queryText, k, depth, p.reranker, f...)
+		}
+		return p.coll.Search(queryText, k, f...)
 	}
+	results, err = searchOnce(filters)
 	if err != nil {
 		return "", err
 	}
 	if len(results) == 0 && len(filters) > 0 {
-		if p.coll.hasAutoBM25() {
-			results, err = p.coll.SearchMulti(MultiQuery{Text: queryText}, k)
-		} else {
-			results, err = p.coll.Search(queryText, k)
-		}
+		results, err = searchOnce(nil)
 		if err != nil {
 			return "", err
 		}

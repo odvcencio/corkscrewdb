@@ -185,11 +185,7 @@ func (h *SearchHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	case "bm25":
 		coll := db.Collection(collection, corkscrewdb.WithAutoBM25())
 		if hasAt {
-			results, searchErr = coll.At(atHLC).SearchMulti(corkscrewdb.MultiQuery{
-				Text:    q,
-				Filters: filters,
-				Fusion:  corkscrewdb.WeightedFusion{Dense: 0, Sparse: 1},
-			}, k)
+			results, searchErr = coll.At(atHLC).SearchBM25(q, k, filters...)
 		} else {
 			results, searchErr = coll.SearchBM25(q, k, filters...)
 		}

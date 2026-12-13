@@ -11,18 +11,20 @@ import (
 const multiOverfetch = 100
 
 // MultiQuery describes a hybrid retrieval request across the dense, sparse,
-// and native BM25F channels. At least one of Dense, Sparse, or Text must be
-// present. Text, when Dense is empty, is encoded into Dense via the
-// collection's provider and — when the collection was created WithAutoBM25() —
-// also scored against the per-collection code-aware BM25F inverted index.
-// Fusion selects the policy used to combine channels; nil defaults to
-// RRFFusion{K:60}.
+// and native BM25F channels, optionally followed by a second-stage Reranker.
+// At least one of Dense, Sparse, or Text must be present. Text, when Dense is
+// empty, is encoded into Dense via the collection's provider and — when the
+// collection was created WithAutoBM25() — also scored against the per-collection
+// code-aware BM25F inverted index. Fusion selects the policy used to combine
+// channels; nil defaults to RRFFusion{K:60}.
 type MultiQuery struct {
-	Text    string
-	Dense   []float32
-	Sparse  *SparseVector
-	Filters []FilterOption
-	Fusion  FusionPolicy
+	Text             string
+	Dense            []float32
+	Sparse           *SparseVector
+	Filters          []FilterOption
+	Fusion           FusionPolicy
+	Reranker         Reranker
+	RerankCandidates int
 }
 
 // SearchBM25 runs a direct lexical search against the collection's native
@@ -32,7 +34,10 @@ func (c *Collection) SearchBM25(query string, k int, filters ...FilterOption) ([
 	if err := c.usable(); err != nil {
 		return nil, err
 	}
-	if c.remote != nil || c.db.shouldFederate() {
+	if c.remote != nil {
+		return c.remote.SearchBM25(c.name, query, k, filters, false, 0, false)
+	}
+	if c.db.shouldFederate() {
 		return nil, errMultiVectorRemoteUnsupported
 	}
 	c.mu.RLock()
@@ -55,7 +60,13 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 	if err := c.usable(); err != nil {
 		return nil, err
 	}
-	if c.remote != nil || c.db.shouldFederate() {
+	if c.remote != nil {
+		if q.Reranker == nil && c.db != nil {
+			q.Reranker = c.db.Reranker()
+		}
+		return searchMultiRemote(c.remote, c.name, q, k, false, 0)
+	}
+	if c.db.shouldFederate() {
 		return nil, errMultiVectorRemoteUnsupported
 	}
 
@@ -67,6 +78,7 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 	bm25 := c.bm25
 	snapColdTier := c.coldTier
 	snapRerankDepth := c.rerankDepth
+	snapRawStoreEnabled := c.rawStoreEnabled
 	c.mu.RUnlock()
 
 	if q.Sparse != nil {
@@ -107,15 +119,31 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 		return nil, nil
 	}
 
-	depth := k
+	activeReranker := q.Reranker
+	if activeReranker == nil && c.db != nil {
+		activeReranker = c.db.Reranker()
+	}
+	rerankActive := activeReranker != nil && strings.TrimSpace(q.Text) != ""
+	fuseK := k
+	if rerankActive {
+		candDepth := q.RerankCandidates
+		if candDepth <= 0 {
+			candDepth = max(k*4, 20)
+		}
+		if candDepth < k {
+			candDepth = k
+		}
+		fuseK = candDepth
+	}
+	depth := fuseK
 	if depth < multiOverfetch {
 		depth = multiOverfetch
 	}
 
-	// 1. Dense channel (with exact rerank when coldRecompute and rerankDepth > 1).
+	// 1. Dense channel (with exact rerank when coldRecompute or coldRaw+rawStore and rerankDepth > 1).
 	var denseRanking []SearchResult
 	if densePresent && idx != nil {
-		if snapRerankDepth > 1 && snapColdTier == coldRecompute {
+		if snapRerankDepth > 1 && (snapColdTier == coldRecompute || (snapColdTier == coldRaw && snapRawStoreEnabled)) {
 			var err error
 			denseRanking, err = c.SearchVector(dense, depth, q.Filters...)
 			if err != nil {
@@ -144,7 +172,66 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 		bm25Ranking = c.bm25SearchAndHydrate(bm25, q.Text, depth, q.Filters)
 	}
 
-	return fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, k), nil
+	fused := fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, fuseK)
+	if rerankActive && len(fused) > 0 {
+		reranked, err := activeReranker.Rerank(q.Text, fused)
+		if err != nil {
+			return nil, err
+		}
+		if len(reranked) > k {
+			reranked = reranked[:k]
+		}
+		return reranked, nil
+	}
+	return fused, nil
+}
+
+func searchMultiRemote(remote remoteClient, collection string, q MultiQuery, k int, useAt bool, atClock uint64) ([]SearchResult, error) {
+	if k <= 0 {
+		return nil, nil
+	}
+	rerankActive := q.Reranker != nil && strings.TrimSpace(q.Text) != ""
+	fetchK := k
+	if rerankActive {
+		candDepth := q.RerankCandidates
+		if candDepth <= 0 {
+			candDepth = max(k*4, 20)
+		}
+		if candDepth < k {
+			candDepth = k
+		}
+		fetchK = candDepth
+	}
+	results, err := remote.SearchMulti(RPCSearchMultiRequest{
+		Collection:        collection,
+		Text:              q.Text,
+		Dense:             cloneVector(q.Dense),
+		Sparse:            cloneSparseVector(q.Sparse),
+		Filters:           toRPCFilters(q.Filters),
+		Fusion:            toRPCFusionConfig(q.Fusion),
+		K:                 fetchK,
+		UseAt:             useAt,
+		AtLamport:         atClock,
+		UseServerReranker: !rerankActive,
+		RerankCandidates:  q.RerankCandidates,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rerankActive && len(results) > 0 {
+		reranked, err := q.Reranker.Rerank(q.Text, results)
+		if err != nil {
+			return nil, err
+		}
+		if len(reranked) > k {
+			reranked = reranked[:k]
+		}
+		return reranked, nil
+	}
+	if len(results) > k {
+		results = results[:k]
+	}
+	return results, nil
 }
 
 func (c *Collection) sparseSearchLocked(query *SparseVector, depth int, filters []FilterOption) []SearchResult {
@@ -244,15 +331,72 @@ func fuseMultiRankings(
 	if policy == nil {
 		policy = RRFFusion{K: 60}
 	}
+	// Resolve pointer fusion policies once before dispatching.
+	var wfVal *WeightedFusion
+	switch p := policy.(type) {
+	case WeightedFusion:
+		copyWF := p
+		wfVal = &copyWF
+	case *WeightedFusion:
+		if p == nil {
+			policy = RRFFusion{K: 60}
+		} else {
+			copyWF := *p
+			wfVal = &copyWF
+			policy = copyWF
+		}
+	case *RRFFusion:
+		if p == nil {
+			policy = RRFFusion{K: 60}
+		} else {
+			policy = *p
+		}
+	}
+
 	var fused []SearchResult
 	switch {
 	case sparsePresent && bm25Present:
+		if wfVal != nil {
+			if wfVal.Dense == 0 {
+				denseRanking = nil
+			}
+			if wfVal.Sparse == 0 {
+				sparseRanking = nil
+			}
+			if wfVal.BM25 == 0 {
+				bm25Ranking = nil
+			}
+		}
 		fused = policy.fuse(denseRanking, sparseRanking, bm25Ranking)
 	case sparsePresent:
+		if wfVal != nil {
+			if wfVal.Dense == 0 {
+				denseRanking = nil
+			}
+			if wfVal.Sparse == 0 {
+				sparseRanking = nil
+			}
+		}
 		fused = policy.fuse(denseRanking, sparseRanking)
 	case bm25Present:
+		if wfVal != nil {
+			bm25Weight := wfVal.Sparse
+			if wfVal.BM25 != 0 {
+				bm25Weight = wfVal.BM25
+				policy = WeightedFusion{Dense: wfVal.Dense, Sparse: wfVal.BM25}
+			}
+			if wfVal.Dense == 0 {
+				denseRanking = nil
+			}
+			if bm25Weight == 0 {
+				bm25Ranking = nil
+			}
+		}
 		fused = policy.fuse(denseRanking, bm25Ranking)
 	default:
+		if wfVal != nil && wfVal.Dense == 0 {
+			denseRanking = nil
+		}
 		fused = policy.fuse(denseRanking, nil)
 	}
 	if len(fused) > k {
@@ -261,19 +405,54 @@ func fuseMultiRankings(
 	return fused
 }
 
+// SearchBM25 runs a direct lexical search against the point-in-time view's
+// native code-aware BM25F inverted index.
+func (v *CollectionView) SearchBM25(query string, k int, filters ...FilterOption) ([]SearchResult, error) {
+	if v.err != nil {
+		return nil, v.err
+	}
+	if v.remote != nil {
+		return v.remote.SearchBM25(v.name, query, k, filters, v.useAt, v.atClock, false)
+	}
+	if !v.autoBM25 || v.bm25 == nil {
+		return nil, errors.New("corkscrewdb: SearchBM25 requires a collection created WithAutoBM25")
+	}
+	if k <= 0 || strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	var accept func(id string) bool
+	if len(filters) > 0 {
+		accept = func(id string) bool {
+			versions := v.history[id]
+			if len(versions) == 0 {
+				return false
+			}
+			latest := versions[len(versions)-1]
+			if latest.Tombstone {
+				return false
+			}
+			return matchesFilters(latest.Metadata, filters)
+		}
+	}
+	hits := v.bm25.Search(query, k, accept)
+	return hydrateBM25HitsLocked(v.history, hits), nil
+}
+
 // SearchMulti runs a hybrid (dense + sparse / auto-BM25F) retrieval against the
 // point-in-time view and ALWAYS returns the fused ranking; SearchResult.Score
 // is always the fused score. This is an additive sibling of Collection.SearchMulti.
 //
-// When the view is a coldRecompute collection with rerankDepth > 1 the dense
-// channel is reranked (drift-check exact rerank) before fusion; the sparse/BM25
-// channels are untouched (Task 7). Remote views fall back to errMultiVectorRemoteUnsupported.
+// When the view is a coldRecompute collection (or coldRaw with raw store enabled)
+// and rerankDepth > 1, the dense channel is exact-reranked before fusion.
 func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 	if v.err != nil {
 		return nil, v.err
 	}
 	if v.remote != nil {
-		return nil, errMultiVectorRemoteUnsupported
+		if q.Reranker == nil {
+			q.Reranker = v.reranker
+		}
+		return searchMultiRemote(v.remote, v.name, q, k, v.useAt, v.atClock)
 	}
 
 	if q.Sparse != nil {
@@ -311,14 +490,30 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 		return nil, nil
 	}
 
-	depth := k
+	activeReranker := q.Reranker
+	if activeReranker == nil {
+		activeReranker = v.reranker
+	}
+	rerankActive := activeReranker != nil && strings.TrimSpace(q.Text) != ""
+	fuseK := k
+	if rerankActive {
+		candDepth := q.RerankCandidates
+		if candDepth <= 0 {
+			candDepth = max(k*4, 20)
+		}
+		if candDepth < k {
+			candDepth = k
+		}
+		fuseK = candDepth
+	}
+	depth := fuseK
 	if depth < multiOverfetch {
 		depth = multiOverfetch
 	}
 
 	var denseRanking []SearchResult
 	if densePresent && v.index != nil {
-		if v.rerankDepth > 1 && v.coldTier == coldRecompute {
+		if v.rerankDepth > 1 && (v.coldTier == coldRecompute || (v.coldTier == coldRaw && v.rawStoreEnabled && v.rawStore != nil)) {
 			var err error
 			denseRanking, err = v.SearchVector(dense, depth, q.Filters...)
 			if err != nil {
@@ -373,5 +568,16 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 		bm25Ranking = hydrateBM25HitsLocked(v.history, hits)
 	}
 
-	return fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, k), nil
+	fused := fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, fuseK)
+	if rerankActive && len(fused) > 0 {
+		reranked, err := activeReranker.Rerank(q.Text, fused)
+		if err != nil {
+			return nil, err
+		}
+		if len(reranked) > k {
+			reranked = reranked[:k]
+		}
+		return reranked, nil
+	}
+	return fused, nil
 }

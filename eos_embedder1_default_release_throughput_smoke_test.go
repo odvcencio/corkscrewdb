@@ -189,12 +189,18 @@ func TestEosEmbedder1DefaultReleaseAndThroughputEvidence(t *testing.T) {
 	if err := os.RemoveAll(legacyPath); err != nil {
 		t.Fatalf("reset legacy DB: %v", err)
 	}
-	legacyDB, err := Open(legacyPath)
+	legacyProvider, err := LoadEosProviderWithID(legacyDefaultEosProviderID, filepath.Join("assets", "corkscrewdb-default-embedder", "corkscrewdb-default-embedder.mll"))
+	if err != nil {
+		t.Fatalf("load legacy 256d provider: %v", err)
+	}
+	defer legacyProvider.Close()
+
+	legacyDB, err := Open(legacyPath, WithProvider(legacyProvider))
 	if err != nil {
 		t.Fatalf("open legacy default DB: %v", err)
 	}
-	if legacyDB.manifest.Embedding.ID != defaultEosProviderID || legacyDB.manifest.Embedding.Dim != 256 {
-		t.Fatalf("legacy embedding = %s/%d, want %s/256", legacyDB.manifest.Embedding.ID, legacyDB.manifest.Embedding.Dim, defaultEosProviderID)
+	if legacyDB.manifest.Embedding.ID != legacyDefaultEosProviderID || legacyDB.manifest.Embedding.Dim != 256 {
+		t.Fatalf("legacy embedding = %s/%d, want %s/256", legacyDB.manifest.Embedding.ID, legacyDB.manifest.Embedding.Dim, legacyDefaultEosProviderID)
 	}
 	if err := legacyDB.Close(); err != nil {
 		t.Fatalf("close legacy DB: %v", err)
@@ -204,7 +210,7 @@ func TestEosEmbedder1DefaultReleaseAndThroughputEvidence(t *testing.T) {
 		t.Fatal("expected legacy 256d DB plus imported BGE provider to reject")
 	}
 	mismatchPassed := strings.Contains(mismatchErr.Error(), "embedding config mismatch") &&
-		strings.Contains(mismatchErr.Error(), defaultEosProviderID+"/256") &&
+		strings.Contains(mismatchErr.Error(), legacyDefaultEosProviderID+"/256") &&
 		strings.Contains(mismatchErr.Error(), ImportedBGECandidateProviderID+"/384")
 	if !mismatchPassed {
 		t.Fatalf("mismatch error = %q, want clear provider/dim mismatch", mismatchErr.Error())

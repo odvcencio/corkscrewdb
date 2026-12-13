@@ -236,13 +236,18 @@ func newEosDecoderEmbedderProvider(path string, emb *eosruntime.DecoderEmbedder,
 			id += ":" + identity.EmbeddingSpaceID
 		}
 	}
+	fingerprint := ""
+	if identity.EmbeddingSpaceID != "" {
+		fingerprint = "eos-decoder:" + identity.EmbeddingSpaceID
+	}
 	return &eosOpenEmbedderProvider{
-		id:        id,
-		dim:       identity.Dim,
-		embedder:  &eosDecoderEmbedderAdapter{DecoderEmbedder: emb, identity: identity},
-		identity:  identity,
-		queryRole: eosruntime.EmbeddingRoleQuery,
-		docRole:   eosruntime.EmbeddingRoleDocument,
+		id:          id,
+		dim:         identity.Dim,
+		embedder:    &eosDecoderEmbedderAdapter{DecoderEmbedder: emb, identity: identity},
+		identity:    identity,
+		fingerprint: fingerprint,
+		queryRole:   eosruntime.EmbeddingRoleQuery,
+		docRole:     eosruntime.EmbeddingRoleDocument,
 	}, nil
 }
 
@@ -281,6 +286,53 @@ func openEosCatalogProvider(alias, modelsDir string, opts ...EosEmbedderOption) 
 	return OpenEosEmbedderProvider(resolved, opts...)
 }
 
+// OpenEosCatalogProvider resolves any curated Eos embedder catalog alias (such
+// as "eos-embed-omni-base-6l-q8", "eos-embed-omni-mini-3l-q8", "bge-small-q8",
+// or "arctic-xs-q8") from modelsDir (or $EOS_MODELS_DIR / ~/.eos/models when
+// modelsDir is empty) and opens it via OpenEosEmbedderProvider.
+func OpenEosCatalogProvider(alias, modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider(alias, modelsDir, opts...)
+}
+
+// EosCatalog returns the curated list of Eos embedder catalog entries.
+func EosCatalog() []eosruntime.CatalogEntry {
+	return eosruntime.EmbedderCatalog()
+}
+
+var preferredEosOmniAliases = []string{
+	"eos-embed-omni-v2-large-24l-q8",
+	"eos-embed-omni-v2-large-24l-q4",
+	"eos-embed-omni-v2-pro-12l-q8",
+	"eos-embed-omni-v2-pro-12l-q4",
+	"eos-embed-omni-v2-base-6l-q8",
+	"eos-embed-omni-large-24l-q8",
+	"eos-embed-omni-large-24l-q4",
+	"eos-embed-omni-pro-12l-q8",
+	"eos-embed-omni-pro-12l-q4",
+	"eos-embed-omni-base-6l-q8",
+	"eos-embed-omni-mini-3l-q8",
+	"eos-embed-omni-static-256-q8",
+	"eos-embed-mini-3l-q8",
+	"eos-embed-static-256-q8",
+}
+
+// OpenBestAvailableEosOmniProvider resolves and opens the highest-tier Eos
+// Omni / Suite embedder installed in modelsDir (or $EOS_MODELS_DIR /
+// ~/.eos/models when empty). Unlike Open()'s legacy embedded default, it never
+// falls back silently to hash or legacy 256d embeddings if no Omni model is
+// installed locally.
+func OpenBestAvailableEosOmniProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	for _, alias := range preferredEosOmniAliases {
+		resolved, err := eosruntime.ResolveModelPath(alias, modelsDir)
+		if err != nil {
+			continue
+		}
+		return OpenEosEmbedderProvider(resolved, opts...)
+	}
+	return nil, fmt.Errorf("corkscrewdb: no Eos Omni/Suite embedder found in modelsDir=%q (checked %s); install one with `eos pull eos-embed-omni-mini-3l-q8`",
+		modelsDir, strings.Join(preferredEosOmniAliases, ", "))
+}
+
 // OpenEosMini3LProvider resolves "eos-embed-mini-3l-q8" from modelsDir (or
 // $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty) and opens it via
 // OpenEosEmbedderProvider.
@@ -316,6 +368,36 @@ func OpenEosOmniStatic256Provider(modelsDir string, opts ...EosEmbedderOption) (
 	return openEosCatalogProvider("eos-embed-omni-static-256-q8", modelsDir, opts...)
 }
 
+// OpenEosOmniPro12LProvider resolves "eos-embed-omni-pro-12l-q8" from modelsDir
+// (or $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty).
+func OpenEosOmniPro12LProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider("eos-embed-omni-pro-12l-q8", modelsDir, opts...)
+}
+
+// OpenEosOmniLarge24LProvider resolves "eos-embed-omni-large-24l-q8" from modelsDir
+// (or $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty).
+func OpenEosOmniLarge24LProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider("eos-embed-omni-large-24l-q8", modelsDir, opts...)
+}
+
+// OpenEosOmniV2Base6LProvider resolves "eos-embed-omni-v2-base-6l-q8" from modelsDir
+// (or $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty).
+func OpenEosOmniV2Base6LProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider("eos-embed-omni-v2-base-6l-q8", modelsDir, opts...)
+}
+
+// OpenEosOmniV2Pro12LProvider resolves "eos-embed-omni-v2-pro-12l-q8" from modelsDir
+// (or $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty).
+func OpenEosOmniV2Pro12LProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider("eos-embed-omni-v2-pro-12l-q8", modelsDir, opts...)
+}
+
+// OpenEosOmniV2Large24LProvider resolves "eos-embed-omni-v2-large-24l-q8" from modelsDir
+// (or $EOS_MODELS_DIR / ~/.eos/models when modelsDir is empty).
+func OpenEosOmniV2Large24LProvider(modelsDir string, opts ...EosEmbedderOption) (EmbeddingProvider, error) {
+	return openEosCatalogProvider("eos-embed-omni-v2-large-24l-q8", modelsDir, opts...)
+}
+
 func deriveOpenEmbedderProviderID(artifactPath string, id eosruntime.EmbedderIdentity) string {
 	kind := strings.TrimSpace(id.Kind)
 	if kind == "" {
@@ -332,7 +414,7 @@ func deriveOpenEmbedderProviderID(artifactPath string, id eosruntime.EmbedderIde
 	// Include kind, model name, and output dimension so XSTE/XPBT packages and
 	// Matryoshka truncations never collide with legacy 256d default-embedder DBs.
 	derived := "eos-embedder:" + kind + ":" + name + ":d" + strconv.Itoa(id.Dim)
-	if derived == defaultEosProviderID {
+	if derived == defaultEosProviderID || derived == legacyDefaultEosProviderID {
 		derived = "eos-open:" + derived
 	}
 	return derived
@@ -348,6 +430,12 @@ func isXPBTEmbedderMLL(path string) bool {
 	}
 	_, ok := r.Section(mllTagXPBT)
 	return ok
+}
+
+// IsUnifiedEosEmbedderMLL reports whether path is a unified single-file Eos
+// embedder package (XSTE static or XPBT pretrained BERT).
+func IsUnifiedEosEmbedderMLL(path string) bool {
+	return isUnifiedEosEmbedderMLL(path)
 }
 
 func isUnifiedEosEmbedderMLL(path string) bool {

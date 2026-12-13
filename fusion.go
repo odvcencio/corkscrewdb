@@ -17,11 +17,14 @@ type RRFFusion struct {
 }
 
 // WeightedFusion linearly combines per-ranking min-max-normalized scores.
-// Positional weights: rankings[0] (dense) -> Dense, rankings[1] (sparse) ->
-// Sparse. Weights need not sum to 1; 0 drops a channel; negatives are allowed.
+// Positional weights: Dense -> dense channel, Sparse -> sparse channel,
+// BM25 -> native BM25F channel (for 2-channel dense+BM25F queries where BM25
+// is 0, Sparse is used as the second-channel weight for backward compatibility).
+// Weights need not sum to 1; 0 drops a channel; negatives are allowed.
 type WeightedFusion struct {
 	Dense  float32
 	Sparse float32
+	BM25   float32
 }
 
 // fusedAccumulator collects per-id fused scores plus the first-seen
@@ -81,7 +84,7 @@ func (p RRFFusion) fuse(rankings ...[]SearchResult) []SearchResult {
 		return nil
 	}
 	k := p.K
-	if k == 0 {
+	if k <= 0 {
 		k = 60
 	}
 	acc := newFusedAccumulator()
@@ -97,7 +100,7 @@ func (p WeightedFusion) fuse(rankings ...[]SearchResult) []SearchResult {
 	if allEmpty(rankings) {
 		return nil
 	}
-	weights := []float64{float64(p.Dense), float64(p.Sparse)}
+	weights := []float64{float64(p.Dense), float64(p.Sparse), float64(p.BM25)}
 	acc := newFusedAccumulator()
 	for slot, ranking := range rankings {
 		var w float64

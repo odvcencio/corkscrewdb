@@ -78,15 +78,61 @@ func (c *grpcClient) Info() (RPCInfoResponse, error) {
 	return fromProtoInfoResponse(resp), nil
 }
 
-func (c *grpcClient) EnsureCollection(name string, bitWidth int) error {
-	bits, err := int32FromInt(bitWidth, "bit width")
+func (c *grpcClient) EnsureCollection(req RPCEnsureCollectionRequest) error {
+	bits, err := int32FromInt(req.BitWidth, "bit width")
 	if err != nil {
 		return err
 	}
+	bandDims := make([]int32, len(req.MatryoshkaBandDims))
+	for i, d := range req.MatryoshkaBandDims {
+		bandDims[i] = int32(d)
+	}
+	bandBits := make([]int32, len(req.MatryoshkaBandBits))
+	for i, b := range req.MatryoshkaBandBits {
+		bandBits[i] = int32(b)
+	}
 	_, err = c.client.EnsureCollection(context.Background(), &grpcapi.EnsureCollectionRequest{
-		Token:    c.token,
-		Name:     name,
-		BitWidth: bits,
+		Token:                     c.token,
+		Name:                      req.Name,
+		BitWidth:                  bits,
+		Seed:                      req.Seed,
+		AutoBm25:                  req.AutoBM25,
+		SparseEnabled:             req.SparseEnabled,
+		IndexType:                 req.IndexType,
+		WithoutRawStore:           req.WithoutRawStore,
+		RecomputeRawFromText:      req.RecomputeRawFromText,
+		RerankDepth:               int32(req.RerankDepth),
+		AutoMatryoshka:            req.AutoMatryoshka,
+		MatryoshkaShortlistFactor: int32(req.MatryoshkaShortlist),
+		MatryoshkaBandDims:        bandDims,
+		MatryoshkaBandBits:        bandBits,
+		MatryoshkaUniformBits:     int32(req.MatryoshkaUniformBits),
+		MatryoshkaRounds:          int32(req.MatryoshkaRounds),
+		HnswM:                     int32(req.HNSWM),
+		HnswEfConstruction:        int32(req.HNSWEfConstruction),
+		HnswEfSearch:              int32(req.HNSWEfSearch),
+	})
+	return normalizeTransportError(err)
+}
+
+func (c *grpcClient) PutBatch(collection string, entries []BatchEntry, internal bool) error {
+	pbEntries := make([]*grpcapi.BatchEntry, len(entries))
+	for i, e := range entries {
+		pbEntries[i] = &grpcapi.BatchEntry{
+			Id: e.ID,
+			Entry: toProtoEntry(Entry{
+				Text:     e.Text,
+				Vector:   e.Vector,
+				Metadata: e.Metadata,
+				Sparse:   e.Sparse,
+			}),
+		}
+	}
+	_, err := c.client.PutBatch(context.Background(), &grpcapi.PutBatchRequest{
+		Token:      c.token,
+		Internal:   internal,
+		Collection: collection,
+		Entries:    pbEntries,
 	})
 	return normalizeTransportError(err)
 }
@@ -163,6 +209,190 @@ func (c *grpcClient) SearchVector(collection string, query []float32, k int, fil
 		return nil, normalizeTransportError(err)
 	}
 	return fromProtoSearchResults(resp.GetResults()), nil
+}
+
+func (c *grpcClient) SearchPrefix(collection, query string, prefixDim, k int, filters []FilterOption, useAt bool, atLamport uint64, internal bool) ([]SearchResult, error) {
+	limit, err := int32FromInt(k, "search k")
+	if err != nil {
+		return nil, err
+	}
+	pDim, err := int32FromInt(prefixDim, "prefix dim")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.SearchPrefix(context.Background(), &grpcapi.SearchPrefixRequest{
+		Token:      c.token,
+		Internal:   internal,
+		Collection: collection,
+		Query:      query,
+		PrefixDim:  pDim,
+		K:          limit,
+		Filters:    toProtoRPCFilters(toRPCFilters(filters)),
+		UseAt:      useAt,
+		AtLamport:  atLamport,
+	})
+	if err != nil {
+		return nil, normalizeTransportError(err)
+	}
+	return fromProtoSearchResults(resp.GetResults()), nil
+}
+
+func (c *grpcClient) SearchPrefixVector(collection string, queryPrefix []float32, k int, filters []FilterOption, useAt bool, atLamport uint64, internal bool) ([]SearchResult, error) {
+	limit, err := int32FromInt(k, "search k")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.SearchPrefixVector(context.Background(), &grpcapi.SearchPrefixVectorRequest{
+		Token:       c.token,
+		Internal:    internal,
+		Collection:  collection,
+		QueryPrefix: cloneVector(queryPrefix),
+		K:           limit,
+		Filters:     toProtoRPCFilters(toRPCFilters(filters)),
+		UseAt:       useAt,
+		AtLamport:   atLamport,
+	})
+	if err != nil {
+		return nil, normalizeTransportError(err)
+	}
+	return fromProtoSearchResults(resp.GetResults()), nil
+}
+
+func (c *grpcClient) SearchMulti(req RPCSearchMultiRequest) ([]SearchResult, error) {
+	limit, err := int32FromInt(req.K, "search k")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.SearchMulti(context.Background(), &grpcapi.SearchMultiRequest{
+		Token:             c.token,
+		Internal:          req.Internal,
+		Collection:        req.Collection,
+		Text:              req.Text,
+		Dense:             cloneVector(req.Dense),
+		Sparse:            toProtoSparseBlock(toWALSparse(req.Sparse)),
+		Filters:           toProtoRPCFilters(req.Filters),
+		Fusion:            toProtoFusionConfig(req.Fusion),
+		K:                 limit,
+		UseAt:             req.UseAt,
+		AtLamport:         req.AtLamport,
+		UseServerReranker: req.UseServerReranker,
+		RerankCandidates:  int32(req.RerankCandidates),
+	})
+	if err != nil {
+		return nil, normalizeTransportError(err)
+	}
+	return fromProtoSearchResults(resp.GetResults()), nil
+}
+
+func (c *grpcClient) SearchBM25(collection, query string, k int, filters []FilterOption, useAt bool, atLamport uint64, internal bool) ([]SearchResult, error) {
+	limit, err := int32FromInt(k, "search k")
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.SearchBM25(context.Background(), &grpcapi.SearchBM25Request{
+		Token:      c.token,
+		Internal:   internal,
+		Collection: collection,
+		Query:      query,
+		K:          limit,
+		Filters:    toProtoRPCFilters(toRPCFilters(filters)),
+		UseAt:      useAt,
+		AtLamport:  atLamport,
+	})
+	if err != nil {
+		return nil, normalizeTransportError(err)
+	}
+	return fromProtoSearchResults(resp.GetResults()), nil
+}
+
+func ttlMillis(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	return ms
+}
+
+func (c *grpcClient) AcquireEntityLock(req EntityLockRequest) (EntityLease, error) {
+	resp, err := c.client.AcquireEntityLock(context.Background(), &grpcapi.AcquireEntityLockRequest{
+		Token:     c.token,
+		FilePath:  req.FilePath,
+		Entity:    req.Entity,
+		Source:    req.Source,
+		StartByte: req.StartByte,
+		EndByte:   req.EndByte,
+		Owner:     req.Owner,
+		TtlMs:     ttlMillis(req.TTL),
+	})
+	if err != nil {
+		return EntityLease{}, normalizeTransportError(err)
+	}
+	if resp.GetConflict() {
+		return EntityLease{}, &EntityLockConflictError{
+			RequestedFile:   resp.GetRequestedFile(),
+			RequestedEntity: resp.GetRequestedEntity(),
+			Holder:          fromProtoEntityLease(resp.GetHolder()),
+		}
+	}
+	return fromProtoEntityLease(resp.GetLease()), nil
+}
+
+func (c *grpcClient) RenewEntityLock(leaseID, owner string, ttl time.Duration) (EntityLease, error) {
+	resp, err := c.client.RenewEntityLock(context.Background(), &grpcapi.RenewEntityLockRequest{
+		Token:   c.token,
+		LeaseId: leaseID,
+		Owner:   owner,
+		TtlMs:   ttlMillis(ttl),
+	})
+	if err != nil {
+		return EntityLease{}, normalizeTransportError(err)
+	}
+	if resp.GetConflict() {
+		return EntityLease{}, &EntityLockConflictError{
+			RequestedFile:   resp.GetRequestedFile(),
+			RequestedEntity: resp.GetRequestedEntity(),
+			Holder:          fromProtoEntityLease(resp.GetHolder()),
+		}
+	}
+	return fromProtoEntityLease(resp.GetLease()), nil
+}
+
+func (c *grpcClient) ReleaseEntityLock(leaseID, owner string) error {
+	resp, err := c.client.ReleaseEntityLock(context.Background(), &grpcapi.ReleaseEntityLockRequest{
+		Token:   c.token,
+		LeaseId: leaseID,
+		Owner:   owner,
+	})
+	if err != nil {
+		return normalizeTransportError(err)
+	}
+	if resp.GetConflict() {
+		return &EntityLockConflictError{
+			RequestedFile:   resp.GetRequestedFile(),
+			RequestedEntity: resp.GetRequestedEntity(),
+			Holder:          fromProtoEntityLease(resp.GetHolder()),
+		}
+	}
+	return nil
+}
+
+func (c *grpcClient) ListEntityLocks(filePath string) ([]EntityLease, error) {
+	resp, err := c.client.ListEntityLocks(context.Background(), &grpcapi.ListEntityLocksRequest{
+		Token:    c.token,
+		FilePath: filePath,
+	})
+	if err != nil {
+		return nil, normalizeTransportError(err)
+	}
+	pbLeases := resp.GetLeases()
+	out := make([]EntityLease, len(pbLeases))
+	for i, l := range pbLeases {
+		out[i] = fromProtoEntityLease(l)
+	}
+	return out, nil
 }
 
 func (c *grpcClient) History(collection, id string, useAt bool, atLamport uint64, internal bool) ([]Version, error) {
@@ -404,11 +634,57 @@ func (s *grpcServer) Info(_ context.Context, req *grpcapi.InfoRequest) (*grpcapi
 }
 
 func (s *grpcServer) EnsureCollection(_ context.Context, req *grpcapi.EnsureCollectionRequest) (*grpcapi.Empty, error) {
+	bandDims := make([]int, len(req.GetMatryoshkaBandDims()))
+	for i, d := range req.GetMatryoshkaBandDims() {
+		bandDims[i] = int(d)
+	}
+	bandBits := make([]int, len(req.GetMatryoshkaBandBits()))
+	for i, b := range req.GetMatryoshkaBandBits() {
+		bandBits[i] = int(b)
+	}
 	if err := s.handler.EnsureCollection(RPCEnsureCollectionRequest{
-		Token:    req.GetToken(),
-		Name:     req.GetName(),
-		BitWidth: int(req.GetBitWidth()),
-		Seed:     req.GetSeed(),
+		Token:                 req.GetToken(),
+		Name:                  req.GetName(),
+		BitWidth:              int(req.GetBitWidth()),
+		Seed:                  req.GetSeed(),
+		AutoBM25:              req.GetAutoBm25(),
+		SparseEnabled:         req.GetSparseEnabled(),
+		IndexType:             req.GetIndexType(),
+		WithoutRawStore:       req.GetWithoutRawStore(),
+		RecomputeRawFromText:  req.GetRecomputeRawFromText(),
+		RerankDepth:           int(req.GetRerankDepth()),
+		AutoMatryoshka:        req.GetAutoMatryoshka(),
+		MatryoshkaShortlist:   int(req.GetMatryoshkaShortlistFactor()),
+		MatryoshkaBandDims:    bandDims,
+		MatryoshkaBandBits:    bandBits,
+		MatryoshkaUniformBits: int(req.GetMatryoshkaUniformBits()),
+		MatryoshkaRounds:      int(req.GetMatryoshkaRounds()),
+		HNSWM:                 int(req.GetHnswM()),
+		HNSWEfConstruction:    int(req.GetHnswEfConstruction()),
+		HNSWEfSearch:          int(req.GetHnswEfSearch()),
+	}, &RPCEmpty{}); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return &grpcapi.Empty{}, nil
+}
+
+func (s *grpcServer) PutBatch(_ context.Context, req *grpcapi.PutBatchRequest) (*grpcapi.Empty, error) {
+	entries := make([]BatchEntry, len(req.GetEntries()))
+	for i, pb := range req.GetEntries() {
+		ent := fromProtoEntry(pb.GetEntry())
+		entries[i] = BatchEntry{
+			ID:       pb.GetId(),
+			Text:     ent.Text,
+			Vector:   ent.Vector,
+			Metadata: ent.Metadata,
+			Sparse:   ent.Sparse,
+		}
+	}
+	if err := s.handler.PutBatch(RPCPutBatchRequest{
+		Token:      req.GetToken(),
+		Internal:   req.GetInternal(),
+		Collection: req.GetCollection(),
+		Entries:    entries,
 	}, &RPCEmpty{}); err != nil {
 		return nil, grpcStatusError(err)
 	}
@@ -485,6 +761,137 @@ func (s *grpcServer) SearchVector(_ context.Context, req *grpcapi.SearchVectorRe
 		return nil, grpcStatusError(err)
 	}
 	return &grpcapi.SearchResponse{Results: toProtoSearchResults(resp.Results)}, nil
+}
+
+func (s *grpcServer) SearchPrefix(_ context.Context, req *grpcapi.SearchPrefixRequest) (*grpcapi.SearchResponse, error) {
+	var resp RPCSearchResponse
+	if err := s.handler.SearchPrefix(RPCSearchPrefixRequest{
+		Token:      req.GetToken(),
+		Internal:   req.GetInternal(),
+		Collection: req.GetCollection(),
+		Query:      req.GetQuery(),
+		PrefixDim:  int(req.GetPrefixDim()),
+		K:          int(req.GetK()),
+		Filters:    fromProtoRPCFilters(req.GetFilters()),
+		UseAt:      req.GetUseAt(),
+		AtLamport:  req.GetAtLamport(),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return &grpcapi.SearchResponse{Results: toProtoSearchResults(resp.Results)}, nil
+}
+
+func (s *grpcServer) SearchPrefixVector(_ context.Context, req *grpcapi.SearchPrefixVectorRequest) (*grpcapi.SearchResponse, error) {
+	var resp RPCSearchResponse
+	if err := s.handler.SearchPrefixVector(RPCSearchPrefixVectorRequest{
+		Token:       req.GetToken(),
+		Internal:    req.GetInternal(),
+		Collection:  req.GetCollection(),
+		QueryPrefix: cloneVector(req.GetQueryPrefix()),
+		K:           int(req.GetK()),
+		Filters:     fromProtoRPCFilters(req.GetFilters()),
+		UseAt:       req.GetUseAt(),
+		AtLamport:   req.GetAtLamport(),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return &grpcapi.SearchResponse{Results: toProtoSearchResults(resp.Results)}, nil
+}
+
+func (s *grpcServer) SearchMulti(_ context.Context, req *grpcapi.SearchMultiRequest) (*grpcapi.SearchResponse, error) {
+	var resp RPCSearchResponse
+	if err := s.handler.SearchMulti(RPCSearchMultiRequest{
+		Token:             req.GetToken(),
+		Internal:          req.GetInternal(),
+		Collection:        req.GetCollection(),
+		Text:              req.GetText(),
+		Dense:             cloneVector(req.GetDense()),
+		Sparse:            fromWALSparse(fromProtoSparseBlock(req.GetSparse())),
+		Filters:           fromProtoRPCFilters(req.GetFilters()),
+		Fusion:            fromProtoFusionConfig(req.GetFusion()),
+		K:                 int(req.GetK()),
+		UseAt:             req.GetUseAt(),
+		AtLamport:         req.GetAtLamport(),
+		UseServerReranker: req.GetUseServerReranker(),
+		RerankCandidates:  int(req.GetRerankCandidates()),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return &grpcapi.SearchResponse{Results: toProtoSearchResults(resp.Results)}, nil
+}
+
+func (s *grpcServer) SearchBM25(_ context.Context, req *grpcapi.SearchBM25Request) (*grpcapi.SearchResponse, error) {
+	var resp RPCSearchResponse
+	if err := s.handler.SearchBM25(RPCSearchBM25Request{
+		Token:      req.GetToken(),
+		Internal:   req.GetInternal(),
+		Collection: req.GetCollection(),
+		Query:      req.GetQuery(),
+		K:          int(req.GetK()),
+		Filters:    fromProtoRPCFilters(req.GetFilters()),
+		UseAt:      req.GetUseAt(),
+		AtLamport:  req.GetAtLamport(),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return &grpcapi.SearchResponse{Results: toProtoSearchResults(resp.Results)}, nil
+}
+
+func (s *grpcServer) AcquireEntityLock(_ context.Context, req *grpcapi.AcquireEntityLockRequest) (*grpcapi.EntityLockResponse, error) {
+	var resp RPCEntityLockResponse
+	if err := s.handler.AcquireEntityLock(RPCAcquireEntityLockRequest{
+		Token:     req.GetToken(),
+		FilePath:  req.GetFilePath(),
+		Entity:    req.GetEntity(),
+		Source:    req.GetSource(),
+		StartByte: req.GetStartByte(),
+		EndByte:   req.GetEndByte(),
+		Owner:     req.GetOwner(),
+		TTL:       time.Duration(req.GetTtlMs()) * time.Millisecond,
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return toProtoEntityLockResponse(resp), nil
+}
+
+func (s *grpcServer) RenewEntityLock(_ context.Context, req *grpcapi.RenewEntityLockRequest) (*grpcapi.EntityLockResponse, error) {
+	var resp RPCEntityLockResponse
+	if err := s.handler.RenewEntityLock(RPCRenewEntityLockRequest{
+		Token:   req.GetToken(),
+		LeaseID: req.GetLeaseId(),
+		Owner:   req.GetOwner(),
+		TTL:     time.Duration(req.GetTtlMs()) * time.Millisecond,
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return toProtoEntityLockResponse(resp), nil
+}
+
+func (s *grpcServer) ReleaseEntityLock(_ context.Context, req *grpcapi.ReleaseEntityLockRequest) (*grpcapi.EntityLockResponse, error) {
+	var resp RPCEntityLockResponse
+	if err := s.handler.ReleaseEntityLock(RPCReleaseEntityLockRequest{
+		Token:   req.GetToken(),
+		LeaseID: req.GetLeaseId(),
+		Owner:   req.GetOwner(),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	return toProtoEntityLockResponse(resp), nil
+}
+
+func (s *grpcServer) ListEntityLocks(_ context.Context, req *grpcapi.ListEntityLocksRequest) (*grpcapi.ListEntityLocksResponse, error) {
+	var resp RPCListEntityLocksResponse
+	if err := s.handler.ListEntityLocks(RPCListEntityLocksRequest{
+		Token:    req.GetToken(),
+		FilePath: req.GetFilePath(),
+	}, &resp); err != nil {
+		return nil, grpcStatusError(err)
+	}
+	out := make([]*grpcapi.EntityLease, len(resp.Leases))
+	for i, l := range resp.Leases {
+		out[i] = toProtoEntityLease(l)
+	}
+	return &grpcapi.ListEntityLocksResponse{Leases: out}, nil
 }
 
 func (s *grpcServer) History(_ context.Context, req *grpcapi.HistoryRequest) (*grpcapi.HistoryResponse, error) {
@@ -731,6 +1138,7 @@ func toProtoEntry(entry Entry) *grpcapi.Entry {
 		Text:     entry.Text,
 		Vector:   cloneVector(entry.Vector),
 		Metadata: cloneMetadata(entry.Metadata),
+		Sparse:   toProtoSparseBlock(toWALSparse(entry.Sparse)),
 	}
 }
 
@@ -742,6 +1150,7 @@ func fromProtoEntry(entry *grpcapi.Entry) Entry {
 		Text:     entry.GetText(),
 		Vector:   cloneVector(entry.GetVector()),
 		Metadata: cloneMetadata(entry.GetMetadata()),
+		Sparse:   fromWALSparse(fromProtoSparseBlock(entry.GetSparse())),
 	}
 }
 
@@ -846,8 +1255,13 @@ func toProtoRPCFilters(filters []RPCFilter) []*grpcapi.Filter {
 	out := make([]*grpcapi.Filter, len(filters))
 	for i, filter := range filters {
 		out[i] = &grpcapi.Filter{
-			Key:   filter.Key,
-			Value: filter.Value,
+			Op:       uint32(filter.Op),
+			Key:      filter.Key,
+			Value:    filter.Value,
+			Values:   append([]string(nil), filter.Values...),
+			MaxValue: filter.MaxVal,
+			HasMin:   filter.HasMin,
+			HasMax:   filter.HasMax,
 		}
 	}
 	return out
@@ -860,9 +1274,92 @@ func fromProtoRPCFilters(filters []*grpcapi.Filter) []RPCFilter {
 	out := make([]RPCFilter, len(filters))
 	for i, filter := range filters {
 		out[i] = RPCFilter{
-			Key:   filter.GetKey(),
-			Value: filter.GetValue(),
+			Op:     uint8(filter.GetOp()),
+			Key:    filter.GetKey(),
+			Value:  filter.GetValue(),
+			Values: append([]string(nil), filter.GetValues()...),
+			MaxVal: filter.GetMaxValue(),
+			HasMin: filter.GetHasMin(),
+			HasMax: filter.GetHasMax(),
 		}
+	}
+	return out
+}
+
+func toProtoFusionConfig(cfg *RPCFusionConfig) *grpcapi.FusionConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &grpcapi.FusionConfig{
+		Kind:         cfg.Kind,
+		RrfK:         int32(cfg.RRFK),
+		DenseWeight:  cfg.DenseWeight,
+		SparseWeight: cfg.SparseWeight,
+		Bm25Weight:   cfg.BM25Weight,
+	}
+}
+
+func fromProtoFusionConfig(cfg *grpcapi.FusionConfig) *RPCFusionConfig {
+	if cfg == nil {
+		return nil
+	}
+	return &RPCFusionConfig{
+		Kind:         cfg.GetKind(),
+		RRFK:         int(cfg.GetRrfK()),
+		DenseWeight:  cfg.GetDenseWeight(),
+		SparseWeight: cfg.GetSparseWeight(),
+		BM25Weight:   cfg.GetBm25Weight(),
+	}
+}
+
+func toProtoEntityLease(l EntityLease) *grpcapi.EntityLease {
+	return &grpcapi.EntityLease{
+		LeaseId:    l.LeaseID,
+		FilePath:   l.FilePath,
+		Entity:     l.Entity,
+		Kind:       l.Kind,
+		Language:   l.Language,
+		StartByte:  l.StartByte,
+		EndByte:    l.EndByte,
+		StartLine:  l.StartLine,
+		EndLine:    l.EndLine,
+		Owner:      l.Owner,
+		AcquiredAt: toProtoTimestamp(l.AcquiredAt),
+		ExpiresAt:  toProtoTimestamp(l.ExpiresAt),
+	}
+}
+
+func fromProtoEntityLease(l *grpcapi.EntityLease) EntityLease {
+	if l == nil {
+		return EntityLease{}
+	}
+	return EntityLease{
+		LeaseID:    l.GetLeaseId(),
+		FilePath:   l.GetFilePath(),
+		Entity:     l.GetEntity(),
+		Kind:       l.GetKind(),
+		Language:   l.GetLanguage(),
+		StartByte:  l.GetStartByte(),
+		EndByte:    l.GetEndByte(),
+		StartLine:  l.GetStartLine(),
+		EndLine:    l.GetEndLine(),
+		Owner:      l.GetOwner(),
+		AcquiredAt: fromProtoTimestamp(l.GetAcquiredAt()),
+		ExpiresAt:  fromProtoTimestamp(l.GetExpiresAt()),
+	}
+}
+
+func toProtoEntityLockResponse(resp RPCEntityLockResponse) *grpcapi.EntityLockResponse {
+	out := &grpcapi.EntityLockResponse{
+		Conflict:        resp.Conflict,
+		RequestedFile:   resp.RequestedFile,
+		RequestedEntity: resp.RequestedEntity,
+	}
+	if resp.Lease.LeaseID != "" || resp.Lease.FilePath != "" {
+		out.Lease = toProtoEntityLease(resp.Lease)
+	}
+	if resp.Conflict {
+		out.Holder = toProtoEntityLease(resp.Holder)
 	}
 	return out
 }

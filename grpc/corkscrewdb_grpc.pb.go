@@ -19,25 +19,34 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	CorkScrewDB_Info_FullMethodName             = "/corkscrewdb.transport.v1.CorkScrewDB/Info"
-	CorkScrewDB_EnsureCollection_FullMethodName = "/corkscrewdb.transport.v1.CorkScrewDB/EnsureCollection"
-	CorkScrewDB_DropCollection_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/DropCollection"
-	CorkScrewDB_Put_FullMethodName              = "/corkscrewdb.transport.v1.CorkScrewDB/Put"
-	CorkScrewDB_PutVector_FullMethodName        = "/corkscrewdb.transport.v1.CorkScrewDB/PutVector"
-	CorkScrewDB_Delete_FullMethodName           = "/corkscrewdb.transport.v1.CorkScrewDB/Delete"
-	CorkScrewDB_Search_FullMethodName           = "/corkscrewdb.transport.v1.CorkScrewDB/Search"
-	CorkScrewDB_SearchVector_FullMethodName     = "/corkscrewdb.transport.v1.CorkScrewDB/SearchVector"
-	CorkScrewDB_History_FullMethodName          = "/corkscrewdb.transport.v1.CorkScrewDB/History"
-	CorkScrewDB_PullEntries_FullMethodName      = "/corkscrewdb.transport.v1.CorkScrewDB/PullEntries"
-	CorkScrewDB_StreamEntries_FullMethodName    = "/corkscrewdb.transport.v1.CorkScrewDB/StreamEntries"
-	CorkScrewDB_PullSnapshot_FullMethodName     = "/corkscrewdb.transport.v1.CorkScrewDB/PullSnapshot"
-	CorkScrewDB_PrepareRebalance_FullMethodName = "/corkscrewdb.transport.v1.CorkScrewDB/PrepareRebalance"
-	CorkScrewDB_CommitRebalance_FullMethodName  = "/corkscrewdb.transport.v1.CorkScrewDB/CommitRebalance"
-	CorkScrewDB_PruneRebalance_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/PruneRebalance"
-	CorkScrewDB_GetRaw_FullMethodName           = "/corkscrewdb.transport.v1.CorkScrewDB/GetRaw"
-	CorkScrewDB_FreezeRebalance_FullMethodName  = "/corkscrewdb.transport.v1.CorkScrewDB/FreezeRebalance"
-	CorkScrewDB_AbortRebalance_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/AbortRebalance"
-	CorkScrewDB_ResolveRebalance_FullMethodName = "/corkscrewdb.transport.v1.CorkScrewDB/ResolveRebalance"
+	CorkScrewDB_Info_FullMethodName               = "/corkscrewdb.transport.v1.CorkScrewDB/Info"
+	CorkScrewDB_EnsureCollection_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/EnsureCollection"
+	CorkScrewDB_DropCollection_FullMethodName     = "/corkscrewdb.transport.v1.CorkScrewDB/DropCollection"
+	CorkScrewDB_Put_FullMethodName                = "/corkscrewdb.transport.v1.CorkScrewDB/Put"
+	CorkScrewDB_PutVector_FullMethodName          = "/corkscrewdb.transport.v1.CorkScrewDB/PutVector"
+	CorkScrewDB_Delete_FullMethodName             = "/corkscrewdb.transport.v1.CorkScrewDB/Delete"
+	CorkScrewDB_Search_FullMethodName             = "/corkscrewdb.transport.v1.CorkScrewDB/Search"
+	CorkScrewDB_SearchVector_FullMethodName       = "/corkscrewdb.transport.v1.CorkScrewDB/SearchVector"
+	CorkScrewDB_SearchPrefix_FullMethodName       = "/corkscrewdb.transport.v1.CorkScrewDB/SearchPrefix"
+	CorkScrewDB_SearchPrefixVector_FullMethodName = "/corkscrewdb.transport.v1.CorkScrewDB/SearchPrefixVector"
+	CorkScrewDB_History_FullMethodName            = "/corkscrewdb.transport.v1.CorkScrewDB/History"
+	CorkScrewDB_PullEntries_FullMethodName        = "/corkscrewdb.transport.v1.CorkScrewDB/PullEntries"
+	CorkScrewDB_StreamEntries_FullMethodName      = "/corkscrewdb.transport.v1.CorkScrewDB/StreamEntries"
+	CorkScrewDB_PullSnapshot_FullMethodName       = "/corkscrewdb.transport.v1.CorkScrewDB/PullSnapshot"
+	CorkScrewDB_PrepareRebalance_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/PrepareRebalance"
+	CorkScrewDB_CommitRebalance_FullMethodName    = "/corkscrewdb.transport.v1.CorkScrewDB/CommitRebalance"
+	CorkScrewDB_PruneRebalance_FullMethodName     = "/corkscrewdb.transport.v1.CorkScrewDB/PruneRebalance"
+	CorkScrewDB_GetRaw_FullMethodName             = "/corkscrewdb.transport.v1.CorkScrewDB/GetRaw"
+	CorkScrewDB_FreezeRebalance_FullMethodName    = "/corkscrewdb.transport.v1.CorkScrewDB/FreezeRebalance"
+	CorkScrewDB_AbortRebalance_FullMethodName     = "/corkscrewdb.transport.v1.CorkScrewDB/AbortRebalance"
+	CorkScrewDB_ResolveRebalance_FullMethodName   = "/corkscrewdb.transport.v1.CorkScrewDB/ResolveRebalance"
+	CorkScrewDB_PutBatch_FullMethodName           = "/corkscrewdb.transport.v1.CorkScrewDB/PutBatch"
+	CorkScrewDB_SearchMulti_FullMethodName        = "/corkscrewdb.transport.v1.CorkScrewDB/SearchMulti"
+	CorkScrewDB_SearchBM25_FullMethodName         = "/corkscrewdb.transport.v1.CorkScrewDB/SearchBM25"
+	CorkScrewDB_AcquireEntityLock_FullMethodName  = "/corkscrewdb.transport.v1.CorkScrewDB/AcquireEntityLock"
+	CorkScrewDB_RenewEntityLock_FullMethodName    = "/corkscrewdb.transport.v1.CorkScrewDB/RenewEntityLock"
+	CorkScrewDB_ReleaseEntityLock_FullMethodName  = "/corkscrewdb.transport.v1.CorkScrewDB/ReleaseEntityLock"
+	CorkScrewDB_ListEntityLocks_FullMethodName    = "/corkscrewdb.transport.v1.CorkScrewDB/ListEntityLocks"
 )
 
 // CorkScrewDBClient is the client API for CorkScrewDB service.
@@ -52,6 +61,8 @@ type CorkScrewDBClient interface {
 	Delete(ctx context.Context, in *DeleteRequest, opts ...grpc.CallOption) (*Empty, error)
 	Search(ctx context.Context, in *SearchRequest, opts ...grpc.CallOption) (*SearchResponse, error)
 	SearchVector(ctx context.Context, in *SearchVectorRequest, opts ...grpc.CallOption) (*SearchResponse, error)
+	SearchPrefix(ctx context.Context, in *SearchPrefixRequest, opts ...grpc.CallOption) (*SearchResponse, error)
+	SearchPrefixVector(ctx context.Context, in *SearchPrefixVectorRequest, opts ...grpc.CallOption) (*SearchResponse, error)
 	History(ctx context.Context, in *HistoryRequest, opts ...grpc.CallOption) (*HistoryResponse, error)
 	PullEntries(ctx context.Context, in *PullEntriesRequest, opts ...grpc.CallOption) (*PullEntriesResponse, error)
 	StreamEntries(ctx context.Context, in *PullEntriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PullEntriesResponse], error)
@@ -63,6 +74,13 @@ type CorkScrewDBClient interface {
 	FreezeRebalance(ctx context.Context, in *FreezeRebalanceRequest, opts ...grpc.CallOption) (*Empty, error)
 	AbortRebalance(ctx context.Context, in *AbortRebalanceRequest, opts ...grpc.CallOption) (*Empty, error)
 	ResolveRebalance(ctx context.Context, in *ResolveRebalanceRequest, opts ...grpc.CallOption) (*ResolveRebalanceResponse, error)
+	PutBatch(ctx context.Context, in *PutBatchRequest, opts ...grpc.CallOption) (*Empty, error)
+	SearchMulti(ctx context.Context, in *SearchMultiRequest, opts ...grpc.CallOption) (*SearchResponse, error)
+	SearchBM25(ctx context.Context, in *SearchBM25Request, opts ...grpc.CallOption) (*SearchResponse, error)
+	AcquireEntityLock(ctx context.Context, in *AcquireEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error)
+	RenewEntityLock(ctx context.Context, in *RenewEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error)
+	ReleaseEntityLock(ctx context.Context, in *ReleaseEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error)
+	ListEntityLocks(ctx context.Context, in *ListEntityLocksRequest, opts ...grpc.CallOption) (*ListEntityLocksResponse, error)
 }
 
 type corkScrewDBClient struct {
@@ -147,6 +165,26 @@ func (c *corkScrewDBClient) SearchVector(ctx context.Context, in *SearchVectorRe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SearchResponse)
 	err := c.cc.Invoke(ctx, CorkScrewDB_SearchVector_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) SearchPrefix(ctx context.Context, in *SearchPrefixRequest, opts ...grpc.CallOption) (*SearchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SearchResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_SearchPrefix_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) SearchPrefixVector(ctx context.Context, in *SearchPrefixVectorRequest, opts ...grpc.CallOption) (*SearchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SearchResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_SearchPrefixVector_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -272,6 +310,76 @@ func (c *corkScrewDBClient) ResolveRebalance(ctx context.Context, in *ResolveReb
 	return out, nil
 }
 
+func (c *corkScrewDBClient) PutBatch(ctx context.Context, in *PutBatchRequest, opts ...grpc.CallOption) (*Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Empty)
+	err := c.cc.Invoke(ctx, CorkScrewDB_PutBatch_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) SearchMulti(ctx context.Context, in *SearchMultiRequest, opts ...grpc.CallOption) (*SearchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SearchResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_SearchMulti_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) SearchBM25(ctx context.Context, in *SearchBM25Request, opts ...grpc.CallOption) (*SearchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SearchResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_SearchBM25_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) AcquireEntityLock(ctx context.Context, in *AcquireEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EntityLockResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_AcquireEntityLock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) RenewEntityLock(ctx context.Context, in *RenewEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EntityLockResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_RenewEntityLock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) ReleaseEntityLock(ctx context.Context, in *ReleaseEntityLockRequest, opts ...grpc.CallOption) (*EntityLockResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EntityLockResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_ReleaseEntityLock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *corkScrewDBClient) ListEntityLocks(ctx context.Context, in *ListEntityLocksRequest, opts ...grpc.CallOption) (*ListEntityLocksResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListEntityLocksResponse)
+	err := c.cc.Invoke(ctx, CorkScrewDB_ListEntityLocks_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CorkScrewDBServer is the server API for CorkScrewDB service.
 // All implementations should embed UnimplementedCorkScrewDBServer
 // for forward compatibility.
@@ -284,6 +392,8 @@ type CorkScrewDBServer interface {
 	Delete(context.Context, *DeleteRequest) (*Empty, error)
 	Search(context.Context, *SearchRequest) (*SearchResponse, error)
 	SearchVector(context.Context, *SearchVectorRequest) (*SearchResponse, error)
+	SearchPrefix(context.Context, *SearchPrefixRequest) (*SearchResponse, error)
+	SearchPrefixVector(context.Context, *SearchPrefixVectorRequest) (*SearchResponse, error)
 	History(context.Context, *HistoryRequest) (*HistoryResponse, error)
 	PullEntries(context.Context, *PullEntriesRequest) (*PullEntriesResponse, error)
 	StreamEntries(*PullEntriesRequest, grpc.ServerStreamingServer[PullEntriesResponse]) error
@@ -295,6 +405,13 @@ type CorkScrewDBServer interface {
 	FreezeRebalance(context.Context, *FreezeRebalanceRequest) (*Empty, error)
 	AbortRebalance(context.Context, *AbortRebalanceRequest) (*Empty, error)
 	ResolveRebalance(context.Context, *ResolveRebalanceRequest) (*ResolveRebalanceResponse, error)
+	PutBatch(context.Context, *PutBatchRequest) (*Empty, error)
+	SearchMulti(context.Context, *SearchMultiRequest) (*SearchResponse, error)
+	SearchBM25(context.Context, *SearchBM25Request) (*SearchResponse, error)
+	AcquireEntityLock(context.Context, *AcquireEntityLockRequest) (*EntityLockResponse, error)
+	RenewEntityLock(context.Context, *RenewEntityLockRequest) (*EntityLockResponse, error)
+	ReleaseEntityLock(context.Context, *ReleaseEntityLockRequest) (*EntityLockResponse, error)
+	ListEntityLocks(context.Context, *ListEntityLocksRequest) (*ListEntityLocksResponse, error)
 }
 
 // UnimplementedCorkScrewDBServer should be embedded to have
@@ -328,6 +445,12 @@ func (UnimplementedCorkScrewDBServer) Search(context.Context, *SearchRequest) (*
 func (UnimplementedCorkScrewDBServer) SearchVector(context.Context, *SearchVectorRequest) (*SearchResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SearchVector not implemented")
 }
+func (UnimplementedCorkScrewDBServer) SearchPrefix(context.Context, *SearchPrefixRequest) (*SearchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SearchPrefix not implemented")
+}
+func (UnimplementedCorkScrewDBServer) SearchPrefixVector(context.Context, *SearchPrefixVectorRequest) (*SearchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SearchPrefixVector not implemented")
+}
 func (UnimplementedCorkScrewDBServer) History(context.Context, *HistoryRequest) (*HistoryResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method History not implemented")
 }
@@ -360,6 +483,27 @@ func (UnimplementedCorkScrewDBServer) AbortRebalance(context.Context, *AbortReba
 }
 func (UnimplementedCorkScrewDBServer) ResolveRebalance(context.Context, *ResolveRebalanceRequest) (*ResolveRebalanceResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ResolveRebalance not implemented")
+}
+func (UnimplementedCorkScrewDBServer) PutBatch(context.Context, *PutBatchRequest) (*Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PutBatch not implemented")
+}
+func (UnimplementedCorkScrewDBServer) SearchMulti(context.Context, *SearchMultiRequest) (*SearchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SearchMulti not implemented")
+}
+func (UnimplementedCorkScrewDBServer) SearchBM25(context.Context, *SearchBM25Request) (*SearchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SearchBM25 not implemented")
+}
+func (UnimplementedCorkScrewDBServer) AcquireEntityLock(context.Context, *AcquireEntityLockRequest) (*EntityLockResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AcquireEntityLock not implemented")
+}
+func (UnimplementedCorkScrewDBServer) RenewEntityLock(context.Context, *RenewEntityLockRequest) (*EntityLockResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RenewEntityLock not implemented")
+}
+func (UnimplementedCorkScrewDBServer) ReleaseEntityLock(context.Context, *ReleaseEntityLockRequest) (*EntityLockResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReleaseEntityLock not implemented")
+}
+func (UnimplementedCorkScrewDBServer) ListEntityLocks(context.Context, *ListEntityLocksRequest) (*ListEntityLocksResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListEntityLocks not implemented")
 }
 func (UnimplementedCorkScrewDBServer) testEmbeddedByValue() {}
 
@@ -521,6 +665,42 @@ func _CorkScrewDB_SearchVector_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CorkScrewDBServer).SearchVector(ctx, req.(*SearchVectorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_SearchPrefix_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SearchPrefixRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).SearchPrefix(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_SearchPrefix_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).SearchPrefix(ctx, req.(*SearchPrefixRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_SearchPrefixVector_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SearchPrefixVectorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).SearchPrefixVector(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_SearchPrefixVector_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).SearchPrefixVector(ctx, req.(*SearchPrefixVectorRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -716,6 +896,132 @@ func _CorkScrewDB_ResolveRebalance_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CorkScrewDB_PutBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PutBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).PutBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_PutBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).PutBatch(ctx, req.(*PutBatchRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_SearchMulti_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SearchMultiRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).SearchMulti(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_SearchMulti_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).SearchMulti(ctx, req.(*SearchMultiRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_SearchBM25_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SearchBM25Request)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).SearchBM25(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_SearchBM25_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).SearchBM25(ctx, req.(*SearchBM25Request))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_AcquireEntityLock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AcquireEntityLockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).AcquireEntityLock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_AcquireEntityLock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).AcquireEntityLock(ctx, req.(*AcquireEntityLockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_RenewEntityLock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RenewEntityLockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).RenewEntityLock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_RenewEntityLock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).RenewEntityLock(ctx, req.(*RenewEntityLockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_ReleaseEntityLock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseEntityLockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).ReleaseEntityLock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_ReleaseEntityLock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).ReleaseEntityLock(ctx, req.(*ReleaseEntityLockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CorkScrewDB_ListEntityLocks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListEntityLocksRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CorkScrewDBServer).ListEntityLocks(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CorkScrewDB_ListEntityLocks_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CorkScrewDBServer).ListEntityLocks(ctx, req.(*ListEntityLocksRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CorkScrewDB_ServiceDesc is the grpc.ServiceDesc for CorkScrewDB service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -756,6 +1062,14 @@ var CorkScrewDB_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _CorkScrewDB_SearchVector_Handler,
 		},
 		{
+			MethodName: "SearchPrefix",
+			Handler:    _CorkScrewDB_SearchPrefix_Handler,
+		},
+		{
+			MethodName: "SearchPrefixVector",
+			Handler:    _CorkScrewDB_SearchPrefixVector_Handler,
+		},
+		{
 			MethodName: "History",
 			Handler:    _CorkScrewDB_History_Handler,
 		},
@@ -794,6 +1108,34 @@ var CorkScrewDB_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResolveRebalance",
 			Handler:    _CorkScrewDB_ResolveRebalance_Handler,
+		},
+		{
+			MethodName: "PutBatch",
+			Handler:    _CorkScrewDB_PutBatch_Handler,
+		},
+		{
+			MethodName: "SearchMulti",
+			Handler:    _CorkScrewDB_SearchMulti_Handler,
+		},
+		{
+			MethodName: "SearchBM25",
+			Handler:    _CorkScrewDB_SearchBM25_Handler,
+		},
+		{
+			MethodName: "AcquireEntityLock",
+			Handler:    _CorkScrewDB_AcquireEntityLock_Handler,
+		},
+		{
+			MethodName: "RenewEntityLock",
+			Handler:    _CorkScrewDB_RenewEntityLock_Handler,
+		},
+		{
+			MethodName: "ReleaseEntityLock",
+			Handler:    _CorkScrewDB_ReleaseEntityLock_Handler,
+		},
+		{
+			MethodName: "ListEntityLocks",
+			Handler:    _CorkScrewDB_ListEntityLocks_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

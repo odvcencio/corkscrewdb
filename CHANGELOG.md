@@ -2,6 +2,25 @@
 
 All notable changes to CorkScrewDB are documented here.
 
+## v0.7.0 — 2026-12-13
+
+### Added
+
+- **Embedded Omni-563K default embedder** — switched `Open()`'s zero-config default provider from the 5.27 MB `.mll` model to the pure-Go **Omni-563K** default embedder (`corkscrewdb-omni-563k-embedder`, `eos-omni-563k-refined.omni`, `554,900` bytes, 512d 1-bit `focus_rotation`, SHA-256 `aaf763e90cd93367f3f3a971572e3826415518ac0e2a31f7be058011537c5285`, `9.5×` smaller with zero temporary directory extraction), added `OpenEosOmniProvider(path, opts...)` (with Matryoshka truncation via `WithOutputDim`), added 512d support to `DefaultMatryoshkaSpec`, and added `.omni` auto-detection to `cmd/corkscrewdb -eos-artifact` while preserving legacy `corkscrewdb-default-embedder` `.mll` open/migration compatibility.
+- **Eos Omni & catalog embedder integration** — `OpenEosCatalogProvider`, `EosCatalog`, `OpenBestAvailableEosOmniProvider`, `IsUnifiedEosEmbedderMLL`, and `WithEosOmniDefaults()` (4-bit TurboQuant, native code-aware BM25F, auto Matryoshka funnel, 4x exact rerank).
+- **Matryoshka prefix funnel (`SearchPrefix` / `SearchPrefixVector`)** — `DefaultMatryoshkaSpec` covering 128d–2048d, `WithAutoMatryoshka`, low-RAM `MatryoshkaIPQuantized` corpus with incremental upsert/tombstone compaction, CRC-checked `matryoshka.mqi` cache, and point-in-time `CollectionView.SearchPrefix`.
+- **Two-stage cross-encoder reranking** — `WithReranker(Reranker)`, `MultiQuery.Reranker` & `RerankCandidates`, `SearchMultiReranked`, `CollectionView.SearchReranked`, `WithFactoryContextReranker`, and nil-safe `EosCrossEncoderReranker.Close()`.
+- **Exclusive DB directory file locking** — OS-backed advisory lock (`Flock`/`LockFileEx` + canonical in-process tracker) acquired on `Open` (`ErrDatabaseLocked`), released on `Close`, with `WithDisableFileLock()` opt-out for tests/custom coordinators.
+- **AST per-entity code locking via `gotreesitter`** — `EntityLockManager`, `DB.AcquireEntityLock` / `RenewEntityLock` / `ReleaseEntityLock` / `ListEntityLocks`, `EntityLockConflictError` (wrapping `ErrEntityLocked`), nested/enclosing span overlap detection, TTL leases, and `Collection.PutCodeFile(...)` for AST entity indexing.
+- **gRPC, CLI, and `cmd/memory` parity** — `PutBatch`, `SearchMulti`, `SearchBM25`, lossless 5-op `Filter`, full `EnsureCollection` options, server-side `WithReranker`, `/locks/{acquire,renew,release}` & `GET /locks`, plus `cmd/corkscrewdb` flags (`-bit-width`, `-eos-model`, `-eos-models-dir`, `-eos-output-dim`, `-eos-max-length`, `-eos-batch-size`, `-eos-host-only`, `-eos-decoder-artifact`, `-eos-query-instruction`, `-eos-reranker`).
+
+### Fixed
+
+- **3-channel `WeightedFusion{Dense, Sparse, BM25}`** — dedicated `BM25` weight channel in hybrid fusion while preserving 2-channel `Dense`+`Sparse` fallback compatibility when `BM25 == 0`.
+- **Exact rerank in `SearchMulti`** — triggers exact rerank on `coldRaw` collections with raw store enabled when `WithRerank(depth > 1)` is configured.
+- **Qwen3 decoder `BackendFingerprint`** — exposes `"eos-decoder:" + EmbeddingSpaceID` for remote/reopen backend-fingerprint verification.
+- **`WithDefaultBitWidth` config propagation** — wired into `Open()` (minimum 2-bit) and `cmd/corkscrewdb -bit-width`.
+
 ## v0.3.0 — 2026-06-18
 
 ### Added

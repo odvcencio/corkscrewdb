@@ -64,7 +64,7 @@ func newHealthHandlerAndPrimary(t *testing.T, materializeAgentMemory bool) (*Hea
 		AddrRW:             listener.Addr().String(),
 		AddrRO:             listener.Addr().String(),
 		CorkscrewDBToken:   token,
-		ExpectedProviderID: "corkscrewdb-default-embedder",
+		ExpectedProviderID: "corkscrewdb-omni-563k-embedder",
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

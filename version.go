@@ -1,3 +1,3 @@
 package corkscrewdb
 
-const PackageVersion = "v0.4.0"
+const PackageVersion = "v0.7.0"

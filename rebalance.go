@@ -967,6 +967,12 @@ func (c *Collection) removeLocalIDs(ids []string) error {
 		// multivector children from the flat index (else pruned children linger and
 		// surface from SearchParents).
 		delete(c.sparseSet, id)
+		if c.bm25 != nil {
+			c.bm25.Delete(id)
+		}
+		if c.matryoshka != nil {
+			c.matryoshka.deleteRaw(id)
+		}
 		if c.index != nil {
 			c.index.Remove(id)
 			if flat, ok := c.index.(*index); ok {

@@ -1,0 +1,202 @@
+package corkscrewdb
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const sampleGoLockSource = `package router
+
+type Server struct {
+	addr string
+}
+
+func (s *Server) HandleHealth() string {
+	return "ok"
+}
+
+func ParseHTTPRequest(raw string) string {
+	return raw
+}
+`
+
+const samplePyLockSource = `class AuthService:
+    def verify_token(self, token):
+        return bool(token)
+
+    def revoke_token(self, token):
+        return True
+
+def standalone_helper(x):
+    return x + 1
+`
+
+func TestEntityLockConcurrentDisjointAndConflict(t *testing.T) {
+	mgr := NewEntityLockManager()
+	src := []byte(sampleGoLockSource)
+
+	// Agent A locks HandleHealth while Agent B locks ParseHTTPRequest in the SAME file.
+	leaseA, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   "HandleHealth",
+		Source:   src,
+		Owner:    "agent-a",
+		TTL:      10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("agent-a Acquire(HandleHealth): %v", err)
+	}
+	if leaseA.Entity != "method:HandleHealth" && leaseA.Entity != "function:HandleHealth" && !strings.Contains(leaseA.Entity, "HandleHealth") {
+		t.Fatalf("unexpected leaseA entity: %q", leaseA.Entity)
+	}
+
+	leaseB, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   "ParseHTTPRequest",
+		Source:   src,
+		Owner:    "agent-b",
+		TTL:      10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("agent-b Acquire(ParseHTTPRequest) in same file should succeed: %v", err)
+	}
+	if leaseB.StartByte <= leaseA.EndByte {
+		t.Fatalf("expected disjoint AST byte spans, got A=[%d,%d) B=[%d,%d)",
+			leaseA.StartByte, leaseA.EndByte, leaseB.StartByte, leaseB.EndByte)
+	}
+
+	// Agent C trying to lock ParseHTTPRequest must conflict with ErrEntityLocked.
+	_, err = mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   "ParseHTTPRequest",
+		Source:   src,
+		Owner:    "agent-c",
+	})
+	if !errors.Is(err, ErrEntityLocked) {
+		t.Fatalf("agent-c conflict err = %v, want ErrEntityLocked", err)
+	}
+	var conflict *EntityLockConflictError
+	if !errors.As(err, &conflict) || conflict.Holder.Owner != "agent-b" {
+		t.Fatalf("expected EntityLockConflictError pointing to agent-b, got %+v", err)
+	}
+
+	// Whole-file lock by agent-c must fail while agent-a/agent-b hold entity locks.
+	_, err = mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   "*",
+		Source:   src,
+		Owner:    "agent-c",
+	})
+	if !errors.Is(err, ErrEntityLocked) {
+		t.Fatalf("whole-file lock conflict err = %v, want ErrEntityLocked", err)
+	}
+
+	// Same owner renewing/re-acquiring the same entity succeeds.
+	renewed, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   leaseA.Entity,
+		Source:   src,
+		Owner:    "agent-a",
+		TTL:      20 * time.Second,
+	})
+	if err != nil || renewed.LeaseID != leaseA.LeaseID {
+		t.Fatalf("re-entrant acquire err=%v renewed=%+v want leaseID=%s", err, renewed, leaseA.LeaseID)
+	}
+
+	// Releasing agent-b allows agent-c to claim ParseHTTPRequest.
+	if err := mgr.Release(leaseB.LeaseID, "agent-b"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if _, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "pkg/router.go",
+		Entity:   "ParseHTTPRequest",
+		Source:   src,
+		Owner:    "agent-c",
+	}); err != nil {
+		t.Fatalf("agent-c Acquire after release: %v", err)
+	}
+}
+
+func TestEntityLockNestedClassMethodOverlapAndTTLExpiry(t *testing.T) {
+	mgr := NewEntityLockManager()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	mgr.nowFn = func() time.Time { return now }
+
+	pySrc := []byte(samplePyLockSource)
+
+	// Agent A locks verify_token inside AuthService.
+	leaseMethod, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "auth/service.py",
+		Entity:   "AuthService.verify_token",
+		Source:   pySrc,
+		Owner:    "agent-a",
+		TTL:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Acquire verify_token: %v", err)
+	}
+
+	// Agent B can lock sibling method revoke_token inside AuthService concurrently!
+	if _, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "auth/service.py",
+		Entity:   "AuthService.revoke_token",
+		Source:   pySrc,
+		Owner:    "agent-b",
+		TTL:      5 * time.Second,
+	}); err != nil {
+		t.Fatalf("Acquire sibling method revoke_token: %v", err)
+	}
+
+	// Agent C trying to lock enclosing class AuthService must conflict due to byte-span overlap.
+	if _, err := mgr.Acquire(EntityLockRequest{
+		FilePath: "auth/service.py",
+		Entity:   "AuthService",
+		Source:   pySrc,
+		Owner:    "agent-c",
+		TTL:      5 * time.Second,
+	}); !errors.Is(err, ErrEntityLocked) {
+		t.Fatalf("expected enclosing class conflict with method lock, got %v", err)
+	}
+
+	// Renew verify_token, advance clock past initial TTL but before renewed TTL.
+	if _, err := mgr.Renew(leaseMethod.LeaseID, "agent-a", 20*time.Second); err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	now = now.Add(6 * time.Second)
+	// revoke_token expired, verify_token is still alive!
+	active := mgr.List("auth/service.py")
+	if len(active) != 1 || active[0].LeaseID != leaseMethod.LeaseID {
+		t.Fatalf("active leases after 6s = %+v, want only renewed verify_token", active)
+	}
+}
+
+func TestPutCodeFileAndHybridSearch(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "code.csdb"), WithProvider(&countingBatchProvider{dim: 32}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	coll := db.Collection("repo", WithBitWidth(4), WithAutoBM25())
+	entities, err := coll.PutCodeFile("pkg/router.go", []byte(sampleGoLockSource), map[string]string{"repo": "corkscrew"})
+	if err != nil {
+		t.Fatalf("PutCodeFile: %v", err)
+	}
+	if len(entities) < 3 {
+		t.Fatalf("expected >= 3 extracted Go entities (Server, HandleHealth, ParseHTTPRequest), got %d: %+v", len(entities), entities)
+	}
+
+	hits, err := coll.SearchMulti(MultiQuery{
+		Text:    "parse http request",
+		Filters: []FilterOption{Filter("language", "go")},
+	}, 3)
+	if err != nil {
+		t.Fatalf("SearchMulti: %v", err)
+	}
+	if len(hits) == 0 || !strings.Contains(hits[0].ID, "ParseHTTPRequest") {
+		t.Fatalf("expected top hit for ParseHTTPRequest, got %+v", hits)
+	}
+}

@@ -9,6 +9,7 @@ import (
 
 	"m31labs.dev/corkscrewdb/replica"
 	walpkg "m31labs.dev/corkscrewdb/wal"
+	"m31labs.dev/turboquant"
 )
 
 // replicaPullResponse aliases replica.PullResponse so the pull handlers do not
@@ -37,10 +38,131 @@ type RPCCollectionInfo struct {
 type RPCEmpty struct{}
 
 type RPCEnsureCollectionRequest struct {
+	Token                    string
+	Name                     string
+	BitWidth                 int
+	Seed                     int64
+	AutoBM25                 bool
+	SparseEnabled            bool
+	IndexType                string
+	WithoutRawStore          bool
+	RecomputeRawFromText     bool
+	RerankDepth              int
+	AutoMatryoshka           bool
+	MatryoshkaShortlist      int
+	MatryoshkaBandDims       []int
+	MatryoshkaBandBits       []int
+	MatryoshkaUniformBits    int
+	MatryoshkaRounds         int
+	HNSWM                    int
+	HNSWEfConstruction     int
+	HNSWEfSearch           int
+}
+
+type RPCPutBatchRequest struct {
+	Token      string
+	Internal   bool
+	Collection string
+	Entries    []BatchEntry
+}
+
+type RPCFusionConfig struct {
+	Kind         string
+	RRFK         int
+	DenseWeight  float32
+	SparseWeight float32
+	BM25Weight   float32
+}
+
+type RPCSearchMultiRequest struct {
+	Token             string
+	Internal          bool
+	Collection        string
+	Text              string
+	Dense             []float32
+	Sparse            *SparseVector
+	Filters           []RPCFilter
+	Fusion            *RPCFusionConfig
+	K                 int
+	UseAt             bool
+	AtLamport         uint64
+	UseServerReranker bool
+	RerankCandidates  int
+}
+
+type RPCSearchBM25Request struct {
+	Token      string
+	Internal   bool
+	Collection string
+	Query      string
+	K          int
+	Filters    []RPCFilter
+	UseAt      bool
+	AtLamport  uint64
+}
+
+type RPCSearchPrefixRequest struct {
+	Token      string
+	Internal   bool
+	Collection string
+	Query      string
+	PrefixDim  int
+	K          int
+	Filters    []RPCFilter
+	UseAt      bool
+	AtLamport  uint64
+}
+
+type RPCSearchPrefixVectorRequest struct {
+	Token       string
+	Internal    bool
+	Collection  string
+	QueryPrefix []float32
+	K           int
+	Filters     []RPCFilter
+	UseAt       bool
+	AtLamport   uint64
+}
+
+type RPCAcquireEntityLockRequest struct {
+	Token     string
+	FilePath  string
+	Entity    string
+	Source    []byte
+	StartByte uint32
+	EndByte   uint32
+	Owner     string
+	TTL       time.Duration
+}
+
+type RPCRenewEntityLockRequest struct {
+	Token   string
+	LeaseID string
+	Owner   string
+	TTL     time.Duration
+}
+
+type RPCReleaseEntityLockRequest struct {
+	Token   string
+	LeaseID string
+	Owner   string
+}
+
+type RPCListEntityLocksRequest struct {
 	Token    string
-	Name     string
-	BitWidth int
-	Seed     int64
+	FilePath string
+}
+
+type RPCEntityLockResponse struct {
+	Lease           EntityLease
+	Conflict        bool
+	Holder          EntityLease
+	RequestedFile   string
+	RequestedEntity string
+}
+
+type RPCListEntityLocksResponse struct {
+	Leases []EntityLease
 }
 
 type RPCPutRequest struct {
@@ -69,8 +191,13 @@ type RPCDeleteRequest struct {
 }
 
 type RPCFilter struct {
-	Key   string
-	Value string
+	Op     uint8
+	Key    string
+	Value  string
+	Values []string
+	MaxVal string
+	HasMin bool
+	HasMax bool
 }
 
 type RPCSearchRequest struct {
@@ -141,6 +268,7 @@ func Connect(addr string, opts ...Option) (*DB, error) {
 		path:        addr,
 		remote:      client,
 		token:       cfg.token,
+		reranker:    cfg.reranker,
 		peers:       append([]string(nil), info.Peers...),
 		manifest:    manifest{ModuleVersion: info.PackageVersion, Embedding: info.Embedding, Shards: cloneShardAssignments(info.Shards)},
 		collections: make(map[string]*Collection),
@@ -168,43 +296,130 @@ func (db *DB) ListenAndServe(addr string) error {
 	return db.Serve(listener)
 }
 
-func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collection {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if existing, ok := db.collections[name]; ok {
-		var cfg collectionConfig
-		for _, opt := range opts {
-			if opt != nil {
-				opt.applyCollection(&cfg)
-			}
-		}
-		if cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth {
-			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
-		}
-		if cfg.bitWidth != 0 && existing.bitWidth == 0 {
-			if err := db.remote.EnsureCollection(name, cfg.bitWidth); err != nil {
-				return &Collection{db: db, name: name, remote: db.remote, err: err}
-			}
-			existing.bitWidth = cfg.bitWidth
-		}
-		return existing
+func ensureReqFromCollectionConfig(name string, cfg collectionConfig) RPCEnsureCollectionRequest {
+	req := RPCEnsureCollectionRequest{
+		Name:                 name,
+		BitWidth:             cfg.bitWidth,
+		Seed:                 cfg.seed,
+		AutoBM25:             cfg.autoBM25,
+		SparseEnabled:        cfg.sparseEnabled,
+		WithoutRawStore:      cfg.rawStoreSet && !cfg.rawStore,
+		RecomputeRawFromText: cfg.recomputeSet,
+		RerankDepth:          cfg.rerankDepth,
+		AutoMatryoshka:       cfg.autoMatryoshka,
+		MatryoshkaShortlist:  cfg.matryoshkaShortMul,
 	}
+	if cfg.indexTypeSet {
+		req.IndexType = indexTypeString(cfg.indexType)
+	}
+	if cfg.hnswSet {
+		req.HNSWM = cfg.hnsw.M
+		req.HNSWEfConstruction = cfg.hnsw.EfConstruction
+		req.HNSWEfSearch = cfg.hnsw.EfSearch
+	}
+	if cfg.matryoshkaEnabled {
+		req.MatryoshkaBandDims = append([]int(nil), cfg.matryoshkaSpec.BandDims...)
+		req.MatryoshkaBandBits = append([]int(nil), cfg.matryoshkaSpec.BandBits...)
+		req.MatryoshkaUniformBits = cfg.matryoshkaSpec.UniformBits
+		req.MatryoshkaRounds = cfg.matryoshkaSpec.Rounds
+	}
+	return req
+}
 
+func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collection {
 	var cfg collectionConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt.applyCollection(&cfg)
 		}
 	}
-	if err := db.remote.EnsureCollection(name, cfg.bitWidth); err != nil {
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if existing, ok := db.collections[name]; ok {
+		if cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth {
+			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
+		}
+		ensured := existing.remoteEnsured
+		needEnsure := ensured == nil ||
+			(cfg.bitWidth != 0 && existing.bitWidth == 0) ||
+			(cfg.seed != 0 && cfg.seed != ensured.seed) ||
+			(cfg.rawStoreSet && (!ensured.rawStoreSet || cfg.rawStore != ensured.rawStore)) ||
+			(cfg.coldTierSet && (!ensured.coldTierSet || cfg.coldTier != ensured.coldTier)) ||
+			(cfg.sparseEnabled && !existing.sparseEnabled) ||
+			(cfg.autoBM25 && !existing.autoBM25) ||
+			(cfg.indexTypeSet && (!ensured.indexTypeSet || cfg.indexType != ensured.indexType)) ||
+			(cfg.rerankDepth > 1 && cfg.rerankDepth != ensured.rerankDepth) ||
+			(cfg.autoMatryoshka && !existing.autoMatryoshka && !ensured.matryoshkaEnabled) ||
+			(cfg.matryoshkaEnabled && (!ensured.matryoshkaEnabled || !matryoshkaSpecsEqual(cfg.matryoshkaSpec, ensured.matryoshkaSpec)))
+		if needEnsure {
+			if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
+				return &Collection{db: db, name: name, remote: db.remote, err: err}
+			}
+			if existing.remoteEnsured == nil {
+				copyCfg := cfg
+				existing.remoteEnsured = &copyCfg
+			} else {
+				if cfg.bitWidth != 0 && existing.bitWidth == 0 {
+					existing.bitWidth = cfg.bitWidth
+					existing.remoteEnsured.bitWidth = cfg.bitWidth
+				}
+				if cfg.seed != 0 {
+					existing.remoteEnsured.seed = cfg.seed
+				}
+				if cfg.rawStoreSet {
+					existing.remoteEnsured.rawStoreSet = true
+					existing.remoteEnsured.rawStore = cfg.rawStore
+				}
+				if cfg.coldTierSet {
+					existing.remoteEnsured.coldTierSet = true
+					existing.remoteEnsured.coldTier = cfg.coldTier
+				}
+				if cfg.sparseEnabled {
+					existing.sparseEnabled = true
+					existing.remoteEnsured.sparseEnabled = true
+				}
+				if cfg.autoBM25 {
+					existing.autoBM25 = true
+					existing.remoteEnsured.autoBM25 = true
+				}
+				if cfg.indexTypeSet {
+					existing.indexType = cfg.indexType
+					existing.remoteEnsured.indexTypeSet = true
+					existing.remoteEnsured.indexType = cfg.indexType
+				}
+				if cfg.rerankDepth > 1 {
+					existing.remoteEnsured.rerankDepth = cfg.rerankDepth
+				}
+				if cfg.autoMatryoshka {
+					existing.autoMatryoshka = true
+					existing.remoteEnsured.autoMatryoshka = true
+				}
+				if cfg.matryoshkaEnabled {
+					existing.remoteEnsured.matryoshkaEnabled = true
+					existing.remoteEnsured.matryoshkaSpec = cfg.matryoshkaSpec
+				}
+			}
+		}
+		return existing
+	}
+
+	if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
 		return &Collection{db: db, name: name, remote: db.remote, err: err}
 	}
+	ensuredCopy := cfg
 	coll := &Collection{
-		db:       db,
-		name:     name,
-		bitWidth: cfg.bitWidth,
-		remote:   db.remote,
+		db:             db,
+		name:           name,
+		bitWidth:       cfg.bitWidth,
+		seed:           cfg.seed,
+		sparseEnabled:  cfg.sparseEnabled,
+		autoBM25:       cfg.autoBM25,
+		autoMatryoshka: cfg.autoMatryoshka,
+		indexType:      cfg.indexType,
+		remote:         db.remote,
+		remoteEnsured:  &ensuredCopy,
 	}
 	db.collections[name] = coll
 	return coll
@@ -218,13 +433,12 @@ func (s *transportServer) Info(req RPCInfoRequest, resp *RPCInfoResponse) error 
 	if err := s.authorize(req.Token); err != nil {
 		return err
 	}
-	*resp = RPCInfoResponse{
-		PackageVersion: PackageVersion,
-		Embedding:      s.db.manifest.Embedding,
-		Peers:          append([]string(nil), s.db.peers...),
-		Collections:    s.db.rpcCollectionInfo(),
-		Shards:         cloneShardAssignments(s.db.manifest.Shards),
+	info, err := s.db.RemoteInfo()
+	if err != nil {
+		return err
 	}
+	info.PackageVersion = PackageVersion
+	*resp = info
 	return nil
 }
 
@@ -239,7 +453,7 @@ func (s *transportServer) EnsureCollection(req RPCEnsureCollectionRequest, _ *RP
 	if err := s.authorize(req.Token); err != nil {
 		return err
 	}
-	opts := make([]CollectionOption, 0, 2)
+	opts := make([]CollectionOption, 0, 8)
 	if req.BitWidth != 0 {
 		opts = append(opts, WithBitWidth(req.BitWidth))
 	}
@@ -248,8 +462,59 @@ func (s *transportServer) EnsureCollection(req RPCEnsureCollectionRequest, _ *RP
 		// collection agrees on codes (§2.3).
 		opts = append(opts, WithQuantizerSeed(req.Seed))
 	}
+	if req.AutoBM25 {
+		opts = append(opts, WithAutoBM25())
+	}
+	if req.SparseEnabled {
+		opts = append(opts, WithSparse())
+	}
+	if req.IndexType == "hnsw" {
+		opts = append(opts, WithIndexType(IndexHNSW))
+	} else if req.IndexType == "flat" {
+		opts = append(opts, WithIndexType(IndexFlat))
+	}
+	if req.HNSWM > 0 || req.HNSWEfConstruction > 0 || req.HNSWEfSearch > 0 {
+		opts = append(opts, WithHNSWParams(HNSWParams{
+			M:              req.HNSWM,
+			EfConstruction: req.HNSWEfConstruction,
+			EfSearch:       req.HNSWEfSearch,
+		}))
+	}
+	if req.WithoutRawStore {
+		opts = append(opts, WithoutRawStore())
+	}
+	if req.RecomputeRawFromText {
+		opts = append(opts, WithRecomputeRawFromText())
+	}
+	if req.RerankDepth > 0 {
+		opts = append(opts, WithRerank(req.RerankDepth))
+	}
+	if len(req.MatryoshkaBandDims) > 0 {
+		opts = append(opts, WithMatryoshkaPrefixFunnel(turboquant.MatryoshkaSpec{
+			BandDims:    append([]int(nil), req.MatryoshkaBandDims...),
+			BandBits:    append([]int(nil), req.MatryoshkaBandBits...),
+			UniformBits: req.MatryoshkaUniformBits,
+			Rounds:      req.MatryoshkaRounds,
+		}, req.MatryoshkaShortlist))
+	} else if req.AutoMatryoshka {
+		opts = append(opts, WithAutoMatryoshka(req.MatryoshkaShortlist))
+	}
 	coll := s.db.Collection(req.Name, opts...)
 	return coll.err
+}
+
+func (s *transportServer) PutBatch(req RPCPutBatchRequest, _ *RPCEmpty) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	if !req.Internal {
+		for _, e := range req.Entries {
+			if err := s.requireLocalOwner(req.Collection, e.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return s.db.Collection(req.Collection).putBatch(req.Entries, !req.Internal)
 }
 
 func (s *transportServer) Put(req RPCPutRequest, _ *RPCEmpty) error {
@@ -326,6 +591,214 @@ func (s *transportServer) SearchVector(req RPCSearchVectorRequest, resp *RPCSear
 	return err
 }
 
+func (s *transportServer) SearchMulti(req RPCSearchMultiRequest, resp *RPCSearchResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	coll := s.db.Collection(req.Collection)
+	mq := MultiQuery{
+		Text:             req.Text,
+		Dense:            cloneVector(req.Dense),
+		Sparse:           cloneSparseVector(req.Sparse),
+		Filters:          fromRPCFilters(req.Filters),
+		Fusion:           fromRPCFusionConfig(req.Fusion),
+		RerankCandidates: req.RerankCandidates,
+	}
+	if req.UseServerReranker {
+		mq.Reranker = s.db.Reranker()
+	}
+	if req.UseAt {
+		results, err := coll.At(req.AtLamport).SearchMulti(mq, req.K)
+		resp.Results = results
+		return err
+	}
+	results, err := coll.SearchMulti(mq, req.K)
+	resp.Results = results
+	return err
+}
+
+func (s *transportServer) SearchPrefix(req RPCSearchPrefixRequest, resp *RPCSearchResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	coll := s.db.Collection(req.Collection)
+	filters := fromRPCFilters(req.Filters)
+	if req.UseAt {
+		results, err := coll.At(req.AtLamport).SearchPrefix(req.Query, req.PrefixDim, req.K, filters...)
+		resp.Results = results
+		return err
+	}
+	results, err := coll.SearchPrefix(req.Query, req.PrefixDim, req.K, filters...)
+	resp.Results = results
+	return err
+}
+
+func (s *transportServer) SearchPrefixVector(req RPCSearchPrefixVectorRequest, resp *RPCSearchResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	coll := s.db.Collection(req.Collection)
+	filters := fromRPCFilters(req.Filters)
+	if req.UseAt {
+		results, err := coll.At(req.AtLamport).SearchPrefixVector(req.QueryPrefix, req.K, filters...)
+		resp.Results = results
+		return err
+	}
+	results, err := coll.SearchPrefixVector(req.QueryPrefix, req.K, filters...)
+	resp.Results = results
+	return err
+}
+
+func (s *transportServer) SearchBM25(req RPCSearchBM25Request, resp *RPCSearchResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	coll := s.db.Collection(req.Collection)
+	filters := fromRPCFilters(req.Filters)
+	if req.UseAt {
+		results, err := coll.At(req.AtLamport).SearchBM25(req.Query, req.K, filters...)
+		resp.Results = results
+		return err
+	}
+	results, err := coll.SearchBM25(req.Query, req.K, filters...)
+	resp.Results = results
+	return err
+}
+
+func (s *transportServer) AcquireEntityLock(req RPCAcquireEntityLockRequest, resp *RPCEntityLockResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	lease, err := s.db.AcquireEntityLock(EntityLockRequest{
+		FilePath:  req.FilePath,
+		Entity:    req.Entity,
+		Source:    req.Source,
+		StartByte: req.StartByte,
+		EndByte:   req.EndByte,
+		Owner:     req.Owner,
+		TTL:       req.TTL,
+	})
+	var conflict *EntityLockConflictError
+	if errors.As(err, &conflict) {
+		*resp = RPCEntityLockResponse{
+			Conflict:        true,
+			Holder:          conflict.Holder,
+			RequestedFile:   conflict.RequestedFile,
+			RequestedEntity: conflict.RequestedEntity,
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	*resp = RPCEntityLockResponse{Lease: lease}
+	return nil
+}
+
+func (s *transportServer) RenewEntityLock(req RPCRenewEntityLockRequest, resp *RPCEntityLockResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	lease, err := s.db.RenewEntityLock(req.LeaseID, req.Owner, req.TTL)
+	var conflict *EntityLockConflictError
+	if errors.As(err, &conflict) {
+		*resp = RPCEntityLockResponse{
+			Conflict:        true,
+			Holder:          conflict.Holder,
+			RequestedFile:   conflict.RequestedFile,
+			RequestedEntity: conflict.RequestedEntity,
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	*resp = RPCEntityLockResponse{Lease: lease}
+	return nil
+}
+
+func (s *transportServer) ReleaseEntityLock(req RPCReleaseEntityLockRequest, resp *RPCEntityLockResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	err := s.db.ReleaseEntityLock(req.LeaseID, req.Owner)
+	var conflict *EntityLockConflictError
+	if errors.As(err, &conflict) {
+		*resp = RPCEntityLockResponse{
+			Conflict:        true,
+			Holder:          conflict.Holder,
+			RequestedFile:   conflict.RequestedFile,
+			RequestedEntity: conflict.RequestedEntity,
+		}
+		return nil
+	}
+	return err
+}
+
+func (s *transportServer) ListEntityLocks(req RPCListEntityLocksRequest, resp *RPCListEntityLocksResponse) error {
+	if err := s.authorize(req.Token); err != nil {
+		return err
+	}
+	leases, err := s.db.ListEntityLocks(req.FilePath)
+	if err != nil {
+		return err
+	}
+	*resp = RPCListEntityLocksResponse{Leases: leases}
+	return nil
+}
+
+func toRPCFusionConfig(policy FusionPolicy) *RPCFusionConfig {
+	if policy == nil {
+		return nil
+	}
+	switch p := policy.(type) {
+	case RRFFusion:
+		return &RPCFusionConfig{Kind: "rrf", RRFK: p.K}
+	case *RRFFusion:
+		if p == nil {
+			return nil
+		}
+		return &RPCFusionConfig{Kind: "rrf", RRFK: p.K}
+	case WeightedFusion:
+		return &RPCFusionConfig{
+			Kind:         "weighted",
+			DenseWeight:  p.Dense,
+			SparseWeight: p.Sparse,
+			BM25Weight:   p.BM25,
+		}
+	case *WeightedFusion:
+		if p == nil {
+			return nil
+		}
+		return &RPCFusionConfig{
+			Kind:         "weighted",
+			DenseWeight:  p.Dense,
+			SparseWeight: p.Sparse,
+			BM25Weight:   p.BM25,
+		}
+	default:
+		return nil
+	}
+}
+
+func fromRPCFusionConfig(cfg *RPCFusionConfig) FusionPolicy {
+	if cfg == nil {
+		return nil
+	}
+	switch cfg.Kind {
+	case "weighted":
+		return WeightedFusion{
+			Dense:  cfg.DenseWeight,
+			Sparse: cfg.SparseWeight,
+			BM25:   cfg.BM25Weight,
+		}
+	case "rrf", "":
+		return RRFFusion{K: cfg.RRFK}
+	default:
+		return RRFFusion{K: cfg.RRFK}
+	}
+}
+
 func (s *transportServer) History(req RPCHistoryRequest, resp *RPCHistoryResponse) error {
 	if err := s.authorize(req.Token); err != nil {
 		return err
@@ -370,7 +843,15 @@ func toRPCFilters(filters []FilterOption) []RPCFilter {
 	}
 	out := make([]RPCFilter, len(filters))
 	for i, filter := range filters {
-		out[i] = RPCFilter{Key: filter.key, Value: filter.value}
+		out[i] = RPCFilter{
+			Op:     uint8(filter.op),
+			Key:    filter.key,
+			Value:  filter.value,
+			Values: append([]string(nil), filter.values...),
+			MaxVal: filter.maxVal,
+			HasMin: filter.hasMin,
+			HasMax: filter.hasMax,
+		}
 	}
 	return out
 }
@@ -381,7 +862,26 @@ func fromRPCFilters(filters []RPCFilter) []FilterOption {
 	}
 	out := make([]FilterOption, len(filters))
 	for i, filter := range filters {
-		out[i] = Filter(filter.Key, filter.Value)
+		switch filterOp(filter.Op) {
+		case filterNeq:
+			out[i] = FilterNotEqual(filter.Key, filter.Value)
+		case filterIn:
+			out[i] = FilterIn(filter.Key, filter.Values...)
+		case filterPrefix:
+			out[i] = FilterPrefix(filter.Key, filter.Value)
+		case filterRange:
+			minBound := filter.Value
+			if !filter.HasMin {
+				minBound = ""
+			}
+			maxBound := filter.MaxVal
+			if !filter.HasMax {
+				maxBound = ""
+			}
+			out[i] = FilterRange(filter.Key, minBound, maxBound)
+		default:
+			out[i] = Filter(filter.Key, filter.Value)
+		}
 	}
 	return out
 }

@@ -29,11 +29,11 @@ var ErrRawUnavailable = errors.New("corkscrewdb: raw vector unavailable")
 // server rejects rather than fanning out (only a federating client fans out).
 var ErrWrongOwner = errors.New("corkscrewdb: key is owned by a different shard")
 
-// errMultiVectorRemoteUnsupported is returned for SearchMulti against a remote
-// or federated collection. Hybrid (dense+sparse) fan-out is out of scope for
-// v0.3.0; the call remains unsupported across the network boundary.
+// errMultiVectorRemoteUnsupported is returned for SearchMulti/SearchBM25/SearchPrefix
+// against a federated collection when shard fan-out is enabled. (Single-node
+// Connect clients support these RPCs natively over gRPC.)
 var errMultiVectorRemoteUnsupported = errors.New(
-	"corkscrewdb: SearchMulti is unsupported over remote/federated collections in v0.3.0")
+	"corkscrewdb: SearchMulti is unsupported over federated collections")
 
 // ErrRebalanceInProgress is returned (retriable) when a write targets a key
 // whose ownership is moving in an in-flight rebalance. The client should retry
@@ -85,3 +85,11 @@ var ErrRecomputeBackendMismatch = errors.New("corkscrewdb: recompute collection 
 // vector detects that the re-quantized codes do not byte-match the stored codes,
 // indicating that the embedding backend has drifted since the codes were written.
 var ErrEmbedderDriftDetected = errors.New("corkscrewdb: embedder drift detected; recomputed codes do not match stored codes")
+
+// ErrDatabaseLocked is returned when another process or handle already holds
+// the exclusive directory lock on the database path.
+var ErrDatabaseLocked = errors.New("corkscrewdb: database directory is locked by another process")
+
+// ErrEntityLocked is returned when another owner already holds a conflicting
+// AST code-entity or file lock.
+var ErrEntityLocked = errors.New("corkscrewdb: code entity is locked by another owner")

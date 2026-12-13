@@ -36,7 +36,7 @@ var (
 
 func isHighBoostMetaKey(k string) bool {
 	switch strings.ToLower(k) {
-	case "title", "name", "symbol", "path", "file", "filepath", "func", "function", "type", "class", "module", "package":
+	case "title", "name", "symbol", "path", "file", "filepath", "file_path", "entity_key", "func", "function", "type", "class", "module", "package":
 		return true
 	default:
 		return false
@@ -286,6 +286,7 @@ func (b *bm25Index) Upsert(key, text string, metadata map[string]string) {
 			tf:    termTF[t],
 		})
 	}
+	b.maybeCompactLocked()
 }
 
 // Delete removes key from the BM25F inverted index.
@@ -298,6 +299,50 @@ func (b *bm25Index) Delete(key string) {
 	}
 	b.deleteDocLocked(docID)
 	delete(b.keyToDoc, key)
+	b.maybeCompactLocked()
+}
+
+func (b *bm25Index) maybeCompactLocked() {
+	dead := len(b.docs) - int(b.docCount)
+	if dead < 256 || dead*2 <= len(b.docs) {
+		return
+	}
+	b.compactLocked()
+}
+
+func (b *bm25Index) compactLocked() {
+	remap := make([]uint32, len(b.docs))
+	newDocs := make([]bm25Doc, 0, int(b.docCount))
+	clear(b.keyToDoc)
+	for oldID, doc := range b.docs {
+		if !doc.alive {
+			continue
+		}
+		newID := uint32(len(newDocs))
+		remap[oldID] = newID
+		newDocs = append(newDocs, doc)
+		b.keyToDoc[doc.key] = newID
+	}
+	for term, pl := range b.postings {
+		write := 0
+		for i := range pl {
+			oldID := int(pl[i].docID)
+			if oldID >= len(b.docs) || !b.docs[oldID].alive {
+				continue
+			}
+			pl[write] = bm25Posting{
+				docID: remap[oldID],
+				tf:    pl[i].tf,
+			}
+			write++
+		}
+		if write == 0 {
+			delete(b.postings, term)
+		} else {
+			b.postings[term] = pl[:write]
+		}
+	}
+	b.docs = newDocs
 }
 
 func (b *bm25Index) deleteDocLocked(docID uint32) {

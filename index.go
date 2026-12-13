@@ -303,6 +303,10 @@ func (idx *index) snapshotEntries() []indexEntry {
 func (idx *index) corpusSnapshot() (corpus []turboquant.IPQuantized, rowToEntry []int) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	return idx.corpusSnapshotLocked()
+}
+
+func (idx *index) corpusSnapshotLocked() (corpus []turboquant.IPQuantized, rowToEntry []int) {
 	corpus = make([]turboquant.IPQuantized, 0, len(idx.entries))
 	rowToEntry = make([]int, 0, len(idx.entries))
 	for i := range idx.entries {

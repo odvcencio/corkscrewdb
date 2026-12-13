@@ -2,24 +2,26 @@
 
 CorkScrewDB is a distributed, versioned vector database in pure Go.
 
-- Text-in and vector-in collection APIs
+- Text-in and vector-in collection APIs, plus AST-aware `PutCodeFile` code indexing via `gotreesitter`
+- Eos Omni & catalog embedders (`OpenEosCatalogProvider`, `OpenBestAvailableEosOmniProvider`, Qwen3 decoder embedder) and BERT cross-encoder reranking (`OpenEosCrossEncoderReranker`)
 - Version history per ID with hybrid logical clocks
-- TurboQuant-backed quantized flat and HNSW search
-- Sparse vectors and hybrid dense+sparse retrieval with RRF or weighted fusion
+- TurboQuant-backed quantized flat and HNSW search, plus Matryoshka prefix funnel (`WithAutoMatryoshka`, `SearchPrefix`, `matryoshka.mqi`)
+- Sparse vectors, native code-aware BM25F (`WithAutoBM25`), and 3-channel hybrid `SearchMulti` (`RRFFusion`, `WeightedFusion{Dense, Sparse, BM25}`) + second-stage reranking
 - Append-only WAL persistence with snapshot recovery
 - Quantized index persistence (`.tqi`) and HNSW graph persistence (`graph.hnsw`)
 - Content-addressed raw vector store (blake3-keyed `.rvs` segments)
 - Recompute cold tier: drop the raw store and re-derive vectors from text for exact rerank (LEANN-style), with a per-candidate drift-check
-- Embedding-space config enforcement
-- Metadata filters and point-in-time collection views with LRU view cache
-- gRPC transport with `Connect(...)` and `Serve(...)`
+- Exclusive DB directory locking (`ErrDatabaseLocked`) and AST per-entity code locks (`AcquireEntityLock`, `ErrEntityLocked`)
+- Embedding-space config & backend-fingerprint enforcement
+- Metadata filters (`Filter`, `FilterNotEqual`, `FilterIn`, `FilterPrefix`, `FilterRange`) and point-in-time collection views with LRU view cache
+- gRPC transport with `Connect(...)` and `Serve(...)` (full parity for batch puts, hybrid/BM25 search, reranking, 5-op filters, and entity locks)
 - Embedded federation with hash-based write routing and fan-out search
 - Explicit shard metadata with persisted ownership ranges
 - 2PC cluster rebalance with freeze→barrier→pull + recovery + force-abort
 - Live gRPC WAL streaming replication with snapshot catch-up
 - Cold storage offload (sealed WAL segments + snapshots)
 - Pluggable Scorer seam with optional CUDA GPU scorer (build tag `cuda`)
-- Standalone server binary (`cmd/corkscrewdb`)
+- Standalone server binary (`cmd/corkscrewdb`) and HTTP agent-memory proxy (`cmd/memory`, including `/locks/*` endpoints)
 
 ## Agent Skill
 
@@ -27,12 +29,12 @@ Agents working with CorkScrewDB should use the [using-corkscrewdb](https://githu
 
 ## Status
 
-`v0.4.0` — the recompute cold tier has shipped: `WithRecomputeRawFromText()` drops the raw store and re-derives vectors from stored text for exact rerank with a per-candidate drift-check, `WithRerank(c)` controls overfetch depth, `ReQuantize` re-quantizes a collection's full history at new parameters, and backend-fingerprint enforcement guards against silently-degraded rerank on reopen. This builds on v0.3.0: sparse vectors, hybrid SearchMulti with RRF/weighted fusion, real HNSW (RNG/hub-protected pruning, O(degree) tombstone delete, build-from-codes), content-addressed raw vector store, 2PC cluster rebalance, pluggable Scorer seam (optional CUDA GPU scorer), and LRU point-in-time view cache.
+`v0.7.0` — Eos Omni-563K embedded default & v0.7 suite release: embedded pure-Go **Omni-563K** default embedder (`corkscrewdb-omni-563k-embedder`, `554.9 KB`, 512d `focus_rotation`, zero temp-dir extraction, `OpenEosOmniProvider`), `WithEosOmniDefaults()`, Eos catalog/omni loaders (`OpenEosCatalogProvider`, `OpenBestAvailableEosOmniProvider`), Matryoshka prefix funnel (`WithAutoMatryoshka`, `SearchPrefix`, `matryoshka.mqi`), 3-channel `WeightedFusion{Dense, Sparse, BM25}`, cross-encoder reranking (`WithReranker`, `SearchMultiReranked`, `WithFactoryContextReranker`), exclusive directory file locking (`ErrDatabaseLocked`), AST per-entity code locking & indexing via `gotreesitter` (`AcquireEntityLock`, `PutCodeFile`), full gRPC + `cmd/corkscrewdb` CLI + `cmd/memory` parity, and Qwen3 decoder backend-fingerprint propagation. See [CHANGELOG.md](CHANGELOG.md) for earlier `v0.4.0` and `v0.3.0` milestones.
 
 ## Install
 
 ```bash
-go get github.com/odvcencio/corkscrewdb
+go get m31labs.dev/corkscrewdb
 ```
 
 ## Quick Start
@@ -44,7 +46,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/odvcencio/corkscrewdb"
+	"m31labs.dev/corkscrewdb"
 )
 
 func main() {
@@ -74,7 +76,7 @@ func main() {
 
 ## Embeddings
 
-`Open()` works out of the box with a built-in deterministic text embedding provider. For production embedding quality, pass your own provider with `corkscrewdb.WithProvider(...)`.
+`Open()` works out of the box with the embedded pure-Go **Omni-563K** default embedder (`corkscrewdb-omni-563k-embedder`, `eos-omni-563k-refined.omni`, `554.9 KB`, 512d 1-bit `focus_rotation`, zero Python/ONNX/temp-dir extraction — see [`M31-Labs/eos-embed-omni`](https://huggingface.co/M31-Labs/eos-embed-omni)). You can also load any `.omni` model with `corkscrewdb.OpenEosOmniProvider(path, ...)` or pass any custom `EmbeddingProvider` with `corkscrewdb.WithProvider(...)`.
 
 ```go
 db, err := corkscrewdb.Open("./prod.csdb", corkscrewdb.WithProvider(myProvider))
@@ -293,8 +295,24 @@ Sealed WAL segments and snapshots push to a configurable backend on a schedule. 
 
 ```bash
 go build ./cmd/corkscrewdb/
-./corkscrewdb -data ./my-data -addr 0.0.0.0:4040 -token secret
+./corkscrewdb -data ./my-data -addr 0.0.0.0:4040 -token secret \
+  -bit-width 4 \
+  -eos-model eos-embed-omni-mini-3l-q8 \
+  -eos-reranker ./cross-encoder.mll
 ```
+
+Notable server flags: `-bit-width` (default quantization width for new collections), `-eos-model`, `-eos-models-dir`, `-eos-output-dim`, `-eos-max-length`, `-eos-batch-size`, `-eos-host-only`, `-eos-decoder-artifact`, `-eos-query-instruction`, and `-eos-reranker`.
+
+## Eos Omni, Matryoshka & Reranking
+
+- **Catalog & Omni presets**: Use `OpenEosCatalogProvider(alias, modelsDir, opts...)`, `OpenBestAvailableEosOmniProvider(modelsDir, opts...)` (or `EosCatalog()`), and `WithEosOmniDefaults()` (4-bit TurboQuant, auto BM25F, auto Matryoshka funnel, 4x exact rerank). Open Qwen3 decoder embedders with `OpenEosDecoderEmbedderProvider(...)`.
+- **Matryoshka prefix funnel**: Enable with `WithAutoMatryoshka()` or `WithMatryoshkaPrefixFunnel(...)` and query truncated prefix dimensions (`64`, `128`, `256`, ...) via `coll.SearchPrefix(...)` / `coll.At(clock).SearchPrefix(...)`. Incremental quantized prefix bands persist in `matryoshka.mqi`.
+- **Hybrid BM25F & Cross-Encoder Reranking**: `SearchMulti` fuses dense, sparse, and native code-aware BM25F via `RRFFusion` or 3-channel `WeightedFusion{Dense, Sparse, BM25}`. Attach a `Reranker` (`OpenEosCrossEncoderReranker`) globally with `WithReranker(r)`, per query via `MultiQuery.Reranker` / `SearchMultiReranked` / `CollectionView.SearchReranked`, or in repo context retrieval via `WithFactoryContextReranker(r, candidateDepth)`.
+
+## File Locking & AST Per-Entity Code Locks
+
+- **Directory lock**: `Open` acquires an exclusive OS advisory lock (`lock` file in the DB directory, plus canonical in-process tracking) and returns `ErrDatabaseLocked` on contention. Opt out with `WithDisableFileLock()`.
+- **AST per-entity locks (`gotreesitter`)**: `AcquireEntityLock`, `RenewEntityLock`, `ReleaseEntityLock`, and `ListEntityLocks` let concurrent agents lock individual AST definitions (`func`, methods, structs, classes) instead of whole files. Overlapping/nested spans return `*EntityLockConflictError` (matching `ErrEntityLocked` and carrying the `Holder` lease) across both in-process and gRPC clients, and are exposed over HTTP in `cmd/memory` (`POST /locks/acquire`, `POST /locks/renew`, `POST /locks/release`, `GET /locks`). Index source files directly into AST entity documents with `coll.PutCodeFile(filePath, src, baseMeta)`.
 
 ## Benchmarks
 

@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 
+	"m31labs.dev/corkscrewdb/rawstore"
 	"m31labs.dev/turboquant"
 )
 
@@ -26,6 +27,60 @@ func (c *Collection) SearchReranked(query string, k, candidateDepth int, reranke
 		return nil, nil
 	}
 	candidates, err := c.Search(query, max(k, candidateDepth), filters...)
+	if err != nil || len(candidates) == 0 {
+		return candidates, err
+	}
+	results, err := reranker.Rerank(query, candidates)
+	if err != nil {
+		return nil, err
+	}
+	return results[:min(k, len(results))], nil
+}
+
+// SearchMultiReranked executes a hybrid SearchMulti query against a
+// point-in-time CollectionView and reranks the candidates with reranker.
+func (v *CollectionView) SearchMultiReranked(q MultiQuery, k, candidateDepth int, reranker Reranker) ([]SearchResult, error) {
+	if reranker == nil {
+		return nil, errors.New("corkscrewdb: reranker is required")
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	q.Reranker = reranker
+	if candidateDepth > 0 {
+		q.RerankCandidates = max(k, candidateDepth)
+	}
+	return v.SearchMulti(q, k)
+}
+
+// SearchMultiReranked executes a hybrid SearchMulti query to fetch up to
+// candidateDepth fused candidates and reranks them with reranker, returning
+// the top k results.
+func (c *Collection) SearchMultiReranked(q MultiQuery, k, candidateDepth int, reranker Reranker) ([]SearchResult, error) {
+	if reranker == nil {
+		return nil, errors.New("corkscrewdb: reranker is required")
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	q.Reranker = reranker
+	if candidateDepth > 0 {
+		q.RerankCandidates = max(k, candidateDepth)
+	}
+	return c.SearchMulti(q, k)
+}
+
+// SearchReranked retrieves up to candidateDepth filtered candidates from a
+// point-in-time CollectionView, reranks them with reranker, and returns up to k
+// results.
+func (v *CollectionView) SearchReranked(query string, k, candidateDepth int, reranker Reranker, filters ...FilterOption) ([]SearchResult, error) {
+	if reranker == nil {
+		return nil, errors.New("corkscrewdb: reranker is required")
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	candidates, err := v.Search(query, max(k, candidateDepth), filters...)
 	if err != nil || len(candidates) == 0 {
 		return candidates, err
 	}
@@ -125,13 +180,15 @@ func (l *liveRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 // rerankExact without duplicating drift-check logic. The view history is a
 // point-in-time snapshot copy made in At() — no lock is needed to read it.
 type viewRerankCtx struct {
-	encoder   *encoder
-	coldTier  coldTierMode
-	dim       int
-	bitWidth  int
-	seed      int64
-	quantizer *turboquant.IPQuantizer
-	history   map[string][]Version // point-in-time snapshot; immutable after At()
+	encoder         *encoder
+	coldTier        coldTierMode
+	dim             int
+	bitWidth        int
+	seed            int64
+	quantizer       *turboquant.IPQuantizer
+	history         map[string][]Version // point-in-time snapshot; immutable after At()
+	rawStore        *rawstore.Store
+	rawStoreEnabled bool
 }
 
 func (v *viewRerankCtx) rerankColdTier() coldTierMode            { return v.coldTier }
@@ -140,24 +197,61 @@ func (v *viewRerankCtx) rerankBitWidth() int                     { return v.bitW
 func (v *viewRerankCtx) rerankSeed() int64                       { return v.seed }
 func (v *viewRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return v.quantizer }
 
-// rerankFloats for a view supports only coldRecompute (the view has no raw store).
-// coldRaw and coldNone fall through to an error, triggering §5.4 codes-only fallback.
 func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
-	if v.coldTier != coldRecompute {
+	switch v.coldTier {
+	case coldRecompute:
+		texts := make([]string, len(cands))
+		for i, cand := range cands {
+			texts[i] = cand.text
+		}
+		encoded, err := v.encoder.EncodeDocuments(texts)
+		if err != nil {
+			return nil, err
+		}
+		if len(encoded) == 0 {
+			return nil, errors.New("corkscrewdb: EncodeBatch returned no vectors")
+		}
+		return encoded, nil
+	case coldRaw:
+		if !v.rawStoreEnabled || v.rawStore == nil {
+			return nil, errors.New("corkscrewdb: view raw store is not enabled")
+		}
+		return lookupRawCandidateVectors(cands, v.history, v.rawStore)
+	default:
 		return nil, errors.New("corkscrewdb: view cold-tier mode does not support raw floats")
 	}
-	texts := make([]string, len(cands))
+}
+
+func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, store *rawstore.Store) ([][]float32, error) {
+	hashes := make([][]byte, len(cands))
 	for i, cand := range cands {
-		texts[i] = cand.text
+		versions := history[cand.id]
+		for _, v := range versions {
+			if v.Tombstone {
+				continue
+			}
+			if v.LamportClock == cand.version && len(v.RawHash) > 0 {
+				hashes[i] = v.RawHash
+				break
+			}
+		}
 	}
-	encoded, err := v.encoder.EncodeDocuments(texts)
-	if err != nil {
-		return nil, err
+	out := make([][]float32, len(cands))
+	for i, hash := range hashes {
+		if len(hash) == 0 {
+			continue
+		}
+		raw, err := store.Get(hash)
+		if err != nil {
+			continue
+		}
+		vec, err := decodeRawFloat32(raw)
+		if err != nil {
+			continue
+		}
+		out[i] = vec
 	}
-	if len(encoded) == 0 {
-		return nil, errors.New("corkscrewdb: EncodeBatch returned no vectors")
-	}
-	return encoded, nil
+	return out, nil
 }
 
 // coldFloatsCollection derives raw float32 vectors for the given candidates from a

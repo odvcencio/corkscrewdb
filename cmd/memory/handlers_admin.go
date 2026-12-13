@@ -161,7 +161,10 @@ func (h *AdminHandler) readCollectionRecord(name string) (collectionRecord, bool
 func (h *AdminHandler) writeCollectionRecord(req createCollectionRequest) (collectionRecord, error) {
 	// Materialize the target collection so callers who only read it back
 	// via coll.Put / coll.Search will observe the declared bit width.
-	_ = h.clients.WriteClient().Collection(req.Name, corkscrewdb.WithBitWidth(req.BitWidth))
+	target := h.clients.WriteClient().Collection(req.Name, corkscrewdb.WithBitWidth(req.BitWidth))
+	if err := target.Err(); err != nil {
+		return collectionRecord{}, err
+	}
 
 	// Assemble the record JSON. CreatedHLC gets filled in after the Put
 	// from the tail of history, so we serialize with a zero value here.
@@ -272,7 +275,7 @@ func (h *AdminHandler) handleCreateCollection(w http.ResponseWriter, r *http.Req
 		h.writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if req.BitWidth <= 0 {
+	if req.BitWidth < 2 {
 		h.writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}

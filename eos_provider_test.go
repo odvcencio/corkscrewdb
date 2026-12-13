@@ -3,6 +3,7 @@ package corkscrewdb
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,6 +102,18 @@ func TestLoadImportedBGECandidateProviderIntegration(t *testing.T) {
 }
 
 func TestEmbeddedDefaultEosProviderAssetHashes(t *testing.T) {
+	t.Run("omni", func(t *testing.T) {
+		data, err := defaultOmniEmbedderAssets.ReadFile(defaultOmniEmbedderAssetPath)
+		if err != nil {
+			t.Fatalf("read embedded omni %s: %v", defaultOmniEmbedderAssetPath, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != defaultOmniEmbedderSHA256 {
+			t.Fatalf("omni sha256 = %s, want %s", got, defaultOmniEmbedderSHA256)
+		}
+	})
+	// Legacy .mll assets remain on disk for legacy DBs; verify their pins
+	// have not drifted.
 	tests := []struct {
 		name string
 		path string
@@ -119,9 +132,9 @@ func TestEmbeddedDefaultEosProviderAssetHashes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := defaultEosProviderAssets.ReadFile(tc.path)
+			data, err := os.ReadFile(tc.path)
 			if err != nil {
-				t.Fatalf("read embedded %s: %v", tc.path, err)
+				t.Fatalf("read legacy %s: %v", tc.path, err)
 			}
 			sum := sha256.Sum256(data)
 			if got := hex.EncodeToString(sum[:]); got != tc.want {
@@ -216,15 +229,15 @@ func TestOpenDefaultsToEosProvider(t *testing.T) {
 	if db.manifest.Embedding.ID != defaultEosProviderID {
 		t.Fatalf("default embedding provider id = %q, want %q", db.manifest.Embedding.ID, defaultEosProviderID)
 	}
-	if db.manifest.Embedding.Dim != 256 {
-		t.Fatalf("default embedding dim = %d, want 256", db.manifest.Embedding.Dim)
+	if db.manifest.Embedding.Dim != 512 {
+		t.Fatalf("default embedding dim = %d, want 512", db.manifest.Embedding.Dim)
 	}
 	vec, err := db.provider.Encode("hello world")
 	if err != nil {
 		t.Fatalf("encode with default provider: %v", err)
 	}
-	if len(vec) != 256 {
-		t.Fatalf("default embedding len = %d, want 256", len(vec))
+	if len(vec) != 512 {
+		t.Fatalf("default embedding len = %d, want 512", len(vec))
 	}
 	var nonZero bool
 	for _, value := range vec {
@@ -235,6 +248,150 @@ func TestOpenDefaultsToEosProvider(t *testing.T) {
 	}
 	if !nonZero {
 		t.Fatal("expected non-zero default Eos embedding")
+	}
+	deterministic, ok := db.provider.(interface{ Deterministic() bool })
+	if !ok {
+		t.Fatal("default provider does not expose Deterministic()")
+	}
+	if !deterministic.Deterministic() {
+		t.Fatal("default provider Deterministic() = false, want true")
+	}
+	fingerprinted, ok := db.provider.(interface{ BackendFingerprint() string })
+	if !ok {
+		t.Fatal("default provider does not expose BackendFingerprint()")
+	}
+	if got, want := fingerprinted.BackendFingerprint(), "eos-omni:aaf763e90cd9"; got != want {
+		t.Fatalf("default provider backend fingerprint = %q, want %q", got, want)
+	}
+}
+
+func TestOpenEosOmniProvider(t *testing.T) {
+	const omniPath = "assets/corkscrewdb-omni-embedder/eos-omni-563k-refined.omni"
+
+	provider, err := OpenEosOmniProvider(omniPath)
+	if err != nil {
+		t.Fatalf("open Omni provider: %v", err)
+	}
+	defer provider.Close()
+
+	if got := provider.Dim(); got != 512 {
+		t.Fatalf("Omni provider dim = %d, want 512", got)
+	}
+	named, ok := provider.(interface{ ProviderID() string })
+	if !ok {
+		t.Fatal("Omni provider does not expose ProviderID()")
+	}
+	if got, want := named.ProviderID(), "eos-omni:eos-omni-563k-refined.omni:d512"; got != want {
+		t.Fatalf("Omni provider id = %q, want %q", got, want)
+	}
+	deterministic, ok := provider.(interface{ Deterministic() bool })
+	if !ok || !deterministic.Deterministic() {
+		t.Fatalf("Omni provider Deterministic() = %v/%v, want true/true", ok, ok && deterministic.Deterministic())
+	}
+
+	vec, err := provider.Encode("hello world")
+	if err != nil {
+		t.Fatalf("encode with Omni provider: %v", err)
+	}
+	assertNonZeroVector(t, vec, 512)
+
+	blank, err := provider.Encode(" \n\t")
+	if err != nil {
+		t.Fatalf("encode blank with Omni provider: %v", err)
+	}
+	assertZeroVector(t, blank, 512)
+
+	truncated, err := OpenEosOmniProvider(omniPath, WithOutputDim(256))
+	if err != nil {
+		t.Fatalf("open truncated Omni provider: %v", err)
+	}
+	defer truncated.Close()
+	if got := truncated.Dim(); got != 256 {
+		t.Fatalf("truncated Omni provider dim = %d, want 256", got)
+	}
+	truncatedVec, err := truncated.Encode("hello world")
+	if err != nil {
+		t.Fatalf("encode with truncated Omni provider: %v", err)
+	}
+	assertNonZeroVector(t, truncatedVec, 256)
+	var sumSq float64
+	for _, value := range truncatedVec {
+		sumSq += float64(value) * float64(value)
+	}
+	if norm := math.Sqrt(sumSq); math.Abs(norm-1) > 1e-3 {
+		t.Fatalf("truncated Omni embedding norm = %f, want ~1", norm)
+	}
+	fingerprinted, ok := truncated.(interface{ BackendFingerprint() string })
+	if !ok {
+		t.Fatal("truncated Omni provider does not expose BackendFingerprint()")
+	}
+	if got := fingerprinted.BackendFingerprint(); !strings.HasSuffix(got, ":d256") {
+		t.Fatalf("truncated Omni backend fingerprint = %q, want suffix %q", got, ":d256")
+	}
+
+	custom, err := OpenEosOmniProvider(omniPath, WithEosProviderID("my-omni-provider"))
+	if err != nil {
+		t.Fatalf("open Omni provider with ID: %v", err)
+	}
+	defer custom.Close()
+	customNamed, ok := custom.(interface{ ProviderID() string })
+	if !ok {
+		t.Fatal("custom Omni provider does not expose ProviderID()")
+	}
+	if got := customNamed.ProviderID(); got != "my-omni-provider" {
+		t.Fatalf("custom Omni provider id = %q, want %q", got, "my-omni-provider")
+	}
+	if got := custom.Dim(); got != 512 {
+		t.Fatalf("custom Omni provider dim = %d, want 512", got)
+	}
+	customVec, err := custom.Encode("hello world")
+	if err != nil {
+		t.Fatalf("encode with custom Omni provider: %v", err)
+	}
+	assertNonZeroVector(t, customVec, 512)
+
+	// Opening a 512d default DB with a legacy-dimension (256d) provider must
+	// fail with an embedding config mismatch.
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open default db: %v", err)
+	}
+	if db.manifest.Embedding.ID != defaultEosProviderID {
+		t.Fatalf("default embedding provider id = %q, want %q", db.manifest.Embedding.ID, defaultEosProviderID)
+	}
+	if db.manifest.Embedding.Dim != 512 {
+		t.Fatalf("default embedding dim = %d, want 512", db.manifest.Embedding.Dim)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close default db: %v", err)
+	}
+
+	reopenedDB, err := Open(dir, WithProvider(truncated))
+	if err == nil {
+		_ = reopenedDB.Close()
+		t.Fatal("expected embedding config mismatch opening 512d default DB with 256d provider, got nil error")
+	}
+	if !strings.Contains(err.Error(), "embedding config mismatch") {
+		t.Fatalf("open 512d default DB with 256d provider error = %q, want embedding config mismatch", err.Error())
+	}
+
+	// The actual legacy 256d Eos provider must likewise be rejected.
+	legacyProvider, err := newEmbeddedEosProvider(legacyDefaultEosProviderID, defaultEosProviderAssets, "assets/corkscrewdb-default-embedder")
+	if err != nil {
+		t.Fatalf("load legacy Eos provider: %v", err)
+	}
+	defer legacyProvider.Close()
+	if got := legacyProvider.Dim(); got != 256 {
+		t.Fatalf("legacy Eos provider dim = %d, want 256", got)
+	}
+	reopenedDB, err = Open(dir, WithProvider(legacyProvider))
+	if err == nil {
+		_ = reopenedDB.Close()
+		t.Fatal("expected embedding config mismatch opening 512d default DB with legacy 256d provider, got nil error")
+	}
+	if !strings.Contains(err.Error(), "embedding config mismatch") {
+		t.Fatalf("open 512d default DB with legacy 256d provider error = %q, want embedding config mismatch", err.Error())
 	}
 }
 

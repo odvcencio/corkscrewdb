@@ -22,6 +22,9 @@ func NewHandler(cfg Config, clients *DBClients, logger *log.Logger) http.Handler
 	NewMemoriesHandler(clients, logger).Register(memoriesMux)
 	NewSearchHandler(clients, logger).Register(memoriesMux)
 
+	locksMux := http.NewServeMux()
+	NewLocksHandler(clients, logger).Register(locksMux)
+
 	adminMux := http.NewServeMux()
 	NewAdminHandler(clients, logger).Register(adminMux)
 
@@ -38,6 +41,10 @@ func NewHandler(cfg Config, clients *DBClients, logger *log.Logger) http.Handler
 	agentMemories := AgentAuth(memoriesMux, cfg.AgentTokens)
 	root.Handle("/memories", agentMemories)
 	root.Handle("/memories/", agentMemories)
+
+	agentLocks := AgentAuth(locksMux, cfg.AgentTokens)
+	root.Handle("/locks", agentLocks)
+	root.Handle("/locks/", agentLocks)
 
 	// Admin subtree.
 	root.Handle("/admin/", AdminAuth(adminMux, cfg.AdminToken))

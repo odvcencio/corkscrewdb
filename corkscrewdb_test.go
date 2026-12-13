@@ -30,6 +30,14 @@ func TestOpenSurfacesWALInteriorCorruption(t *testing.T) {
 	if err := coll.sync(); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate crash before corrupting & reopening: release WAL handle and DB lock
+	// without calling db.Close() (which would snapshot + prune the WAL).
+	if coll.wal != nil {
+		_ = coll.wal.Close()
+	}
+	if db.lock != nil {
+		_ = db.lock.Close()
+	}
 
 	// Corrupt an interior byte of the first WAL segment (valid bytes follow),
 	// without closing (close would snapshot + prune the WAL).
@@ -208,7 +216,6 @@ func TestRecoveryFromSnapshotAndWALTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
 
 	coll := db.Collection("docs")
 	if err := coll.Put("doc-1", Entry{Text: "alpha"}); err != nil {
@@ -225,6 +232,14 @@ func TestRecoveryFromSnapshotAndWALTail(t *testing.T) {
 	}
 	if err := coll.sync(); err != nil {
 		t.Fatal(err)
+	}
+	// Simulate crash before reopening: release WAL handle and DB lock without
+	// calling db.Close() (which would snapshot and prune the WAL tail).
+	if coll.wal != nil {
+		_ = coll.wal.Close()
+	}
+	if db.lock != nil {
+		_ = db.lock.Close()
 	}
 
 	db2, err := Open(path, WithProvider(provider))

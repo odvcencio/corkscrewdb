@@ -396,6 +396,12 @@ func TestIncrementalHNSWWALCatchup(t *testing.T) {
 	if err := cCrash.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate the OS releasing the crashed process's directory flock on exit.
+	if dbCrash.lock != nil {
+		if err := dbCrash.lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// 3. Reopen and verify incremental WAL catch-up ADOPTS graph.hnsw instead of rebuilding!
 	adopted, rebuilt := 0, 0

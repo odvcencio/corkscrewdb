@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 
 	eosruntime "m31labs.dev/eos/runtime"
 )
@@ -11,6 +12,7 @@ import (
 // EosCrossEncoderReranker reranks candidate texts with a local BERT classifier.
 // It is safe for concurrent use.
 type EosCrossEncoderReranker struct {
+	mu                sync.RWMutex
 	model             *eosruntime.PretrainedBERTReranker
 	probabilityScores bool
 }
@@ -59,7 +61,12 @@ func NewEosCrossEncoderReranker(model *eosruntime.PretrainedBERTReranker, opts .
 // Rerank scores each query and candidate text pair. Equal model scores keep
 // the order of the input candidates.
 func (r *EosCrossEncoderReranker) Rerank(query string, candidates []SearchResult) ([]SearchResult, error) {
-	if r == nil || r.model == nil {
+	if r == nil {
+		return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder is not loaded")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.model == nil {
 		return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder is not loaded")
 	}
 	if len(candidates) == 0 {
@@ -86,4 +93,16 @@ func (r *EosCrossEncoderReranker) Rerank(query string, candidates []SearchResult
 		results[i].Score = float32(score)
 	}
 	return results, nil
+}
+
+// Close releases resources held by the cross-encoder reranker. It is safe for
+// nil receivers and repeated calls.
+func (r *EosCrossEncoderReranker) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.model = nil
+	r.mu.Unlock()
+	return nil
 }

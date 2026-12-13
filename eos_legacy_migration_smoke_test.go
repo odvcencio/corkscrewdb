@@ -42,12 +42,18 @@ func TestLegacy256DMigrationPolicySmokeEvidence(t *testing.T) {
 		t.Fatalf("reset smoke db path: %v", err)
 	}
 
-	legacyDB, err := Open(dbPath)
+	legacyProvider, err := LoadEosProviderWithID(legacyDefaultEosProviderID, filepath.Join("assets", "corkscrewdb-default-embedder", "corkscrewdb-default-embedder.mll"))
+	if err != nil {
+		t.Fatalf("load legacy 256d provider: %v", err)
+	}
+	defer legacyProvider.Close()
+
+	legacyDB, err := Open(dbPath, WithProvider(legacyProvider))
 	if err != nil {
 		t.Fatalf("create legacy default DB: %v", err)
 	}
-	if legacyDB.manifest.Embedding.ID != defaultEosProviderID {
-		t.Fatalf("legacy provider id = %q, want %q", legacyDB.manifest.Embedding.ID, defaultEosProviderID)
+	if legacyDB.manifest.Embedding.ID != legacyDefaultEosProviderID {
+		t.Fatalf("legacy provider id = %q, want %q", legacyDB.manifest.Embedding.ID, legacyDefaultEosProviderID)
 	}
 	if legacyDB.manifest.Embedding.Dim != 256 {
 		t.Fatalf("legacy dim = %d, want 256", legacyDB.manifest.Embedding.Dim)
@@ -60,12 +66,12 @@ func TestLegacy256DMigrationPolicySmokeEvidence(t *testing.T) {
 		t.Fatalf("close legacy DB: %v", err)
 	}
 
-	reopenedLegacyDB, err := Open(dbPath)
+	reopenedLegacyDB, err := Open(dbPath, WithProvider(legacyProvider))
 	if err != nil {
-		t.Fatalf("reopen legacy 256d DB with default provider: %v", err)
+		t.Fatalf("reopen legacy 256d DB with legacy provider: %v", err)
 	}
-	if reopenedLegacyDB.manifest.Embedding.ID != defaultEosProviderID || reopenedLegacyDB.manifest.Embedding.Dim != 256 {
-		t.Fatalf("reopened legacy embedding = %s/%d, want %s/256", reopenedLegacyDB.manifest.Embedding.ID, reopenedLegacyDB.manifest.Embedding.Dim, defaultEosProviderID)
+	if reopenedLegacyDB.manifest.Embedding.ID != legacyDefaultEosProviderID || reopenedLegacyDB.manifest.Embedding.Dim != 256 {
+		t.Fatalf("reopened legacy embedding = %s/%d, want %s/256", reopenedLegacyDB.manifest.Embedding.ID, reopenedLegacyDB.manifest.Embedding.Dim, legacyDefaultEosProviderID)
 	}
 	if err := reopenedLegacyDB.Close(); err != nil {
 		t.Fatalf("close reopened legacy DB: %v", err)
@@ -92,7 +98,7 @@ func TestLegacy256DMigrationPolicySmokeEvidence(t *testing.T) {
 		t.Fatal("expected legacy 256d DB plus BGE 384d provider to fail")
 	}
 	mismatchRejectsClearly := strings.Contains(mismatchErr.Error(), "embedding config mismatch") &&
-		strings.Contains(mismatchErr.Error(), defaultEosProviderID+"/256") &&
+		strings.Contains(mismatchErr.Error(), legacyDefaultEosProviderID+"/256") &&
 		strings.Contains(mismatchErr.Error(), ImportedBGECandidateProviderID+"/384")
 	if !mismatchRejectsClearly {
 		t.Fatalf("mismatch error = %q, want clear provider/dim mismatch", mismatchErr.Error())
@@ -111,7 +117,7 @@ func TestLegacy256DMigrationPolicySmokeEvidence(t *testing.T) {
 		TempDBPath:              dbPath,
 		MismatchOperation:       "Open(legacy 256d DB, WithProvider(imported BGE candidate 384d provider))",
 		ObservedMismatchError:   mismatchErr.Error(),
-		LegacyProviderID:        defaultEosProviderID,
+		LegacyProviderID:        legacyDefaultEosProviderID,
 		LegacyDim:               256,
 		CandidateProviderID:     ImportedBGECandidateProviderID,
 		CandidateDim:            384,

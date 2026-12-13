@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"m31labs.dev/corkscrewdb/replica"
 	snap "m31labs.dev/corkscrewdb/snapshot"
 	walpkg "m31labs.dev/corkscrewdb/wal"
+	"m31labs.dev/turboquant"
 )
 
 const (
@@ -34,14 +36,16 @@ const (
 )
 
 type dbConfig struct {
-	provider       EmbeddingProvider
-	providerSet    bool
-	defaultBits    int
-	walSegmentSize int64
-	walSyncMode    WALSyncMode
-	peers          []string
-	shards         []ShardAssignment
-	token          string
+	provider        EmbeddingProvider
+	providerSet     bool
+	defaultBits     int
+	walSegmentSize  int64
+	walSyncMode     WALSyncMode
+	peers           []string
+	shards          []ShardAssignment
+	token           string
+	disableFileLock bool
+	reranker        Reranker
 }
 
 // Option configures Open.
@@ -98,6 +102,30 @@ func WithToken(token string) Option {
 	})
 }
 
+// WithDisableFileLock disables the exclusive directory LOCK file on Open.
+// Intended only for crash-simulation tests or read-only forensic inspection.
+func WithDisableFileLock() Option {
+	return dbOptionFunc(func(cfg *dbConfig) {
+		cfg.disableFileLock = true
+	})
+}
+
+// WithDefaultBitWidth sets the default quantization bit width used for new
+// collections when WithBitWidth is not explicitly specified (minimum 2).
+func WithDefaultBitWidth(bits int) Option {
+	return dbOptionFunc(func(cfg *dbConfig) {
+		cfg.defaultBits = bits
+	})
+}
+
+// WithReranker configures a default second-stage Reranker (for example
+// *EosCrossEncoderReranker) on the DB instance for hybrid and server-side queries.
+func WithReranker(r Reranker) Option {
+	return dbOptionFunc(func(cfg *dbConfig) {
+		cfg.reranker = r
+	})
+}
+
 // DB is an embedded CorkScrewDB instance.
 type DB struct {
 	path           string
@@ -110,6 +138,9 @@ type DB struct {
 	token          string
 	remote         remoteClient
 	serveAddr      string
+	lock           *fileLock
+	entityLocks    *EntityLockManager
+	reranker       Reranker
 
 	mu          sync.RWMutex
 	manifest    manifest
@@ -169,17 +200,27 @@ type embeddingConfig struct {
 	BackendFingerprint string `json:"backend_fingerprint,omitempty"`
 }
 
+type matryoshkaMeta struct {
+	Auto            bool  `json:"auto,omitempty"`
+	BandDims        []int `json:"band_dims,omitempty"`
+	BandBits        []int `json:"band_bits,omitempty"`
+	UniformBits     int   `json:"uniform_bits,omitempty"`
+	Rounds          int   `json:"rounds,omitempty"`
+	ShortlistFactor int   `json:"shortlist_factor,omitempty"`
+}
+
 type collectionMeta struct {
-	BitWidth      int         `json:"bit_width"`
-	Seed          int64       `json:"seed"`
-	Dim           int         `json:"dim"`
-	RawStore      bool        `json:"raw_store"`
-	SparseEnabled bool        `json:"sparse_enabled"`
-	AutoBM25      bool        `json:"auto_bm25,omitempty"`
-	IndexType     string      `json:"index_type"` // "flat" | "hnsw"
-	HNSW          *HNSWParams `json:"hnsw,omitempty"`
-	ColdTier      string      `json:"cold_tier,omitempty"`    // "raw" | "none" | "recompute"; absent = v0.3.x compat
-	RerankDepth   int         `json:"rerank_depth,omitempty"` // 0 = no rerank (default)
+	BitWidth      int             `json:"bit_width"`
+	Seed          int64           `json:"seed"`
+	Dim           int             `json:"dim"`
+	RawStore      bool            `json:"raw_store"`
+	SparseEnabled bool            `json:"sparse_enabled"`
+	AutoBM25      bool            `json:"auto_bm25,omitempty"`
+	IndexType     string          `json:"index_type"` // "flat" | "hnsw"
+	HNSW          *HNSWParams     `json:"hnsw,omitempty"`
+	ColdTier      string          `json:"cold_tier,omitempty"`    // "raw" | "none" | "recompute"; absent = v0.3.x compat
+	RerankDepth   int             `json:"rerank_depth,omitempty"` // 0 = no rerank (default)
+	Matryoshka    *matryoshkaMeta `json:"matryoshka,omitempty"`
 }
 
 type providerIdentifier interface {
@@ -200,6 +241,9 @@ func Open(path string, opts ...Option) (*DB, error) {
 			opt.applyDB(&cfg)
 		}
 	}
+	if cfg.defaultBits < 2 {
+		return nil, errors.New("corkscrewdb: default bit width must be >= 2")
+	}
 	if !cfg.providerSet {
 		cfg.provider = newDefaultProvider()
 	}
@@ -207,6 +251,33 @@ func Open(path string, opts ...Option) (*DB, error) {
 	if err := ensureDBDir(cleanPath); err != nil {
 		return nil, err
 	}
+	var dirLock *fileLock
+	if !cfg.disableFileLock {
+		var err error
+		dirLock, err = acquireFileLock(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var openDB *DB
+	closeOnErr := true
+	releaseLockOnErr := true
+	defer func() {
+		if closeOnErr {
+			if openDB != nil {
+				for _, c := range openDB.collections {
+					_ = c.close()
+				}
+				_ = openDB.closePeerClients()
+			}
+			if !cfg.providerSet && cfg.provider != nil {
+				_ = cfg.provider.Close()
+			}
+		}
+		if releaseLockOnErr && dirLock != nil {
+			_ = dirLock.Close()
+		}
+	}()
 	manifestData, err := loadOrCreateManifest(cleanPath, cfg.defaultBits)
 	if err != nil {
 		return nil, err
@@ -224,12 +295,16 @@ func Open(path string, opts ...Option) (*DB, error) {
 		walSyncMode:    cfg.walSyncMode,
 		peers:          append([]string(nil), manifestData.Peers...),
 		token:          cfg.token,
+		lock:           dirLock,
+		entityLocks:    NewEntityLockManager(),
+		reranker:       cfg.reranker,
 		manifest:       manifestData,
 		collections:    make(map[string]*Collection),
 		peerClients:    make(map[string]remoteClient),
 		streamer:       replica.NewStreamer(),
 	}
 	db.rebalance = rebalanceStateFromManifest(manifestData)
+	openDB = db
 	if err := db.saveManifest(); err != nil {
 		return nil, err
 	}
@@ -249,6 +324,8 @@ func Open(path string, opts ...Option) (*DB, error) {
 			return nil, err
 		}
 	}
+	closeOnErr = false
+	releaseLockOnErr = false
 	return db, nil
 }
 
@@ -267,98 +344,151 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		return db.remoteCollection(name, opts...)
 	}
 
+	var optCfg collectionConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyCollection(&optCfg)
+		}
+	}
+	if optCfg.matryoshkaEnabled {
+		if err := validateMatryoshkaSpec(optCfg.matryoshkaSpec); err != nil {
+			return &Collection{db: db, name: name, encoder: db.encoder, err: err}
+		}
+	}
+
 	db.mu.Lock()
-	defer db.mu.Unlock()
+	if db.closed {
+		db.mu.Unlock()
+		return &Collection{err: errors.New("corkscrewdb: database is closed"), db: db, encoder: db.encoder}
+	}
 
 	if existing, ok := db.collections[name]; ok {
-		var cfg collectionConfig
-		for _, opt := range opts {
-			if opt != nil {
-				opt.applyCollection(&cfg)
-			}
+		// Release db.mu before acquiring existing.mu to enforce the global
+		// lock hierarchy (c.mu -> db.mu via snapshot + persistCollectionMeta,
+		// never db.mu -> c.mu).
+		db.mu.Unlock()
+
+		existing.mu.Lock()
+		if existing.closed {
+			existing.mu.Unlock()
+			return &Collection{db: db, name: name, encoder: db.encoder, err: fmt.Errorf("corkscrewdb: collection %q is closed", name)}
 		}
-		if cfg.seed < 0 {
-			return &Collection{db: db, name: name, bitWidth: existing.bitWidth, seed: existing.seed, encoder: db.encoder, err: errors.New("corkscrewdb: quantizer seed must be >= 0")}
-		}
-		if cfg.bitWidth != 0 && cfg.bitWidth != existing.bitWidth {
+		makeErr := func(err error) *Collection {
 			return &Collection{
 				db:       db,
 				name:     name,
 				bitWidth: existing.bitWidth,
 				seed:     existing.seed,
 				encoder:  db.encoder,
-				err:      fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth),
+				err:      err,
 			}
 		}
-		if cfg.seed != 0 && cfg.seed != existing.seed {
-			return &Collection{
-				db:       db,
-				name:     name,
-				bitWidth: existing.bitWidth,
-				seed:     existing.seed,
-				encoder:  db.encoder,
-				err:      fmt.Errorf("corkscrewdb: collection %q already exists with quantizer seed %d", name, existing.seed),
-			}
+		if optCfg.seed < 0 {
+			existing.mu.Unlock()
+			return makeErr(errors.New("corkscrewdb: quantizer seed must be >= 0"))
 		}
-		if cfg.rawStoreSet && cfg.rawStore != existing.rawStoreEnabled {
-			return &Collection{
-				db:       db,
-				name:     name,
-				bitWidth: existing.bitWidth,
-				seed:     existing.seed,
-				encoder:  db.encoder,
-				err:      fmt.Errorf("corkscrewdb: collection %q already exists with raw store %v", name, existing.rawStoreEnabled),
-			}
+		if optCfg.bitWidth != 0 && optCfg.bitWidth != existing.bitWidth {
+			bw := existing.bitWidth
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, bw))
+		}
+		if optCfg.seed != 0 && optCfg.seed != existing.seed {
+			sd := existing.seed
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists with quantizer seed %d", name, sd))
+		}
+		if optCfg.rawStoreSet && optCfg.rawStore != existing.rawStoreEnabled {
+			rs := existing.rawStoreEnabled
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists with raw store %v", name, rs))
+		}
+		if optCfg.recomputeSet && existing.coldTier != coldRecompute {
+			ct := coldTierString(existing.coldTier)
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists with cold tier %q", name, ct))
 		}
 		// WithSparse on an existing non-sparse collection is a silent no-op that
 		// later surfaces as a confusing SearchMulti rejection; report a clear
 		// mismatch instead, mirroring the seed/bitWidth/rawStore checks above.
-		if cfg.sparseEnabled && !existing.sparseEnabled {
-			return &Collection{
-				db:       db,
-				name:     name,
-				bitWidth: existing.bitWidth,
-				seed:     existing.seed,
-				encoder:  db.encoder,
-				err:      fmt.Errorf("corkscrewdb: collection %q already exists without the sparse channel (WithSparse)", name),
-			}
+		if optCfg.sparseEnabled && !existing.sparseEnabled {
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists without the sparse channel (WithSparse)", name))
 		}
 		// WithIndexType that disagrees with the persisted index type is likewise a
 		// silent drop today; surface it. (Switching index type is RebuildIndex's
 		// job, not a re-open option.)
-		if cfg.indexTypeSet && cfg.indexType != existing.indexType {
-			return &Collection{
-				db:       db,
-				name:     name,
-				bitWidth: existing.bitWidth,
-				seed:     existing.seed,
-				encoder:  db.encoder,
-				err:      fmt.Errorf("corkscrewdb: collection %q already exists with index type %q", name, indexTypeString(existing.indexType)),
-			}
+		if optCfg.indexTypeSet && optCfg.indexType != existing.indexType {
+			it := indexTypeString(existing.indexType)
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: collection %q already exists with index type %q", name, it))
 		}
-		// Re-apply runtime-only scorer options on the resident collection.
-		if cfg.scorer != nil {
-			existing.scorer = cfg.scorer
+		if optCfg.matryoshkaEnabled && existing.dim > 0 && optCfg.matryoshkaSpec.Dim() != existing.dim {
+			dim := existing.dim
+			existing.mu.Unlock()
+			return makeErr(fmt.Errorf("corkscrewdb: Matryoshka spec dim %d does not match existing collection dim %d", optCfg.matryoshkaSpec.Dim(), dim))
 		}
-		if cfg.autoGPUScorer {
+
+		// Re-apply runtime-only scorer options under existing.mu.
+		if optCfg.scorer != nil {
+			existing.scorer = optCfg.scorer
+		}
+		if optCfg.autoGPUScorer {
 			existing.autoGPUScorer = true
 		}
-		if cfg.matryoshkaEnabled {
-			existing.mu.Lock()
-			existing.matryoshka = newMatryoshkaIndex(cfg.matryoshkaSpec, existing.seed, cfg.matryoshkaShortMul)
-			existing.mu.Unlock()
+
+		metaDirty := false
+		if optCfg.matryoshkaEnabled {
+			if existing.matryoshka != nil && matryoshkaSpecsEqual(existing.matryoshka.spec, optCfg.matryoshkaSpec) {
+				existing.matryoshka.setShortlistFactor(optCfg.matryoshkaShortMul)
+				if existing.autoMatryoshka || existing.matryoshkaShort != optCfg.matryoshkaShortMul {
+					metaDirty = true
+				}
+				existing.autoMatryoshka = false
+				existing.matryoshkaShort = optCfg.matryoshkaShortMul
+			} else {
+				mat := newMatryoshkaIndex(optCfg.matryoshkaSpec, existing.seed, optCfg.matryoshkaShortMul)
+				if existing.dim > 0 && len(existing.history) > 0 {
+					mat.markDirty()
+				}
+				existing.matryoshka = mat
+				existing.autoMatryoshka = false
+				existing.matryoshkaShort = optCfg.matryoshkaShortMul
+				metaDirty = true
+			}
+		} else if optCfg.autoMatryoshka && !existing.autoMatryoshka && existing.matryoshka == nil {
+			existing.autoMatryoshka = true
+			existing.matryoshkaShort = optCfg.matryoshkaShortMul
+			if existing.dim > 0 {
+				if spec, ok := DefaultMatryoshkaSpec(existing.dim); ok {
+					mat := newMatryoshkaIndex(spec, existing.seed, optCfg.matryoshkaShortMul)
+					if len(existing.history) > 0 {
+						mat.markDirty()
+					}
+					existing.matryoshka = mat
+				}
+			}
+			metaDirty = true
 		}
 		// Enable auto-BM25 on an existing collection lazily by backfilling its
 		// inverted index from live history and persisting the manifest flag.
-		if cfg.autoBM25 && !existing.autoBM25 {
-			existing.enableAutoBM25()
-			meta := db.manifest.Collections[name]
-			meta.AutoBM25 = true
-			db.manifest.Collections[name] = meta
-			_ = db.saveManifestLocked()
+		if optCfg.autoBM25 && !existing.autoBM25 {
+			existing.enableAutoBM25Locked()
+			metaDirty = true
+		}
+		var snapMeta collectionMeta
+		if metaDirty {
+			snapMeta = existing.snapshotMetaLocked()
+		}
+		existing.mu.Unlock()
+
+		if metaDirty {
+			if err := db.persistCollectionMeta(name, snapMeta); err != nil {
+				return makeErr(err)
+			}
 		}
 		return existing
 	}
+	defer db.mu.Unlock()
 
 	cfg := defaultCollectionConfig(db.manifest.DefaultBitWidth)
 	for _, opt := range opts {
@@ -423,6 +553,11 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		IndexType:     indexTypeString(cfg.indexType),
 		RerankDepth:   cfg.rerankDepth,
 	}
+	if cfg.matryoshkaEnabled {
+		meta.Matryoshka = matryoshkaMetaFromConfig(false, cfg.matryoshkaSpec, cfg.matryoshkaShortMul)
+	} else if cfg.autoMatryoshka {
+		meta.Matryoshka = matryoshkaMetaFromConfig(true, turboquant.MatryoshkaSpec{}, cfg.matryoshkaShortMul)
+	}
 	// Map cold-tier mode to manifest string.
 	switch cfg.coldTier {
 	case coldRecompute:
@@ -449,8 +584,13 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 	coll.autoGPUScorer = cfg.autoGPUScorer
 	if cfg.matryoshkaEnabled {
 		coll.matryoshka = newMatryoshkaIndex(cfg.matryoshkaSpec, coll.seed, cfg.matryoshkaShortMul)
+		coll.matryoshkaShort = cfg.matryoshkaShortMul
+	} else if cfg.autoMatryoshka {
+		coll.autoMatryoshka = true
+		coll.matryoshkaShort = cfg.matryoshkaShortMul
 	}
 	meta.Seed = coll.seed
+	meta.Matryoshka = matryoshkaMetaFromCollection(coll)
 	db.collections[name] = coll
 	db.manifest.Collections[name] = meta
 	if err := db.saveManifestLocked(); err != nil {
@@ -468,7 +608,13 @@ func (db *DB) DropCollection(name string) error {
 		return errors.New("corkscrewdb: database is closed")
 	}
 	if db.remote != nil {
-		return db.remote.DropCollection(name)
+		if err := db.remote.DropCollection(name); err != nil {
+			return err
+		}
+		db.mu.Lock()
+		delete(db.collections, name)
+		db.mu.Unlock()
+		return nil
 	}
 	// Invariant: never acquire db.mu while holding c.mu (persistCollectionMeta /
 	// saveManifest take db.mu, and they are called from under c.mu by the write
@@ -501,26 +647,26 @@ func (db *DB) Close() error {
 	if db == nil {
 		return nil
 	}
-	db.mu.RLock()
+	db.mu.Lock()
 	if db.closed {
-		db.mu.RUnlock()
+		db.mu.Unlock()
 		return nil
 	}
+	db.closed = true
 	collections := make([]*Collection, 0, len(db.collections))
 	for _, coll := range db.collections {
 		collections = append(collections, coll)
 	}
 	remote := db.remote
-	db.mu.RUnlock()
+	dirLock := db.lock
+	db.lock = nil
+	db.mu.Unlock()
 
 	var errs []error
 	if remote != nil {
 		if err := remote.Close(); err != nil {
 			errs = append(errs, err)
 		}
-		db.mu.Lock()
-		db.closed = true
-		db.mu.Unlock()
 		return errors.Join(errs...)
 	}
 	for _, coll := range collections {
@@ -534,10 +680,99 @@ func (db *DB) Close() error {
 	if err := db.encoder.Close(); err != nil {
 		errs = append(errs, err)
 	}
-	db.mu.Lock()
-	db.closed = true
-	db.mu.Unlock()
+	if dirLock != nil {
+		if err := dirLock.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// Reranker returns the default second-stage Reranker configured via WithReranker, if any.
+func (db *DB) Reranker() Reranker {
+	if db == nil {
+		return nil
+	}
+	return db.reranker
+}
+
+// DefaultBitWidth returns the database's manifest default quantization bit width.
+func (db *DB) DefaultBitWidth() int {
+	if db == nil {
+		return defaultBitWidth
+	}
+	db.mu.RLock()
+	bw := db.manifest.DefaultBitWidth
+	db.mu.RUnlock()
+	if bw < 2 {
+		return defaultBitWidth
+	}
+	return bw
+}
+
+// EntityLocks returns the local AST entity lock manager for embedded DBs.
+func (db *DB) EntityLocks() *EntityLockManager {
+	if db == nil {
+		return nil
+	}
+	return db.entityLocks
+}
+
+// AcquireEntityLock claims an exclusive AST entity (or file) lease on either a
+// local DB or a remote gRPC client.
+func (db *DB) AcquireEntityLock(req EntityLockRequest) (EntityLease, error) {
+	if db == nil {
+		return EntityLease{}, errors.New("corkscrewdb: nil database")
+	}
+	if db.isClosed() {
+		return EntityLease{}, errors.New("corkscrewdb: database is closed")
+	}
+	if db.remote != nil {
+		return db.remote.AcquireEntityLock(req)
+	}
+	return db.entityLocks.Acquire(req)
+}
+
+// RenewEntityLock extends an active AST entity lease on a local or remote DB.
+func (db *DB) RenewEntityLock(leaseID, owner string, ttl time.Duration) (EntityLease, error) {
+	if db == nil {
+		return EntityLease{}, errors.New("corkscrewdb: nil database")
+	}
+	if db.isClosed() {
+		return EntityLease{}, errors.New("corkscrewdb: database is closed")
+	}
+	if db.remote != nil {
+		return db.remote.RenewEntityLock(leaseID, owner, ttl)
+	}
+	return db.entityLocks.Renew(leaseID, owner, ttl)
+}
+
+// ReleaseEntityLock frees an active AST entity lease on a local or remote DB.
+func (db *DB) ReleaseEntityLock(leaseID, owner string) error {
+	if db == nil {
+		return errors.New("corkscrewdb: nil database")
+	}
+	if db.isClosed() {
+		return errors.New("corkscrewdb: database is closed")
+	}
+	if db.remote != nil {
+		return db.remote.ReleaseEntityLock(leaseID, owner)
+	}
+	return db.entityLocks.Release(leaseID, owner)
+}
+
+// ListEntityLocks lists active AST entity leases (filtered to filePath when non-empty).
+func (db *DB) ListEntityLocks(filePath string) ([]EntityLease, error) {
+	if db == nil {
+		return nil, errors.New("corkscrewdb: nil database")
+	}
+	if db.isClosed() {
+		return nil, errors.New("corkscrewdb: database is closed")
+	}
+	if db.remote != nil {
+		return db.remote.ListEntityLocks(filePath)
+	}
+	return db.entityLocks.List(filePath), nil
 }
 
 func (db *DB) saveManifest() error {
@@ -710,36 +945,12 @@ func (db *DB) saveManifestLocked() error {
 	return writeManifest(filepath.Join(db.path, "manifest.json"), db.manifest)
 }
 
-func (db *DB) persistCollectionMeta(name string, c *Collection) error {
+func (db *DB) persistCollectionMeta(name string, meta collectionMeta) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	meta := db.manifest.Collections[name]
-	meta.BitWidth = c.bitWidth
-	meta.Dim = c.dim
-	meta.Seed = c.seed
-	meta.RawStore = c.rawStoreEnabled
-	meta.SparseEnabled = c.sparseEnabled
-	meta.AutoBM25 = c.autoBM25
-	meta.IndexType = indexTypeString(c.indexType)
-	meta.RerankDepth = c.rerankDepth
-	// Persist cold-tier mode.
-	switch c.coldTier {
-	case coldRecompute:
-		meta.ColdTier = "recompute"
-		meta.RawStore = false
-	case coldNone:
-		meta.ColdTier = "none"
-	default: // coldRaw
-		meta.ColdTier = "raw"
-	}
-	// Persist HNSW params for an HNSW collection, OR for a flat collection that
-	// carries non-default params (created WithHNSWParams). Erasing them here would
-	// make a later RebuildIndex(IndexHNSW) silently fall back to defaults (Bug 6).
-	if c.indexType == IndexHNSW || c.hnsw != defaultHNSWParams() {
-		hnsw := c.hnsw
-		meta.HNSW = &hnsw
-	} else {
-		meta.HNSW = nil
+	if _, ok := db.collections[name]; !ok {
+		// Collection was dropped concurrently; do not resurrect it in manifest.json.
+		return nil
 	}
 	db.manifest.Collections[name] = meta
 	return db.saveManifestLocked()
@@ -910,12 +1121,28 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 			return nil, err
 		}
 	}
+	if coll.matryoshka != nil {
+		matPath := db.collectionMatryoshkaPath(name)
+		if codes, matLamport, loadErr := loadMatryoshkaFile(matPath, coll.matryoshka.spec, coll.seed); loadErr == nil && matLamport == snapshotMax {
+			coll.matryoshka.loadCachedCodes(codes)
+			if walBeyondSnapshot {
+				for _, tid := range walTailIDs {
+					coll.matryoshka.invalidateCodes(tid)
+				}
+			}
+		}
+	}
 
 	coll.mu.Lock()
 	coll.dirty = false
+	needPersist := coll.dim != meta.Dim || coll.bitWidth != meta.BitWidth || coll.seed != meta.Seed
+	var snapMeta collectionMeta
+	if needPersist {
+		snapMeta = coll.snapshotMetaLocked()
+	}
 	coll.mu.Unlock()
-	if coll.dim != meta.Dim || coll.bitWidth != meta.BitWidth || coll.seed != meta.Seed {
-		if err := db.persistCollectionMeta(name, coll); err != nil {
+	if needPersist {
+		if err := db.persistCollectionMeta(name, snapMeta); err != nil {
 			return nil, err
 		}
 	}
@@ -1136,6 +1363,23 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 		coldTier:        tier,
 		rerankDepth:     meta.RerankDepth,
 	}
+	if meta.Matryoshka != nil {
+		coll.autoMatryoshka = meta.Matryoshka.Auto
+		coll.matryoshkaShort = meta.Matryoshka.ShortlistFactor
+		if len(meta.Matryoshka.BandDims) > 0 && (!meta.Matryoshka.Auto || coll.dim > 0) {
+			spec := turboquant.MatryoshkaSpec{
+				BandDims:    append([]int(nil), meta.Matryoshka.BandDims...),
+				BandBits:    append([]int(nil), meta.Matryoshka.BandBits...),
+				UniformBits: meta.Matryoshka.UniformBits,
+				Rounds:      meta.Matryoshka.Rounds,
+			}
+			coll.matryoshka = newMatryoshkaIndex(spec, coll.seed, meta.Matryoshka.ShortlistFactor)
+		} else if meta.Matryoshka.Auto && coll.dim > 0 {
+			if spec, ok := DefaultMatryoshkaSpec(coll.dim); ok {
+				coll.matryoshka = newMatryoshkaIndex(spec, coll.seed, meta.Matryoshka.ShortlistFactor)
+			}
+		}
+	}
 	// Open the raw store only for coldRaw mode. Skip for coldNone and coldRecompute.
 	if tier == coldRaw {
 		store, err := rawstore.Open(db.rawStoreDir(name))
@@ -1188,6 +1432,75 @@ func (db *DB) collectionIndexPath(name string) string {
 
 func (db *DB) collectionHNSWPath(name string) string {
 	return filepath.Join(db.collectionIndexDir(name), "graph.hnsw")
+}
+
+func (db *DB) collectionMatryoshkaPath(name string) string {
+	return filepath.Join(db.collectionIndexDir(name), "matryoshka.mqi")
+}
+
+func coldTierString(t coldTierMode) string {
+	switch t {
+	case coldRecompute:
+		return "recompute"
+	case coldNone:
+		return "none"
+	default:
+		return "raw"
+	}
+}
+
+func validateMatryoshkaSpec(spec turboquant.MatryoshkaSpec) error {
+	if len(spec.BandDims) == 0 {
+		return errors.New("corkscrewdb: MatryoshkaSpec requires at least one band")
+	}
+	for i, d := range spec.BandDims {
+		if d < 2 {
+			return fmt.Errorf("corkscrewdb: MatryoshkaSpec band %d dim must be >= 2, got %d", i, d)
+		}
+	}
+	if spec.Rounds < 0 {
+		return fmt.Errorf("corkscrewdb: MatryoshkaSpec rounds must be >= 0, got %d", spec.Rounds)
+	}
+	if _, err := spec.ResolvedBits(); err != nil {
+		return fmt.Errorf("corkscrewdb: invalid MatryoshkaSpec: %w", err)
+	}
+	return nil
+}
+
+func matryoshkaSpecsEqual(a, b turboquant.MatryoshkaSpec) bool {
+	if !slices.Equal(a.BandDims, b.BandDims) || a.Rounds != b.Rounds {
+		return false
+	}
+	bitsA, errA := a.ResolvedBits()
+	bitsB, errB := b.ResolvedBits()
+	if errA == nil && errB == nil {
+		return slices.Equal(bitsA, bitsB)
+	}
+	return a.UniformBits == b.UniformBits && slices.Equal(a.BandBits, b.BandBits)
+}
+
+func matryoshkaMetaFromConfig(auto bool, spec turboquant.MatryoshkaSpec, shortlistFactor int) *matryoshkaMeta {
+	return &matryoshkaMeta{
+		Auto:            auto,
+		BandDims:        append([]int(nil), spec.BandDims...),
+		BandBits:        append([]int(nil), spec.BandBits...),
+		UniformBits:     spec.UniformBits,
+		Rounds:          spec.Rounds,
+		ShortlistFactor: shortlistFactor,
+	}
+}
+
+func matryoshkaMetaFromCollection(c *Collection) *matryoshkaMeta {
+	if c == nil || (!c.autoMatryoshka && c.matryoshka == nil) {
+		return nil
+	}
+	if c.matryoshka != nil {
+		return matryoshkaMetaFromConfig(c.autoMatryoshka, c.matryoshka.spec, c.matryoshka.getShortlistFactor())
+	}
+	return &matryoshkaMeta{
+		Auto:            c.autoMatryoshka,
+		ShortlistFactor: c.matryoshkaShort,
+	}
 }
 
 func (db *DB) collectionWALDir(name string) string {

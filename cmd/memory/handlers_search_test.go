@@ -439,3 +439,53 @@ func TestSearchHandler_ModesAndCodeAwareBM25(t *testing.T) {
 		t.Errorf("missing error key: %v", body)
 	}
 }
+
+func TestSearchHandler_OverGRPC_HybridBM25DenseAndAt(t *testing.T) {
+	clients := startGRPCMemoryClients(t)
+	sh := NewSearchHandler(clients, nil)
+	mh := NewMemoriesHandler(clients, nil)
+
+	hlcs := seedEntries(t, mh, []struct {
+		ID   string
+		Text string
+		Meta map[string]string
+	}{
+		{ID: "doc-router", Text: "func parseHTTPRequest handles mux routing", Meta: map[string]string{"lang": "go"}},
+		{ID: "doc-wal", Text: "func append_wal_batch writes segment fsync", Meta: map[string]string{"lang": "go"}},
+	})
+
+	// Update doc-router after capturing hlcs[0] to exercise point-in-time at=<hlc> over gRPC.
+	recUpd, _ := postMemory(t, mh, "birch", map[string]any{
+		"collection": "t",
+		"id":         "doc-router",
+		"text":       "completely replaced unrelated text",
+		"metadata":   map[string]string{"lang": "go"},
+	})
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", recUpd.Code, recUpd.Body.String())
+	}
+
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{"collection=t&q=wal+batch&mode=hybrid", "doc-wal"},
+		{"collection=t&q=wal+batch&mode=bm25", "doc-wal"},
+		{"collection=t&q=wal+batch&mode=dense", "doc-wal"},
+		{"collection=t&q=http+request&mode=hybrid&at=" + strconv.FormatUint(hlcs[1], 10), "doc-router"},
+		{"collection=t&q=http+request&mode=bm25&at=" + strconv.FormatUint(hlcs[1], 10), "doc-router"},
+	} {
+		rec, body := searchGET(t, sh, tc.query, "birch", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.query, rec.Code, rec.Body.String())
+		}
+		results, _ := body["results"].([]any)
+		if len(results) == 0 {
+			t.Fatalf("%s: expected results, got %v", tc.query, body)
+		}
+		first, _ := results[0].(map[string]any)
+		if first["id"] != tc.wantID {
+			t.Errorf("%s: top id = %v, want %s", tc.query, first["id"], tc.wantID)
+		}
+	}
+}

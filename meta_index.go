@@ -4,6 +4,7 @@ import (
 	"math/bits"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -256,6 +257,7 @@ func (b *roaringBitset) Positions() []int {
 }
 
 type metaKeyIndex struct {
+	mu         sync.Mutex
 	present    *roaringBitset
 	eq         map[string]*roaringBitset
 	sortedVals []string
@@ -270,6 +272,8 @@ func newMetaKeyIndex() *metaKeyIndex {
 }
 
 func (mk *metaKeyIndex) sortedValues() []string {
+	mk.mu.Lock()
+	defer mk.mu.Unlock()
 	if !mk.valsDirty {
 		return mk.sortedVals
 	}
@@ -320,7 +324,9 @@ func (m *metaIndex) SetSlot(pos int, meta map[string]string) {
 		if bs == nil {
 			bs = newRoaringBitset()
 			ki.eq[v] = bs
+			ki.mu.Lock()
 			ki.valsDirty = true
+			ki.mu.Unlock()
 		}
 		bs.Set(pos)
 	}
@@ -339,7 +345,9 @@ func (m *metaIndex) ClearSlot(pos int, oldMeta map[string]string) {
 			bs.Clear(pos)
 			if bs.Count() == 0 {
 				delete(ki.eq, v)
+				ki.mu.Lock()
 				ki.valsDirty = true
+				ki.mu.Unlock()
 			}
 		}
 		if ki.present.Count() == 0 {

@@ -33,7 +33,7 @@ func newServerHarness(t *testing.T) (url, agentTok, adminTok string) {
 		Listen:             "127.0.0.1:0",
 		AgentTokens:        map[string]string{"birch": agent},
 		AdminToken:         admin,
-		ExpectedProviderID: "corkscrewdb-default-embedder",
+		ExpectedProviderID: "corkscrewdb-omni-563k-embedder",
 	}
 	clients := newLocalClients(db)
 	t.Cleanup(func() { _ = clients.Close() })

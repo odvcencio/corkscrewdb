@@ -2,8 +2,8 @@ package corkscrewdb
 
 // TestEosDeterminismGate is the §5.6 RELEASE GATE.
 //
-// It does NOT decide eosProvider.Deterministic() — that is a decided `true`
-// (see eos_provider.go). It VERIFIES the parity assumption that backs the
+// It does NOT decide eosOmniProvider.Deterministic() — that is a decided `true`
+// (see eos_omni_provider.go). It VERIFIES the parity assumption that backs the
 // correct-by-construction guarantee: if recompute-write and recompute-rerank
 // both call EncodeBatch([text])[0], they produce identical raw vectors on the
 // same host with the same binary, so the drift-check MATCHes by construction.
@@ -16,12 +16,10 @@ package corkscrewdb
 //	                           padding (Eos trigger (ii))
 //
 // GATE RULE:
-//   - (1) != (2): INFORMATIONAL only. Non-recompute writes use Encode; recompute
-//     uses EncodeBatch. A split here does not break recompute because both write
-//     and rerank use EncodeBatch. The test logs it but does NOT fail.
-//   - (2) != (3): HARD FAIL. A ragged-batch padding effect would break a
-//     multi-text rerank batch (§7) — this would undermine the correct-by-
-//     construction guarantee. If this ever fires, investigation is required.
+//   - (1) != (2) or (2) != (3): HARD FAIL. The Omni provider's EncodeBatch
+//     loops single Encode calls, so Encode(t), EncodeBatch([t])[0], and
+//     t-in-ragged-batch must be bit-for-bit identical. Any split undermines
+//     the correct-by-construction guarantee; investigate if this fires.
 //
 // NOTE: a uniform-length batch does NOT exercise Eos trigger (ii). The mixed
 // ragged batch below intentionally includes short and long texts.
@@ -35,14 +33,23 @@ import (
 func TestEosDeterminismGate(t *testing.T) {
 	// Load the default provider. If it fell back to the builtin, skip.
 	raw := newDefaultProvider()
-	ep, ok := raw.(*eosProvider)
+	ep, ok := raw.(*eosOmniProvider)
 	if !ok {
-		t.Skip("embedded Eos provider not available (builtin fallback active); skipping determinism gate")
+		t.Skip("embedded Omni provider not available (builtin fallback active); skipping determinism gate")
 	}
 	defer ep.Close()
 
-	// STEP 0: Verify the artifact SHA256 pins have not drifted from default_provider.go:6-7.
+	// STEP 0: Verify the Omni asset SHA256 pin has not drifted from
+	// default_provider.go, and that the legacy .mll pins are unchanged.
 	t.Run("artifact_sha_pins", func(t *testing.T) {
+		omniData, err := defaultOmniEmbedderAssets.ReadFile(defaultOmniEmbedderAssetPath)
+		if err != nil {
+			t.Fatalf("read embedded omni asset: %v", err)
+		}
+		omniSum := sha256.Sum256(omniData)
+		if got := hex.EncodeToString(omniSum[:]); got != defaultOmniEmbedderSHA256 {
+			t.Fatalf("omni asset SHA256 changed: got %s, pinned %s — update default_provider.go pins and re-run this gate", got, defaultOmniEmbedderSHA256)
+		}
 		for _, tc := range []struct {
 			name string
 			path string
@@ -62,10 +69,10 @@ func TestEosDeterminismGate(t *testing.T) {
 		}
 	})
 
-	// STEP 1: Deterministic() must return true for the eosProvider.
+	// STEP 1: Deterministic() must return true for the eosOmniProvider.
 	t.Run("Deterministic_returns_true", func(t *testing.T) {
 		if !ep.Deterministic() {
-			t.Error("eosProvider.Deterministic() = false, want true")
+			t.Error("eosOmniProvider.Deterministic() = false, want true")
 		}
 	})
 
@@ -101,8 +108,6 @@ func TestEosDeterminismGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeBatch (ragged): %v", err)
 	}
-
-	singleVseBatchMismatch := 0
 
 	for _, txt := range texts {
 		txt := txt
@@ -140,13 +145,11 @@ func TestEosDeterminismGate(t *testing.T) {
 				t.Fatalf("dim mismatch: Encode=%d EncodeBatch=%d ragged=%d", len(vec1), len(vec2), len(vec3))
 			}
 
-			// Check (1) vs (2): informational only.
-			match12 := float32EqualSlice(vec1, vec2)
-			if !match12 {
-				singleVseBatchMismatch++
-				t.Logf("INFORMATIONAL: Encode(t) != EncodeBatch([t])[0] for %q — "+
-					"non-recompute writes use Encode; recompute uses EncodeBatch. "+
-					"This does NOT break recompute (write+rerank both use EncodeBatch).", txt)
+			// Check (1) vs (2): HARD FAIL — EncodeBatch loops Encode, so
+			// Encode(t) must equal EncodeBatch([t])[0] bit-for-bit.
+			if !float32EqualSlice(vec1, vec2) {
+				t.Errorf("GATE FAILURE: Encode(t) != EncodeBatch([t])[0] for %q — " +
+					"Omni EncodeBatch must produce bit-identical vectors to Encode.", txt)
 			}
 
 			// Check (2) vs (3): HARD FAIL — ragged-batch padding must not alter per-text output.
@@ -156,13 +159,6 @@ func TestEosDeterminismGate(t *testing.T) {
 					"guarantee. Investigate Eos EmbedBatch masking.", txt)
 			}
 		})
-	}
-
-	// Log a summary if (1)!=(2) for any text.
-	if singleVseBatchMismatch > 0 {
-		t.Logf("SUMMARY: single-vs-batch mismatch on %d/%d texts. "+
-			"This is informational — recompute write and rerank both use EncodeBatch, "+
-			"so they still agree. The drift-check protects correctness.", singleVseBatchMismatch, len(texts))
 	}
 }
 

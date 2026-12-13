@@ -315,6 +315,7 @@ type collectionConfig struct {
 	sparseEnabled      bool
 	autoBM25           bool
 	autoGPUScorer      bool
+	autoMatryoshka     bool
 	matryoshkaEnabled  bool
 	matryoshkaSpec     turboquant.MatryoshkaSpec
 	matryoshkaShortMul int
@@ -437,6 +438,36 @@ func WithMatryoshkaPrefixFunnel(spec turboquant.MatryoshkaSpec, shortlistFactor 
 		cfg.matryoshkaEnabled = true
 		cfg.matryoshkaSpec = spec
 		cfg.matryoshkaShortMul = shortlistFactor
+	})
+}
+
+// WithAutoMatryoshka enables the Matryoshka prefix funnel automatically using
+// DefaultMatryoshkaSpec(dim) as soon as the collection's vector dimension is
+// known (at create time or on first write). Collections whose dimension has no
+// default spec safely continue using standard TurboQuant scoring.
+func WithAutoMatryoshka(shortlistFactor ...int) CollectionOption {
+	return collectionOptionFunc(func(cfg *collectionConfig) {
+		cfg.autoMatryoshka = true
+		if len(shortlistFactor) > 0 && shortlistFactor[0] > 0 {
+			cfg.matryoshkaShortMul = shortlistFactor[0]
+		}
+	})
+}
+
+// WithEosOmniDefaults configures a collection for the Eos Omni embedder suite:
+// 4-bit TurboQuant (matching Block-FWHT TQ4 QAT + SIMD FastScan), code-aware
+// BM25F hybrid search, automatic Matryoshka prefix funnel, and 4x exact rerank.
+func WithEosOmniDefaults() CollectionOption {
+	return collectionOptionFunc(func(cfg *collectionConfig) {
+		cfg.bitWidth = 4
+		cfg.autoBM25 = true
+		cfg.autoMatryoshka = true
+		if cfg.matryoshkaShortMul <= 0 {
+			cfg.matryoshkaShortMul = 6
+		}
+		if cfg.rerankDepth <= 1 {
+			cfg.rerankDepth = 4
+		}
 	})
 }
 

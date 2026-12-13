@@ -15,6 +15,8 @@ service CorkScrewDB {
   rpc Delete(DeleteRequest) returns (Empty);
   rpc Search(SearchRequest) returns (SearchResponse);
   rpc SearchVector(SearchVectorRequest) returns (SearchResponse);
+  rpc SearchPrefix(SearchPrefixRequest) returns (SearchResponse);
+  rpc SearchPrefixVector(SearchPrefixVectorRequest) returns (SearchResponse);
   rpc History(HistoryRequest) returns (HistoryResponse);
   rpc PullEntries(PullEntriesRequest) returns (PullEntriesResponse);
   rpc StreamEntries(PullEntriesRequest) returns (stream PullEntriesResponse);
@@ -26,6 +28,13 @@ service CorkScrewDB {
   rpc FreezeRebalance(FreezeRebalanceRequest) returns (Empty);
   rpc AbortRebalance(AbortRebalanceRequest) returns (Empty);
   rpc ResolveRebalance(ResolveRebalanceRequest) returns (ResolveRebalanceResponse);
+  rpc PutBatch(PutBatchRequest) returns (Empty);
+  rpc SearchMulti(SearchMultiRequest) returns (SearchResponse);
+  rpc SearchBM25(SearchBM25Request) returns (SearchResponse);
+  rpc AcquireEntityLock(AcquireEntityLockRequest) returns (EntityLockResponse);
+  rpc RenewEntityLock(RenewEntityLockRequest) returns (EntityLockResponse);
+  rpc ReleaseEntityLock(ReleaseEntityLockRequest) returns (EntityLockResponse);
+  rpc ListEntityLocks(ListEntityLocksRequest) returns (ListEntityLocksResponse);
 }
 
 message Empty {}
@@ -76,11 +85,17 @@ message Entry {
   string text = 1;
   repeated float vector = 2;
   map<string, string> metadata = 3;
+  SparseBlock sparse = 4;
 }
 
 message Filter {
   string key = 1;
   string value = 2;
+  uint32 op = 3; // 0=eq, 1=neq, 2=in, 3=prefix, 4=range
+  repeated string values = 4;
+  string max_value = 5;
+  bool has_min = 6;
+  bool has_max = 7;
 }
 
 message SearchResult {
@@ -123,6 +138,21 @@ message EnsureCollectionRequest {
   string name = 2;
   int32 bit_width = 3;
   int64 seed = 4;
+  bool auto_bm25 = 5;
+  bool sparse_enabled = 6;
+  string index_type = 7;
+  bool without_raw_store = 8;
+  bool recompute_raw_from_text = 9;
+  int32 rerank_depth = 10;
+  bool auto_matryoshka = 11;
+  int32 matryoshka_shortlist_factor = 12;
+  repeated int32 matryoshka_band_dims = 13;
+  repeated int32 matryoshka_band_bits = 14;
+  int32 matryoshka_uniform_bits = 15;
+  int32 matryoshka_rounds = 16;
+  int32 hnsw_m = 17;
+  int32 hnsw_ef_construction = 18;
+  int32 hnsw_ef_search = 19;
 }
 
 message DropCollectionRequest {
@@ -310,4 +340,130 @@ enum Decision {
 message ResolveRebalanceResponse {
   Decision decision        = 1;
   uint64   committed_epoch = 2;
+}
+
+message BatchEntry {
+  string id = 1;
+  Entry entry = 2;
+}
+
+message PutBatchRequest {
+  string token = 1;
+  bool internal = 2;
+  string collection = 3;
+  repeated BatchEntry entries = 4;
+}
+
+message FusionConfig {
+  string kind = 1; // "rrf" | "weighted"
+  int32 rrf_k = 2;
+  float dense_weight = 3;
+  float sparse_weight = 4;
+  float bm25_weight = 5;
+}
+
+message SearchMultiRequest {
+  string token = 1;
+  bool internal = 2;
+  string collection = 3;
+  string text = 4;
+  repeated float dense = 5;
+  SparseBlock sparse = 6;
+  repeated Filter filters = 7;
+  FusionConfig fusion = 8;
+  int32 k = 9;
+  bool use_at = 10;
+  uint64 at_lamport = 11;
+  bool use_server_reranker = 12;
+  int32 rerank_candidates = 13;
+}
+
+message SearchBM25Request {
+  string token = 1;
+  bool internal = 2;
+  string collection = 3;
+  string query = 4;
+  int32 k = 5;
+  repeated Filter filters = 6;
+  bool use_at = 7;
+  uint64 at_lamport = 8;
+}
+
+message EntityLease {
+  string lease_id = 1;
+  string file_path = 2;
+  string entity = 3;
+  string kind = 4;
+  string language = 5;
+  uint32 start_byte = 6;
+  uint32 end_byte = 7;
+  uint32 start_line = 8;
+  uint32 end_line = 9;
+  string owner = 10;
+  google.protobuf.Timestamp acquired_at = 11;
+  google.protobuf.Timestamp expires_at = 12;
+}
+
+message AcquireEntityLockRequest {
+  string token = 1;
+  string file_path = 2;
+  string entity = 3;
+  bytes source = 4;
+  uint32 start_byte = 5;
+  uint32 end_byte = 6;
+  string owner = 7;
+  int64 ttl_ms = 8;
+}
+
+message EntityLockResponse {
+  EntityLease lease = 1;
+  bool conflict = 2;
+  EntityLease holder = 3;
+  string requested_file = 4;
+  string requested_entity = 5;
+}
+
+message RenewEntityLockRequest {
+  string token = 1;
+  string lease_id = 2;
+  string owner = 3;
+  int64 ttl_ms = 4;
+}
+
+message ReleaseEntityLockRequest {
+  string token = 1;
+  string lease_id = 2;
+  string owner = 3;
+}
+
+message ListEntityLocksRequest {
+  string token = 1;
+  string file_path = 2;
+}
+
+message ListEntityLocksResponse {
+  repeated EntityLease leases = 1;
+}
+
+message SearchPrefixRequest {
+  string token = 1;
+  bool internal = 2;
+  string collection = 3;
+  string query = 4;
+  int32 prefix_dim = 5;
+  int32 k = 6;
+  repeated Filter filters = 7;
+  bool use_at = 8;
+  uint64 at_lamport = 9;
+}
+
+message SearchPrefixVectorRequest {
+  string token = 1;
+  bool internal = 2;
+  string collection = 3;
+  repeated float query_prefix = 4;
+  int32 k = 5;
+  repeated Filter filters = 6;
+  bool use_at = 7;
+  uint64 at_lamport = 8;
 }

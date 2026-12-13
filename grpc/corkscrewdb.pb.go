@@ -491,6 +491,7 @@ type Entry struct {
 	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
 	Vector        []float32              `protobuf:"fixed32,2,rep,packed,name=vector,proto3" json:"vector,omitempty"`
 	Metadata      map[string]string      `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Sparse        *SparseBlock           `protobuf:"bytes,4,opt,name=sparse,proto3" json:"sparse,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -546,10 +547,22 @@ func (x *Entry) GetMetadata() map[string]string {
 	return nil
 }
 
+func (x *Entry) GetSparse() *SparseBlock {
+	if x != nil {
+		return x.Sparse
+	}
+	return nil
+}
+
 type Filter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	Op            uint32                 `protobuf:"varint,3,opt,name=op,proto3" json:"op,omitempty"` // 0=eq, 1=neq, 2=in, 3=prefix, 4=range
+	Values        []string               `protobuf:"bytes,4,rep,name=values,proto3" json:"values,omitempty"`
+	MaxValue      string                 `protobuf:"bytes,5,opt,name=max_value,json=maxValue,proto3" json:"max_value,omitempty"`
+	HasMin        bool                   `protobuf:"varint,6,opt,name=has_min,json=hasMin,proto3" json:"has_min,omitempty"`
+	HasMax        bool                   `protobuf:"varint,7,opt,name=has_max,json=hasMax,proto3" json:"has_max,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -596,6 +609,41 @@ func (x *Filter) GetValue() string {
 		return x.Value
 	}
 	return ""
+}
+
+func (x *Filter) GetOp() uint32 {
+	if x != nil {
+		return x.Op
+	}
+	return 0
+}
+
+func (x *Filter) GetValues() []string {
+	if x != nil {
+		return x.Values
+	}
+	return nil
+}
+
+func (x *Filter) GetMaxValue() string {
+	if x != nil {
+		return x.MaxValue
+	}
+	return ""
+}
+
+func (x *Filter) GetHasMin() bool {
+	if x != nil {
+		return x.HasMin
+	}
+	return false
+}
+
+func (x *Filter) GetHasMax() bool {
+	if x != nil {
+		return x.HasMax
+	}
+	return false
 }
 
 type SearchResult struct {
@@ -913,13 +961,28 @@ func (x *InfoResponse) GetShards() []*ShardAssignment {
 }
 
 type EnsureCollectionRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	BitWidth      int32                  `protobuf:"varint,3,opt,name=bit_width,json=bitWidth,proto3" json:"bit_width,omitempty"`
-	Seed          int64                  `protobuf:"varint,4,opt,name=seed,proto3" json:"seed,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	Token                     string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Name                      string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	BitWidth                  int32                  `protobuf:"varint,3,opt,name=bit_width,json=bitWidth,proto3" json:"bit_width,omitempty"`
+	Seed                      int64                  `protobuf:"varint,4,opt,name=seed,proto3" json:"seed,omitempty"`
+	AutoBm25                  bool                   `protobuf:"varint,5,opt,name=auto_bm25,json=autoBm25,proto3" json:"auto_bm25,omitempty"`
+	SparseEnabled             bool                   `protobuf:"varint,6,opt,name=sparse_enabled,json=sparseEnabled,proto3" json:"sparse_enabled,omitempty"`
+	IndexType                 string                 `protobuf:"bytes,7,opt,name=index_type,json=indexType,proto3" json:"index_type,omitempty"`
+	WithoutRawStore           bool                   `protobuf:"varint,8,opt,name=without_raw_store,json=withoutRawStore,proto3" json:"without_raw_store,omitempty"`
+	RecomputeRawFromText      bool                   `protobuf:"varint,9,opt,name=recompute_raw_from_text,json=recomputeRawFromText,proto3" json:"recompute_raw_from_text,omitempty"`
+	RerankDepth               int32                  `protobuf:"varint,10,opt,name=rerank_depth,json=rerankDepth,proto3" json:"rerank_depth,omitempty"`
+	AutoMatryoshka            bool                   `protobuf:"varint,11,opt,name=auto_matryoshka,json=autoMatryoshka,proto3" json:"auto_matryoshka,omitempty"`
+	MatryoshkaShortlistFactor int32                  `protobuf:"varint,12,opt,name=matryoshka_shortlist_factor,json=matryoshkaShortlistFactor,proto3" json:"matryoshka_shortlist_factor,omitempty"`
+	MatryoshkaBandDims        []int32                `protobuf:"varint,13,rep,packed,name=matryoshka_band_dims,json=matryoshkaBandDims,proto3" json:"matryoshka_band_dims,omitempty"`
+	MatryoshkaBandBits        []int32                `protobuf:"varint,14,rep,packed,name=matryoshka_band_bits,json=matryoshkaBandBits,proto3" json:"matryoshka_band_bits,omitempty"`
+	MatryoshkaUniformBits     int32                  `protobuf:"varint,15,opt,name=matryoshka_uniform_bits,json=matryoshkaUniformBits,proto3" json:"matryoshka_uniform_bits,omitempty"`
+	MatryoshkaRounds          int32                  `protobuf:"varint,16,opt,name=matryoshka_rounds,json=matryoshkaRounds,proto3" json:"matryoshka_rounds,omitempty"`
+	HnswM                     int32                  `protobuf:"varint,17,opt,name=hnsw_m,json=hnswM,proto3" json:"hnsw_m,omitempty"`
+	HnswEfConstruction        int32                  `protobuf:"varint,18,opt,name=hnsw_ef_construction,json=hnswEfConstruction,proto3" json:"hnsw_ef_construction,omitempty"`
+	HnswEfSearch              int32                  `protobuf:"varint,19,opt,name=hnsw_ef_search,json=hnswEfSearch,proto3" json:"hnsw_ef_search,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *EnsureCollectionRequest) Reset() {
@@ -976,6 +1039,111 @@ func (x *EnsureCollectionRequest) GetBitWidth() int32 {
 func (x *EnsureCollectionRequest) GetSeed() int64 {
 	if x != nil {
 		return x.Seed
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetAutoBm25() bool {
+	if x != nil {
+		return x.AutoBm25
+	}
+	return false
+}
+
+func (x *EnsureCollectionRequest) GetSparseEnabled() bool {
+	if x != nil {
+		return x.SparseEnabled
+	}
+	return false
+}
+
+func (x *EnsureCollectionRequest) GetIndexType() string {
+	if x != nil {
+		return x.IndexType
+	}
+	return ""
+}
+
+func (x *EnsureCollectionRequest) GetWithoutRawStore() bool {
+	if x != nil {
+		return x.WithoutRawStore
+	}
+	return false
+}
+
+func (x *EnsureCollectionRequest) GetRecomputeRawFromText() bool {
+	if x != nil {
+		return x.RecomputeRawFromText
+	}
+	return false
+}
+
+func (x *EnsureCollectionRequest) GetRerankDepth() int32 {
+	if x != nil {
+		return x.RerankDepth
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetAutoMatryoshka() bool {
+	if x != nil {
+		return x.AutoMatryoshka
+	}
+	return false
+}
+
+func (x *EnsureCollectionRequest) GetMatryoshkaShortlistFactor() int32 {
+	if x != nil {
+		return x.MatryoshkaShortlistFactor
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetMatryoshkaBandDims() []int32 {
+	if x != nil {
+		return x.MatryoshkaBandDims
+	}
+	return nil
+}
+
+func (x *EnsureCollectionRequest) GetMatryoshkaBandBits() []int32 {
+	if x != nil {
+		return x.MatryoshkaBandBits
+	}
+	return nil
+}
+
+func (x *EnsureCollectionRequest) GetMatryoshkaUniformBits() int32 {
+	if x != nil {
+		return x.MatryoshkaUniformBits
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetMatryoshkaRounds() int32 {
+	if x != nil {
+		return x.MatryoshkaRounds
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetHnswM() int32 {
+	if x != nil {
+		return x.HnswM
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetHnswEfConstruction() int32 {
+	if x != nil {
+		return x.HnswEfConstruction
+	}
+	return 0
+}
+
+func (x *EnsureCollectionRequest) GetHnswEfSearch() int32 {
+	if x != nil {
+		return x.HnswEfSearch
 	}
 	return 0
 }
@@ -2634,6 +2802,1182 @@ func (x *ResolveRebalanceResponse) GetCommittedEpoch() uint64 {
 	return 0
 }
 
+type BatchEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Entry         *Entry                 `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BatchEntry) Reset() {
+	*x = BatchEntry{}
+	mi := &file_corkscrewdb_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BatchEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BatchEntry) ProtoMessage() {}
+
+func (x *BatchEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BatchEntry.ProtoReflect.Descriptor instead.
+func (*BatchEntry) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *BatchEntry) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *BatchEntry) GetEntry() *Entry {
+	if x != nil {
+		return x.Entry
+	}
+	return nil
+}
+
+type PutBatchRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Internal      bool                   `protobuf:"varint,2,opt,name=internal,proto3" json:"internal,omitempty"`
+	Collection    string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	Entries       []*BatchEntry          `protobuf:"bytes,4,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PutBatchRequest) Reset() {
+	*x = PutBatchRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PutBatchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PutBatchRequest) ProtoMessage() {}
+
+func (x *PutBatchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PutBatchRequest.ProtoReflect.Descriptor instead.
+func (*PutBatchRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *PutBatchRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *PutBatchRequest) GetInternal() bool {
+	if x != nil {
+		return x.Internal
+	}
+	return false
+}
+
+func (x *PutBatchRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *PutBatchRequest) GetEntries() []*BatchEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+type FusionConfig struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"` // "rrf" | "weighted"
+	RrfK          int32                  `protobuf:"varint,2,opt,name=rrf_k,json=rrfK,proto3" json:"rrf_k,omitempty"`
+	DenseWeight   float32                `protobuf:"fixed32,3,opt,name=dense_weight,json=denseWeight,proto3" json:"dense_weight,omitempty"`
+	SparseWeight  float32                `protobuf:"fixed32,4,opt,name=sparse_weight,json=sparseWeight,proto3" json:"sparse_weight,omitempty"`
+	Bm25Weight    float32                `protobuf:"fixed32,5,opt,name=bm25_weight,json=bm25Weight,proto3" json:"bm25_weight,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FusionConfig) Reset() {
+	*x = FusionConfig{}
+	mi := &file_corkscrewdb_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FusionConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FusionConfig) ProtoMessage() {}
+
+func (x *FusionConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FusionConfig.ProtoReflect.Descriptor instead.
+func (*FusionConfig) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *FusionConfig) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *FusionConfig) GetRrfK() int32 {
+	if x != nil {
+		return x.RrfK
+	}
+	return 0
+}
+
+func (x *FusionConfig) GetDenseWeight() float32 {
+	if x != nil {
+		return x.DenseWeight
+	}
+	return 0
+}
+
+func (x *FusionConfig) GetSparseWeight() float32 {
+	if x != nil {
+		return x.SparseWeight
+	}
+	return 0
+}
+
+func (x *FusionConfig) GetBm25Weight() float32 {
+	if x != nil {
+		return x.Bm25Weight
+	}
+	return 0
+}
+
+type SearchMultiRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Token             string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Internal          bool                   `protobuf:"varint,2,opt,name=internal,proto3" json:"internal,omitempty"`
+	Collection        string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	Text              string                 `protobuf:"bytes,4,opt,name=text,proto3" json:"text,omitempty"`
+	Dense             []float32              `protobuf:"fixed32,5,rep,packed,name=dense,proto3" json:"dense,omitempty"`
+	Sparse            *SparseBlock           `protobuf:"bytes,6,opt,name=sparse,proto3" json:"sparse,omitempty"`
+	Filters           []*Filter              `protobuf:"bytes,7,rep,name=filters,proto3" json:"filters,omitempty"`
+	Fusion            *FusionConfig          `protobuf:"bytes,8,opt,name=fusion,proto3" json:"fusion,omitempty"`
+	K                 int32                  `protobuf:"varint,9,opt,name=k,proto3" json:"k,omitempty"`
+	UseAt             bool                   `protobuf:"varint,10,opt,name=use_at,json=useAt,proto3" json:"use_at,omitempty"`
+	AtLamport         uint64                 `protobuf:"varint,11,opt,name=at_lamport,json=atLamport,proto3" json:"at_lamport,omitempty"`
+	UseServerReranker bool                   `protobuf:"varint,12,opt,name=use_server_reranker,json=useServerReranker,proto3" json:"use_server_reranker,omitempty"`
+	RerankCandidates  int32                  `protobuf:"varint,13,opt,name=rerank_candidates,json=rerankCandidates,proto3" json:"rerank_candidates,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *SearchMultiRequest) Reset() {
+	*x = SearchMultiRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchMultiRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchMultiRequest) ProtoMessage() {}
+
+func (x *SearchMultiRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchMultiRequest.ProtoReflect.Descriptor instead.
+func (*SearchMultiRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *SearchMultiRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *SearchMultiRequest) GetInternal() bool {
+	if x != nil {
+		return x.Internal
+	}
+	return false
+}
+
+func (x *SearchMultiRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *SearchMultiRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *SearchMultiRequest) GetDense() []float32 {
+	if x != nil {
+		return x.Dense
+	}
+	return nil
+}
+
+func (x *SearchMultiRequest) GetSparse() *SparseBlock {
+	if x != nil {
+		return x.Sparse
+	}
+	return nil
+}
+
+func (x *SearchMultiRequest) GetFilters() []*Filter {
+	if x != nil {
+		return x.Filters
+	}
+	return nil
+}
+
+func (x *SearchMultiRequest) GetFusion() *FusionConfig {
+	if x != nil {
+		return x.Fusion
+	}
+	return nil
+}
+
+func (x *SearchMultiRequest) GetK() int32 {
+	if x != nil {
+		return x.K
+	}
+	return 0
+}
+
+func (x *SearchMultiRequest) GetUseAt() bool {
+	if x != nil {
+		return x.UseAt
+	}
+	return false
+}
+
+func (x *SearchMultiRequest) GetAtLamport() uint64 {
+	if x != nil {
+		return x.AtLamport
+	}
+	return 0
+}
+
+func (x *SearchMultiRequest) GetUseServerReranker() bool {
+	if x != nil {
+		return x.UseServerReranker
+	}
+	return false
+}
+
+func (x *SearchMultiRequest) GetRerankCandidates() int32 {
+	if x != nil {
+		return x.RerankCandidates
+	}
+	return 0
+}
+
+type SearchBM25Request struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Internal      bool                   `protobuf:"varint,2,opt,name=internal,proto3" json:"internal,omitempty"`
+	Collection    string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	Query         string                 `protobuf:"bytes,4,opt,name=query,proto3" json:"query,omitempty"`
+	K             int32                  `protobuf:"varint,5,opt,name=k,proto3" json:"k,omitempty"`
+	Filters       []*Filter              `protobuf:"bytes,6,rep,name=filters,proto3" json:"filters,omitempty"`
+	UseAt         bool                   `protobuf:"varint,7,opt,name=use_at,json=useAt,proto3" json:"use_at,omitempty"`
+	AtLamport     uint64                 `protobuf:"varint,8,opt,name=at_lamport,json=atLamport,proto3" json:"at_lamport,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchBM25Request) Reset() {
+	*x = SearchBM25Request{}
+	mi := &file_corkscrewdb_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchBM25Request) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchBM25Request) ProtoMessage() {}
+
+func (x *SearchBM25Request) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchBM25Request.ProtoReflect.Descriptor instead.
+func (*SearchBM25Request) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *SearchBM25Request) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *SearchBM25Request) GetInternal() bool {
+	if x != nil {
+		return x.Internal
+	}
+	return false
+}
+
+func (x *SearchBM25Request) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *SearchBM25Request) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
+func (x *SearchBM25Request) GetK() int32 {
+	if x != nil {
+		return x.K
+	}
+	return 0
+}
+
+func (x *SearchBM25Request) GetFilters() []*Filter {
+	if x != nil {
+		return x.Filters
+	}
+	return nil
+}
+
+func (x *SearchBM25Request) GetUseAt() bool {
+	if x != nil {
+		return x.UseAt
+	}
+	return false
+}
+
+func (x *SearchBM25Request) GetAtLamport() uint64 {
+	if x != nil {
+		return x.AtLamport
+	}
+	return 0
+}
+
+type EntityLease struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId       string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	FilePath      string                 `protobuf:"bytes,2,opt,name=file_path,json=filePath,proto3" json:"file_path,omitempty"`
+	Entity        string                 `protobuf:"bytes,3,opt,name=entity,proto3" json:"entity,omitempty"`
+	Kind          string                 `protobuf:"bytes,4,opt,name=kind,proto3" json:"kind,omitempty"`
+	Language      string                 `protobuf:"bytes,5,opt,name=language,proto3" json:"language,omitempty"`
+	StartByte     uint32                 `protobuf:"varint,6,opt,name=start_byte,json=startByte,proto3" json:"start_byte,omitempty"`
+	EndByte       uint32                 `protobuf:"varint,7,opt,name=end_byte,json=endByte,proto3" json:"end_byte,omitempty"`
+	StartLine     uint32                 `protobuf:"varint,8,opt,name=start_line,json=startLine,proto3" json:"start_line,omitempty"`
+	EndLine       uint32                 `protobuf:"varint,9,opt,name=end_line,json=endLine,proto3" json:"end_line,omitempty"`
+	Owner         string                 `protobuf:"bytes,10,opt,name=owner,proto3" json:"owner,omitempty"`
+	AcquiredAt    *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=acquired_at,json=acquiredAt,proto3" json:"acquired_at,omitempty"`
+	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EntityLease) Reset() {
+	*x = EntityLease{}
+	mi := &file_corkscrewdb_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EntityLease) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EntityLease) ProtoMessage() {}
+
+func (x *EntityLease) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EntityLease.ProtoReflect.Descriptor instead.
+func (*EntityLease) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *EntityLease) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
+	}
+	return ""
+}
+
+func (x *EntityLease) GetFilePath() string {
+	if x != nil {
+		return x.FilePath
+	}
+	return ""
+}
+
+func (x *EntityLease) GetEntity() string {
+	if x != nil {
+		return x.Entity
+	}
+	return ""
+}
+
+func (x *EntityLease) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *EntityLease) GetLanguage() string {
+	if x != nil {
+		return x.Language
+	}
+	return ""
+}
+
+func (x *EntityLease) GetStartByte() uint32 {
+	if x != nil {
+		return x.StartByte
+	}
+	return 0
+}
+
+func (x *EntityLease) GetEndByte() uint32 {
+	if x != nil {
+		return x.EndByte
+	}
+	return 0
+}
+
+func (x *EntityLease) GetStartLine() uint32 {
+	if x != nil {
+		return x.StartLine
+	}
+	return 0
+}
+
+func (x *EntityLease) GetEndLine() uint32 {
+	if x != nil {
+		return x.EndLine
+	}
+	return 0
+}
+
+func (x *EntityLease) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *EntityLease) GetAcquiredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AcquiredAt
+	}
+	return nil
+}
+
+func (x *EntityLease) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+type AcquireEntityLockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	FilePath      string                 `protobuf:"bytes,2,opt,name=file_path,json=filePath,proto3" json:"file_path,omitempty"`
+	Entity        string                 `protobuf:"bytes,3,opt,name=entity,proto3" json:"entity,omitempty"`
+	Source        []byte                 `protobuf:"bytes,4,opt,name=source,proto3" json:"source,omitempty"`
+	StartByte     uint32                 `protobuf:"varint,5,opt,name=start_byte,json=startByte,proto3" json:"start_byte,omitempty"`
+	EndByte       uint32                 `protobuf:"varint,6,opt,name=end_byte,json=endByte,proto3" json:"end_byte,omitempty"`
+	Owner         string                 `protobuf:"bytes,7,opt,name=owner,proto3" json:"owner,omitempty"`
+	TtlMs         int64                  `protobuf:"varint,8,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AcquireEntityLockRequest) Reset() {
+	*x = AcquireEntityLockRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AcquireEntityLockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AcquireEntityLockRequest) ProtoMessage() {}
+
+func (x *AcquireEntityLockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AcquireEntityLockRequest.ProtoReflect.Descriptor instead.
+func (*AcquireEntityLockRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *AcquireEntityLockRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *AcquireEntityLockRequest) GetFilePath() string {
+	if x != nil {
+		return x.FilePath
+	}
+	return ""
+}
+
+func (x *AcquireEntityLockRequest) GetEntity() string {
+	if x != nil {
+		return x.Entity
+	}
+	return ""
+}
+
+func (x *AcquireEntityLockRequest) GetSource() []byte {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *AcquireEntityLockRequest) GetStartByte() uint32 {
+	if x != nil {
+		return x.StartByte
+	}
+	return 0
+}
+
+func (x *AcquireEntityLockRequest) GetEndByte() uint32 {
+	if x != nil {
+		return x.EndByte
+	}
+	return 0
+}
+
+func (x *AcquireEntityLockRequest) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *AcquireEntityLockRequest) GetTtlMs() int64 {
+	if x != nil {
+		return x.TtlMs
+	}
+	return 0
+}
+
+type EntityLockResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Lease           *EntityLease           `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
+	Conflict        bool                   `protobuf:"varint,2,opt,name=conflict,proto3" json:"conflict,omitempty"`
+	Holder          *EntityLease           `protobuf:"bytes,3,opt,name=holder,proto3" json:"holder,omitempty"`
+	RequestedFile   string                 `protobuf:"bytes,4,opt,name=requested_file,json=requestedFile,proto3" json:"requested_file,omitempty"`
+	RequestedEntity string                 `protobuf:"bytes,5,opt,name=requested_entity,json=requestedEntity,proto3" json:"requested_entity,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *EntityLockResponse) Reset() {
+	*x = EntityLockResponse{}
+	mi := &file_corkscrewdb_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EntityLockResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EntityLockResponse) ProtoMessage() {}
+
+func (x *EntityLockResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EntityLockResponse.ProtoReflect.Descriptor instead.
+func (*EntityLockResponse) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *EntityLockResponse) GetLease() *EntityLease {
+	if x != nil {
+		return x.Lease
+	}
+	return nil
+}
+
+func (x *EntityLockResponse) GetConflict() bool {
+	if x != nil {
+		return x.Conflict
+	}
+	return false
+}
+
+func (x *EntityLockResponse) GetHolder() *EntityLease {
+	if x != nil {
+		return x.Holder
+	}
+	return nil
+}
+
+func (x *EntityLockResponse) GetRequestedFile() string {
+	if x != nil {
+		return x.RequestedFile
+	}
+	return ""
+}
+
+func (x *EntityLockResponse) GetRequestedEntity() string {
+	if x != nil {
+		return x.RequestedEntity
+	}
+	return ""
+}
+
+type RenewEntityLockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,2,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	Owner         string                 `protobuf:"bytes,3,opt,name=owner,proto3" json:"owner,omitempty"`
+	TtlMs         int64                  `protobuf:"varint,4,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RenewEntityLockRequest) Reset() {
+	*x = RenewEntityLockRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RenewEntityLockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RenewEntityLockRequest) ProtoMessage() {}
+
+func (x *RenewEntityLockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RenewEntityLockRequest.ProtoReflect.Descriptor instead.
+func (*RenewEntityLockRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *RenewEntityLockRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *RenewEntityLockRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
+	}
+	return ""
+}
+
+func (x *RenewEntityLockRequest) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *RenewEntityLockRequest) GetTtlMs() int64 {
+	if x != nil {
+		return x.TtlMs
+	}
+	return 0
+}
+
+type ReleaseEntityLockRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	LeaseId       string                 `protobuf:"bytes,2,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	Owner         string                 `protobuf:"bytes,3,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseEntityLockRequest) Reset() {
+	*x = ReleaseEntityLockRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseEntityLockRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseEntityLockRequest) ProtoMessage() {}
+
+func (x *ReleaseEntityLockRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseEntityLockRequest.ProtoReflect.Descriptor instead.
+func (*ReleaseEntityLockRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *ReleaseEntityLockRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *ReleaseEntityLockRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
+	}
+	return ""
+}
+
+func (x *ReleaseEntityLockRequest) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+type ListEntityLocksRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	FilePath      string                 `protobuf:"bytes,2,opt,name=file_path,json=filePath,proto3" json:"file_path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEntityLocksRequest) Reset() {
+	*x = ListEntityLocksRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEntityLocksRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEntityLocksRequest) ProtoMessage() {}
+
+func (x *ListEntityLocksRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEntityLocksRequest.ProtoReflect.Descriptor instead.
+func (*ListEntityLocksRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *ListEntityLocksRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *ListEntityLocksRequest) GetFilePath() string {
+	if x != nil {
+		return x.FilePath
+	}
+	return ""
+}
+
+type ListEntityLocksResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Leases        []*EntityLease         `protobuf:"bytes,1,rep,name=leases,proto3" json:"leases,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEntityLocksResponse) Reset() {
+	*x = ListEntityLocksResponse{}
+	mi := &file_corkscrewdb_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEntityLocksResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEntityLocksResponse) ProtoMessage() {}
+
+func (x *ListEntityLocksResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEntityLocksResponse.ProtoReflect.Descriptor instead.
+func (*ListEntityLocksResponse) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *ListEntityLocksResponse) GetLeases() []*EntityLease {
+	if x != nil {
+		return x.Leases
+	}
+	return nil
+}
+
+type SearchPrefixRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Internal      bool                   `protobuf:"varint,2,opt,name=internal,proto3" json:"internal,omitempty"`
+	Collection    string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	Query         string                 `protobuf:"bytes,4,opt,name=query,proto3" json:"query,omitempty"`
+	PrefixDim     int32                  `protobuf:"varint,5,opt,name=prefix_dim,json=prefixDim,proto3" json:"prefix_dim,omitempty"`
+	K             int32                  `protobuf:"varint,6,opt,name=k,proto3" json:"k,omitempty"`
+	Filters       []*Filter              `protobuf:"bytes,7,rep,name=filters,proto3" json:"filters,omitempty"`
+	UseAt         bool                   `protobuf:"varint,8,opt,name=use_at,json=useAt,proto3" json:"use_at,omitempty"`
+	AtLamport     uint64                 `protobuf:"varint,9,opt,name=at_lamport,json=atLamport,proto3" json:"at_lamport,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchPrefixRequest) Reset() {
+	*x = SearchPrefixRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchPrefixRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchPrefixRequest) ProtoMessage() {}
+
+func (x *SearchPrefixRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchPrefixRequest.ProtoReflect.Descriptor instead.
+func (*SearchPrefixRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *SearchPrefixRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *SearchPrefixRequest) GetInternal() bool {
+	if x != nil {
+		return x.Internal
+	}
+	return false
+}
+
+func (x *SearchPrefixRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *SearchPrefixRequest) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
+func (x *SearchPrefixRequest) GetPrefixDim() int32 {
+	if x != nil {
+		return x.PrefixDim
+	}
+	return 0
+}
+
+func (x *SearchPrefixRequest) GetK() int32 {
+	if x != nil {
+		return x.K
+	}
+	return 0
+}
+
+func (x *SearchPrefixRequest) GetFilters() []*Filter {
+	if x != nil {
+		return x.Filters
+	}
+	return nil
+}
+
+func (x *SearchPrefixRequest) GetUseAt() bool {
+	if x != nil {
+		return x.UseAt
+	}
+	return false
+}
+
+func (x *SearchPrefixRequest) GetAtLamport() uint64 {
+	if x != nil {
+		return x.AtLamport
+	}
+	return 0
+}
+
+type SearchPrefixVectorRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	Internal      bool                   `protobuf:"varint,2,opt,name=internal,proto3" json:"internal,omitempty"`
+	Collection    string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	QueryPrefix   []float32              `protobuf:"fixed32,4,rep,packed,name=query_prefix,json=queryPrefix,proto3" json:"query_prefix,omitempty"`
+	K             int32                  `protobuf:"varint,5,opt,name=k,proto3" json:"k,omitempty"`
+	Filters       []*Filter              `protobuf:"bytes,6,rep,name=filters,proto3" json:"filters,omitempty"`
+	UseAt         bool                   `protobuf:"varint,7,opt,name=use_at,json=useAt,proto3" json:"use_at,omitempty"`
+	AtLamport     uint64                 `protobuf:"varint,8,opt,name=at_lamport,json=atLamport,proto3" json:"at_lamport,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchPrefixVectorRequest) Reset() {
+	*x = SearchPrefixVectorRequest{}
+	mi := &file_corkscrewdb_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchPrefixVectorRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchPrefixVectorRequest) ProtoMessage() {}
+
+func (x *SearchPrefixVectorRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_corkscrewdb_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchPrefixVectorRequest.ProtoReflect.Descriptor instead.
+func (*SearchPrefixVectorRequest) Descriptor() ([]byte, []int) {
+	return file_corkscrewdb_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *SearchPrefixVectorRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+func (x *SearchPrefixVectorRequest) GetInternal() bool {
+	if x != nil {
+		return x.Internal
+	}
+	return false
+}
+
+func (x *SearchPrefixVectorRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *SearchPrefixVectorRequest) GetQueryPrefix() []float32 {
+	if x != nil {
+		return x.QueryPrefix
+	}
+	return nil
+}
+
+func (x *SearchPrefixVectorRequest) GetK() int32 {
+	if x != nil {
+		return x.K
+	}
+	return 0
+}
+
+func (x *SearchPrefixVectorRequest) GetFilters() []*Filter {
+	if x != nil {
+		return x.Filters
+	}
+	return nil
+}
+
+func (x *SearchPrefixVectorRequest) GetUseAt() bool {
+	if x != nil {
+		return x.UseAt
+	}
+	return false
+}
+
+func (x *SearchPrefixVectorRequest) GetAtLamport() uint64 {
+	if x != nil {
+		return x.AtLamport
+	}
+	return 0
+}
+
 var File_corkscrewdb_proto protoreflect.FileDescriptor
 
 const file_corkscrewdb_proto_rawDesc = "" +
@@ -2669,17 +4013,23 @@ const file_corkscrewdb_proto_rawDesc = "" +
 	"\bmetadata\x18\x05 \x03(\v23.corkscrewdb.transport.v1.ChildVector.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbb\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfa\x01\n" +
 	"\x05Entry\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12\x16\n" +
 	"\x06vector\x18\x02 \x03(\x02R\x06vector\x12I\n" +
-	"\bmetadata\x18\x03 \x03(\v2-.corkscrewdb.transport.v1.Entry.MetadataEntryR\bmetadata\x1a;\n" +
+	"\bmetadata\x18\x03 \x03(\v2-.corkscrewdb.transport.v1.Entry.MetadataEntryR\bmetadata\x12=\n" +
+	"\x06sparse\x18\x04 \x01(\v2%.corkscrewdb.transport.v1.SparseBlockR\x06sparse\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"0\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa7\x01\n" +
 	"\x06Filter\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"\xf1\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\x12\x0e\n" +
+	"\x02op\x18\x03 \x01(\rR\x02op\x12\x16\n" +
+	"\x06values\x18\x04 \x03(\tR\x06values\x12\x1b\n" +
+	"\tmax_value\x18\x05 \x01(\tR\bmaxValue\x12\x17\n" +
+	"\ahas_min\x18\x06 \x01(\bR\x06hasMin\x12\x17\n" +
+	"\ahas_max\x18\a \x01(\bR\x06hasMax\"\xf1\x01\n" +
 	"\fSearchResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05score\x18\x02 \x01(\x02R\x05score\x12\x12\n" +
@@ -2712,12 +4062,29 @@ const file_corkscrewdb_proto_rawDesc = "" +
 	"\tembedding\x18\x02 \x01(\v2).corkscrewdb.transport.v1.EmbeddingConfigR\tembedding\x12\x14\n" +
 	"\x05peers\x18\x03 \x03(\tR\x05peers\x12J\n" +
 	"\vcollections\x18\x04 \x03(\v2(.corkscrewdb.transport.v1.CollectionInfoR\vcollections\x12A\n" +
-	"\x06shards\x18\x05 \x03(\v2).corkscrewdb.transport.v1.ShardAssignmentR\x06shards\"t\n" +
+	"\x06shards\x18\x05 \x03(\v2).corkscrewdb.transport.v1.ShardAssignmentR\x06shards\"\xfe\x05\n" +
 	"\x17EnsureCollectionRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1b\n" +
 	"\tbit_width\x18\x03 \x01(\x05R\bbitWidth\x12\x12\n" +
-	"\x04seed\x18\x04 \x01(\x03R\x04seed\"A\n" +
+	"\x04seed\x18\x04 \x01(\x03R\x04seed\x12\x1b\n" +
+	"\tauto_bm25\x18\x05 \x01(\bR\bautoBm25\x12%\n" +
+	"\x0esparse_enabled\x18\x06 \x01(\bR\rsparseEnabled\x12\x1d\n" +
+	"\n" +
+	"index_type\x18\a \x01(\tR\tindexType\x12*\n" +
+	"\x11without_raw_store\x18\b \x01(\bR\x0fwithoutRawStore\x125\n" +
+	"\x17recompute_raw_from_text\x18\t \x01(\bR\x14recomputeRawFromText\x12!\n" +
+	"\frerank_depth\x18\n" +
+	" \x01(\x05R\vrerankDepth\x12'\n" +
+	"\x0fauto_matryoshka\x18\v \x01(\bR\x0eautoMatryoshka\x12>\n" +
+	"\x1bmatryoshka_shortlist_factor\x18\f \x01(\x05R\x19matryoshkaShortlistFactor\x120\n" +
+	"\x14matryoshka_band_dims\x18\r \x03(\x05R\x12matryoshkaBandDims\x120\n" +
+	"\x14matryoshka_band_bits\x18\x0e \x03(\x05R\x12matryoshkaBandBits\x126\n" +
+	"\x17matryoshka_uniform_bits\x18\x0f \x01(\x05R\x15matryoshkaUniformBits\x12+\n" +
+	"\x11matryoshka_rounds\x18\x10 \x01(\x05R\x10matryoshkaRounds\x12\x15\n" +
+	"\x06hnsw_m\x18\x11 \x01(\x05R\x05hnswM\x120\n" +
+	"\x14hnsw_ef_construction\x18\x12 \x01(\x05R\x12hnswEfConstruction\x12$\n" +
+	"\x0ehnsw_ef_search\x18\x13 \x01(\x05R\fhnswEfSearch\"A\n" +
 	"\x15DropCollectionRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"\xa5\x01\n" +
@@ -2882,11 +4249,133 @@ const file_corkscrewdb_proto_rawDesc = "" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\"\x83\x01\n" +
 	"\x18ResolveRebalanceResponse\x12>\n" +
 	"\bdecision\x18\x01 \x01(\x0e2\".corkscrewdb.transport.v1.DecisionR\bdecision\x12'\n" +
-	"\x0fcommitted_epoch\x18\x02 \x01(\x04R\x0ecommittedEpoch*I\n" +
+	"\x0fcommitted_epoch\x18\x02 \x01(\x04R\x0ecommittedEpoch\"S\n" +
+	"\n" +
+	"BatchEntry\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x125\n" +
+	"\x05entry\x18\x02 \x01(\v2\x1f.corkscrewdb.transport.v1.EntryR\x05entry\"\xa3\x01\n" +
+	"\x0fPutBatchRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1a\n" +
+	"\binternal\x18\x02 \x01(\bR\binternal\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x03 \x01(\tR\n" +
+	"collection\x12>\n" +
+	"\aentries\x18\x04 \x03(\v2$.corkscrewdb.transport.v1.BatchEntryR\aentries\"\xa0\x01\n" +
+	"\fFusionConfig\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x13\n" +
+	"\x05rrf_k\x18\x02 \x01(\x05R\x04rrfK\x12!\n" +
+	"\fdense_weight\x18\x03 \x01(\x02R\vdenseWeight\x12#\n" +
+	"\rsparse_weight\x18\x04 \x01(\x02R\fsparseWeight\x12\x1f\n" +
+	"\vbm25_weight\x18\x05 \x01(\x02R\n" +
+	"bm25Weight\"\xec\x03\n" +
+	"\x12SearchMultiRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1a\n" +
+	"\binternal\x18\x02 \x01(\bR\binternal\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x03 \x01(\tR\n" +
+	"collection\x12\x12\n" +
+	"\x04text\x18\x04 \x01(\tR\x04text\x12\x14\n" +
+	"\x05dense\x18\x05 \x03(\x02R\x05dense\x12=\n" +
+	"\x06sparse\x18\x06 \x01(\v2%.corkscrewdb.transport.v1.SparseBlockR\x06sparse\x12:\n" +
+	"\afilters\x18\a \x03(\v2 .corkscrewdb.transport.v1.FilterR\afilters\x12>\n" +
+	"\x06fusion\x18\b \x01(\v2&.corkscrewdb.transport.v1.FusionConfigR\x06fusion\x12\f\n" +
+	"\x01k\x18\t \x01(\x05R\x01k\x12\x15\n" +
+	"\x06use_at\x18\n" +
+	" \x01(\bR\x05useAt\x12\x1d\n" +
+	"\n" +
+	"at_lamport\x18\v \x01(\x04R\tatLamport\x12.\n" +
+	"\x13use_server_reranker\x18\f \x01(\bR\x11useServerReranker\x12+\n" +
+	"\x11rerank_candidates\x18\r \x01(\x05R\x10rerankCandidates\"\xfb\x01\n" +
+	"\x11SearchBM25Request\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1a\n" +
+	"\binternal\x18\x02 \x01(\bR\binternal\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x03 \x01(\tR\n" +
+	"collection\x12\x14\n" +
+	"\x05query\x18\x04 \x01(\tR\x05query\x12\f\n" +
+	"\x01k\x18\x05 \x01(\x05R\x01k\x12:\n" +
+	"\afilters\x18\x06 \x03(\v2 .corkscrewdb.transport.v1.FilterR\afilters\x12\x15\n" +
+	"\x06use_at\x18\a \x01(\bR\x05useAt\x12\x1d\n" +
+	"\n" +
+	"at_lamport\x18\b \x01(\x04R\tatLamport\"\x8f\x03\n" +
+	"\vEntityLease\x12\x19\n" +
+	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12\x1b\n" +
+	"\tfile_path\x18\x02 \x01(\tR\bfilePath\x12\x16\n" +
+	"\x06entity\x18\x03 \x01(\tR\x06entity\x12\x12\n" +
+	"\x04kind\x18\x04 \x01(\tR\x04kind\x12\x1a\n" +
+	"\blanguage\x18\x05 \x01(\tR\blanguage\x12\x1d\n" +
+	"\n" +
+	"start_byte\x18\x06 \x01(\rR\tstartByte\x12\x19\n" +
+	"\bend_byte\x18\a \x01(\rR\aendByte\x12\x1d\n" +
+	"\n" +
+	"start_line\x18\b \x01(\rR\tstartLine\x12\x19\n" +
+	"\bend_line\x18\t \x01(\rR\aendLine\x12\x14\n" +
+	"\x05owner\x18\n" +
+	" \x01(\tR\x05owner\x12;\n" +
+	"\vacquired_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"acquiredAt\x129\n" +
+	"\n" +
+	"expires_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\xe4\x01\n" +
+	"\x18AcquireEntityLockRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1b\n" +
+	"\tfile_path\x18\x02 \x01(\tR\bfilePath\x12\x16\n" +
+	"\x06entity\x18\x03 \x01(\tR\x06entity\x12\x16\n" +
+	"\x06source\x18\x04 \x01(\fR\x06source\x12\x1d\n" +
+	"\n" +
+	"start_byte\x18\x05 \x01(\rR\tstartByte\x12\x19\n" +
+	"\bend_byte\x18\x06 \x01(\rR\aendByte\x12\x14\n" +
+	"\x05owner\x18\a \x01(\tR\x05owner\x12\x15\n" +
+	"\x06ttl_ms\x18\b \x01(\x03R\x05ttlMs\"\xfe\x01\n" +
+	"\x12EntityLockResponse\x12;\n" +
+	"\x05lease\x18\x01 \x01(\v2%.corkscrewdb.transport.v1.EntityLeaseR\x05lease\x12\x1a\n" +
+	"\bconflict\x18\x02 \x01(\bR\bconflict\x12=\n" +
+	"\x06holder\x18\x03 \x01(\v2%.corkscrewdb.transport.v1.EntityLeaseR\x06holder\x12%\n" +
+	"\x0erequested_file\x18\x04 \x01(\tR\rrequestedFile\x12)\n" +
+	"\x10requested_entity\x18\x05 \x01(\tR\x0frequestedEntity\"v\n" +
+	"\x16RenewEntityLockRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x19\n" +
+	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x14\n" +
+	"\x05owner\x18\x03 \x01(\tR\x05owner\x12\x15\n" +
+	"\x06ttl_ms\x18\x04 \x01(\x03R\x05ttlMs\"a\n" +
+	"\x18ReleaseEntityLockRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x19\n" +
+	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x14\n" +
+	"\x05owner\x18\x03 \x01(\tR\x05owner\"K\n" +
+	"\x16ListEntityLocksRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1b\n" +
+	"\tfile_path\x18\x02 \x01(\tR\bfilePath\"X\n" +
+	"\x17ListEntityLocksResponse\x12=\n" +
+	"\x06leases\x18\x01 \x03(\v2%.corkscrewdb.transport.v1.EntityLeaseR\x06leases\"\x9c\x02\n" +
+	"\x13SearchPrefixRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1a\n" +
+	"\binternal\x18\x02 \x01(\bR\binternal\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x03 \x01(\tR\n" +
+	"collection\x12\x14\n" +
+	"\x05query\x18\x04 \x01(\tR\x05query\x12\x1d\n" +
+	"\n" +
+	"prefix_dim\x18\x05 \x01(\x05R\tprefixDim\x12\f\n" +
+	"\x01k\x18\x06 \x01(\x05R\x01k\x12:\n" +
+	"\afilters\x18\a \x03(\v2 .corkscrewdb.transport.v1.FilterR\afilters\x12\x15\n" +
+	"\x06use_at\x18\b \x01(\bR\x05useAt\x12\x1d\n" +
+	"\n" +
+	"at_lamport\x18\t \x01(\x04R\tatLamport\"\x90\x02\n" +
+	"\x19SearchPrefixVectorRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1a\n" +
+	"\binternal\x18\x02 \x01(\bR\binternal\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x03 \x01(\tR\n" +
+	"collection\x12!\n" +
+	"\fquery_prefix\x18\x04 \x03(\x02R\vqueryPrefix\x12\f\n" +
+	"\x01k\x18\x05 \x01(\x05R\x01k\x12:\n" +
+	"\afilters\x18\x06 \x03(\v2 .corkscrewdb.transport.v1.FilterR\afilters\x12\x15\n" +
+	"\x06use_at\x18\a \x01(\bR\x05useAt\x12\x1d\n" +
+	"\n" +
+	"at_lamport\x18\b \x01(\x04R\tatLamport*I\n" +
 	"\bDecision\x12\x14\n" +
 	"\x10DECISION_UNKNOWN\x10\x00\x12\x13\n" +
 	"\x0fDECISION_COMMIT\x10\x01\x12\x12\n" +
-	"\x0eDECISION_ABORT\x10\x022\xdf\x0e\n" +
+	"\x0eDECISION_ABORT\x10\x022\xba\x16\n" +
 	"\vCorkScrewDB\x12U\n" +
 	"\x04Info\x12%.corkscrewdb.transport.v1.InfoRequest\x1a&.corkscrewdb.transport.v1.InfoResponse\x12f\n" +
 	"\x10EnsureCollection\x121.corkscrewdb.transport.v1.EnsureCollectionRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12b\n" +
@@ -2895,7 +4384,9 @@ const file_corkscrewdb_proto_rawDesc = "" +
 	"\tPutVector\x12*.corkscrewdb.transport.v1.PutVectorRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12R\n" +
 	"\x06Delete\x12'.corkscrewdb.transport.v1.DeleteRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12[\n" +
 	"\x06Search\x12'.corkscrewdb.transport.v1.SearchRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12g\n" +
-	"\fSearchVector\x12-.corkscrewdb.transport.v1.SearchVectorRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12^\n" +
+	"\fSearchVector\x12-.corkscrewdb.transport.v1.SearchVectorRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12g\n" +
+	"\fSearchPrefix\x12-.corkscrewdb.transport.v1.SearchPrefixRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12s\n" +
+	"\x12SearchPrefixVector\x123.corkscrewdb.transport.v1.SearchPrefixVectorRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12^\n" +
 	"\aHistory\x12(.corkscrewdb.transport.v1.HistoryRequest\x1a).corkscrewdb.transport.v1.HistoryResponse\x12j\n" +
 	"\vPullEntries\x12,.corkscrewdb.transport.v1.PullEntriesRequest\x1a-.corkscrewdb.transport.v1.PullEntriesResponse\x12n\n" +
 	"\rStreamEntries\x12,.corkscrewdb.transport.v1.PullEntriesRequest\x1a-.corkscrewdb.transport.v1.PullEntriesResponse0\x01\x12m\n" +
@@ -2906,7 +4397,15 @@ const file_corkscrewdb_proto_rawDesc = "" +
 	"\x06GetRaw\x12'.corkscrewdb.transport.v1.GetRawRequest\x1a(.corkscrewdb.transport.v1.GetRawResponse\x12d\n" +
 	"\x0fFreezeRebalance\x120.corkscrewdb.transport.v1.FreezeRebalanceRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12b\n" +
 	"\x0eAbortRebalance\x12/.corkscrewdb.transport.v1.AbortRebalanceRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12y\n" +
-	"\x10ResolveRebalance\x121.corkscrewdb.transport.v1.ResolveRebalanceRequest\x1a2.corkscrewdb.transport.v1.ResolveRebalanceResponseB/Z-github.com/odvcencio/corkscrewdb/grpc;grpcapib\x06proto3"
+	"\x10ResolveRebalance\x121.corkscrewdb.transport.v1.ResolveRebalanceRequest\x1a2.corkscrewdb.transport.v1.ResolveRebalanceResponse\x12V\n" +
+	"\bPutBatch\x12).corkscrewdb.transport.v1.PutBatchRequest\x1a\x1f.corkscrewdb.transport.v1.Empty\x12e\n" +
+	"\vSearchMulti\x12,.corkscrewdb.transport.v1.SearchMultiRequest\x1a(.corkscrewdb.transport.v1.SearchResponse\x12c\n" +
+	"\n" +
+	"SearchBM25\x12+.corkscrewdb.transport.v1.SearchBM25Request\x1a(.corkscrewdb.transport.v1.SearchResponse\x12u\n" +
+	"\x11AcquireEntityLock\x122.corkscrewdb.transport.v1.AcquireEntityLockRequest\x1a,.corkscrewdb.transport.v1.EntityLockResponse\x12q\n" +
+	"\x0fRenewEntityLock\x120.corkscrewdb.transport.v1.RenewEntityLockRequest\x1a,.corkscrewdb.transport.v1.EntityLockResponse\x12u\n" +
+	"\x11ReleaseEntityLock\x122.corkscrewdb.transport.v1.ReleaseEntityLockRequest\x1a,.corkscrewdb.transport.v1.EntityLockResponse\x12v\n" +
+	"\x0fListEntityLocks\x120.corkscrewdb.transport.v1.ListEntityLocksRequest\x1a1.corkscrewdb.transport.v1.ListEntityLocksResponseB/Z-github.com/odvcencio/corkscrewdb/grpc;grpcapib\x06proto3"
 
 var (
 	file_corkscrewdb_proto_rawDescOnce sync.Once
@@ -2921,133 +4420,179 @@ func file_corkscrewdb_proto_rawDescGZIP() []byte {
 }
 
 var file_corkscrewdb_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_corkscrewdb_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_corkscrewdb_proto_msgTypes = make([]protoimpl.MessageInfo, 58)
 var file_corkscrewdb_proto_goTypes = []any{
-	(Decision)(0),                    // 0: corkscrewdb.transport.v1.Decision
-	(*Empty)(nil),                    // 1: corkscrewdb.transport.v1.Empty
-	(*EmbeddingConfig)(nil),          // 2: corkscrewdb.transport.v1.EmbeddingConfig
-	(*CollectionInfo)(nil),           // 3: corkscrewdb.transport.v1.CollectionInfo
-	(*ShardAssignment)(nil),          // 4: corkscrewdb.transport.v1.ShardAssignment
-	(*QuantizedVector)(nil),          // 5: corkscrewdb.transport.v1.QuantizedVector
-	(*SparseBlock)(nil),              // 6: corkscrewdb.transport.v1.SparseBlock
-	(*ChildVector)(nil),              // 7: corkscrewdb.transport.v1.ChildVector
-	(*Entry)(nil),                    // 8: corkscrewdb.transport.v1.Entry
-	(*Filter)(nil),                   // 9: corkscrewdb.transport.v1.Filter
-	(*SearchResult)(nil),             // 10: corkscrewdb.transport.v1.SearchResult
-	(*Version)(nil),                  // 11: corkscrewdb.transport.v1.Version
-	(*InfoRequest)(nil),              // 12: corkscrewdb.transport.v1.InfoRequest
-	(*InfoResponse)(nil),             // 13: corkscrewdb.transport.v1.InfoResponse
-	(*EnsureCollectionRequest)(nil),  // 14: corkscrewdb.transport.v1.EnsureCollectionRequest
-	(*DropCollectionRequest)(nil),    // 15: corkscrewdb.transport.v1.DropCollectionRequest
-	(*PutRequest)(nil),               // 16: corkscrewdb.transport.v1.PutRequest
-	(*PutVectorRequest)(nil),         // 17: corkscrewdb.transport.v1.PutVectorRequest
-	(*DeleteRequest)(nil),            // 18: corkscrewdb.transport.v1.DeleteRequest
-	(*SearchRequest)(nil),            // 19: corkscrewdb.transport.v1.SearchRequest
-	(*SearchVectorRequest)(nil),      // 20: corkscrewdb.transport.v1.SearchVectorRequest
-	(*SearchResponse)(nil),           // 21: corkscrewdb.transport.v1.SearchResponse
-	(*HistoryRequest)(nil),           // 22: corkscrewdb.transport.v1.HistoryRequest
-	(*HistoryResponse)(nil),          // 23: corkscrewdb.transport.v1.HistoryResponse
-	(*PullEntriesRequest)(nil),       // 24: corkscrewdb.transport.v1.PullEntriesRequest
-	(*ReplicaEntry)(nil),             // 25: corkscrewdb.transport.v1.ReplicaEntry
-	(*PullEntriesResponse)(nil),      // 26: corkscrewdb.transport.v1.PullEntriesResponse
-	(*PullSnapshotRequest)(nil),      // 27: corkscrewdb.transport.v1.PullSnapshotRequest
-	(*SnapshotVersion)(nil),          // 28: corkscrewdb.transport.v1.SnapshotVersion
-	(*SnapshotRecord)(nil),           // 29: corkscrewdb.transport.v1.SnapshotRecord
-	(*PullSnapshotResponse)(nil),     // 30: corkscrewdb.transport.v1.PullSnapshotResponse
-	(*RebalanceRequest)(nil),         // 31: corkscrewdb.transport.v1.RebalanceRequest
-	(*GetRawRequest)(nil),            // 32: corkscrewdb.transport.v1.GetRawRequest
-	(*GetRawResponse)(nil),           // 33: corkscrewdb.transport.v1.GetRawResponse
-	(*FreezeRebalanceRequest)(nil),   // 34: corkscrewdb.transport.v1.FreezeRebalanceRequest
-	(*AbortRebalanceRequest)(nil),    // 35: corkscrewdb.transport.v1.AbortRebalanceRequest
-	(*ResolveRebalanceRequest)(nil),  // 36: corkscrewdb.transport.v1.ResolveRebalanceRequest
-	(*ResolveRebalanceResponse)(nil), // 37: corkscrewdb.transport.v1.ResolveRebalanceResponse
-	nil,                              // 38: corkscrewdb.transport.v1.ChildVector.MetadataEntry
-	nil,                              // 39: corkscrewdb.transport.v1.Entry.MetadataEntry
-	nil,                              // 40: corkscrewdb.transport.v1.SearchResult.MetadataEntry
-	nil,                              // 41: corkscrewdb.transport.v1.Version.MetadataEntry
-	nil,                              // 42: corkscrewdb.transport.v1.PutVectorRequest.MetadataEntry
-	nil,                              // 43: corkscrewdb.transport.v1.ReplicaEntry.MetadataEntry
-	nil,                              // 44: corkscrewdb.transport.v1.SnapshotVersion.MetadataEntry
-	(*timestamppb.Timestamp)(nil),    // 45: google.protobuf.Timestamp
+	(Decision)(0),                     // 0: corkscrewdb.transport.v1.Decision
+	(*Empty)(nil),                     // 1: corkscrewdb.transport.v1.Empty
+	(*EmbeddingConfig)(nil),           // 2: corkscrewdb.transport.v1.EmbeddingConfig
+	(*CollectionInfo)(nil),            // 3: corkscrewdb.transport.v1.CollectionInfo
+	(*ShardAssignment)(nil),           // 4: corkscrewdb.transport.v1.ShardAssignment
+	(*QuantizedVector)(nil),           // 5: corkscrewdb.transport.v1.QuantizedVector
+	(*SparseBlock)(nil),               // 6: corkscrewdb.transport.v1.SparseBlock
+	(*ChildVector)(nil),               // 7: corkscrewdb.transport.v1.ChildVector
+	(*Entry)(nil),                     // 8: corkscrewdb.transport.v1.Entry
+	(*Filter)(nil),                    // 9: corkscrewdb.transport.v1.Filter
+	(*SearchResult)(nil),              // 10: corkscrewdb.transport.v1.SearchResult
+	(*Version)(nil),                   // 11: corkscrewdb.transport.v1.Version
+	(*InfoRequest)(nil),               // 12: corkscrewdb.transport.v1.InfoRequest
+	(*InfoResponse)(nil),              // 13: corkscrewdb.transport.v1.InfoResponse
+	(*EnsureCollectionRequest)(nil),   // 14: corkscrewdb.transport.v1.EnsureCollectionRequest
+	(*DropCollectionRequest)(nil),     // 15: corkscrewdb.transport.v1.DropCollectionRequest
+	(*PutRequest)(nil),                // 16: corkscrewdb.transport.v1.PutRequest
+	(*PutVectorRequest)(nil),          // 17: corkscrewdb.transport.v1.PutVectorRequest
+	(*DeleteRequest)(nil),             // 18: corkscrewdb.transport.v1.DeleteRequest
+	(*SearchRequest)(nil),             // 19: corkscrewdb.transport.v1.SearchRequest
+	(*SearchVectorRequest)(nil),       // 20: corkscrewdb.transport.v1.SearchVectorRequest
+	(*SearchResponse)(nil),            // 21: corkscrewdb.transport.v1.SearchResponse
+	(*HistoryRequest)(nil),            // 22: corkscrewdb.transport.v1.HistoryRequest
+	(*HistoryResponse)(nil),           // 23: corkscrewdb.transport.v1.HistoryResponse
+	(*PullEntriesRequest)(nil),        // 24: corkscrewdb.transport.v1.PullEntriesRequest
+	(*ReplicaEntry)(nil),              // 25: corkscrewdb.transport.v1.ReplicaEntry
+	(*PullEntriesResponse)(nil),       // 26: corkscrewdb.transport.v1.PullEntriesResponse
+	(*PullSnapshotRequest)(nil),       // 27: corkscrewdb.transport.v1.PullSnapshotRequest
+	(*SnapshotVersion)(nil),           // 28: corkscrewdb.transport.v1.SnapshotVersion
+	(*SnapshotRecord)(nil),            // 29: corkscrewdb.transport.v1.SnapshotRecord
+	(*PullSnapshotResponse)(nil),      // 30: corkscrewdb.transport.v1.PullSnapshotResponse
+	(*RebalanceRequest)(nil),          // 31: corkscrewdb.transport.v1.RebalanceRequest
+	(*GetRawRequest)(nil),             // 32: corkscrewdb.transport.v1.GetRawRequest
+	(*GetRawResponse)(nil),            // 33: corkscrewdb.transport.v1.GetRawResponse
+	(*FreezeRebalanceRequest)(nil),    // 34: corkscrewdb.transport.v1.FreezeRebalanceRequest
+	(*AbortRebalanceRequest)(nil),     // 35: corkscrewdb.transport.v1.AbortRebalanceRequest
+	(*ResolveRebalanceRequest)(nil),   // 36: corkscrewdb.transport.v1.ResolveRebalanceRequest
+	(*ResolveRebalanceResponse)(nil),  // 37: corkscrewdb.transport.v1.ResolveRebalanceResponse
+	(*BatchEntry)(nil),                // 38: corkscrewdb.transport.v1.BatchEntry
+	(*PutBatchRequest)(nil),           // 39: corkscrewdb.transport.v1.PutBatchRequest
+	(*FusionConfig)(nil),              // 40: corkscrewdb.transport.v1.FusionConfig
+	(*SearchMultiRequest)(nil),        // 41: corkscrewdb.transport.v1.SearchMultiRequest
+	(*SearchBM25Request)(nil),         // 42: corkscrewdb.transport.v1.SearchBM25Request
+	(*EntityLease)(nil),               // 43: corkscrewdb.transport.v1.EntityLease
+	(*AcquireEntityLockRequest)(nil),  // 44: corkscrewdb.transport.v1.AcquireEntityLockRequest
+	(*EntityLockResponse)(nil),        // 45: corkscrewdb.transport.v1.EntityLockResponse
+	(*RenewEntityLockRequest)(nil),    // 46: corkscrewdb.transport.v1.RenewEntityLockRequest
+	(*ReleaseEntityLockRequest)(nil),  // 47: corkscrewdb.transport.v1.ReleaseEntityLockRequest
+	(*ListEntityLocksRequest)(nil),    // 48: corkscrewdb.transport.v1.ListEntityLocksRequest
+	(*ListEntityLocksResponse)(nil),   // 49: corkscrewdb.transport.v1.ListEntityLocksResponse
+	(*SearchPrefixRequest)(nil),       // 50: corkscrewdb.transport.v1.SearchPrefixRequest
+	(*SearchPrefixVectorRequest)(nil), // 51: corkscrewdb.transport.v1.SearchPrefixVectorRequest
+	nil,                               // 52: corkscrewdb.transport.v1.ChildVector.MetadataEntry
+	nil,                               // 53: corkscrewdb.transport.v1.Entry.MetadataEntry
+	nil,                               // 54: corkscrewdb.transport.v1.SearchResult.MetadataEntry
+	nil,                               // 55: corkscrewdb.transport.v1.Version.MetadataEntry
+	nil,                               // 56: corkscrewdb.transport.v1.PutVectorRequest.MetadataEntry
+	nil,                               // 57: corkscrewdb.transport.v1.ReplicaEntry.MetadataEntry
+	nil,                               // 58: corkscrewdb.transport.v1.SnapshotVersion.MetadataEntry
+	(*timestamppb.Timestamp)(nil),     // 59: google.protobuf.Timestamp
 }
 var file_corkscrewdb_proto_depIdxs = []int32{
 	5,  // 0: corkscrewdb.transport.v1.ChildVector.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
-	38, // 1: corkscrewdb.transport.v1.ChildVector.metadata:type_name -> corkscrewdb.transport.v1.ChildVector.MetadataEntry
-	39, // 2: corkscrewdb.transport.v1.Entry.metadata:type_name -> corkscrewdb.transport.v1.Entry.MetadataEntry
-	40, // 3: corkscrewdb.transport.v1.SearchResult.metadata:type_name -> corkscrewdb.transport.v1.SearchResult.MetadataEntry
-	5,  // 4: corkscrewdb.transport.v1.Version.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
-	6,  // 5: corkscrewdb.transport.v1.Version.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
-	7,  // 6: corkscrewdb.transport.v1.Version.children:type_name -> corkscrewdb.transport.v1.ChildVector
-	41, // 7: corkscrewdb.transport.v1.Version.metadata:type_name -> corkscrewdb.transport.v1.Version.MetadataEntry
-	45, // 8: corkscrewdb.transport.v1.Version.wall_clock:type_name -> google.protobuf.Timestamp
-	2,  // 9: corkscrewdb.transport.v1.InfoResponse.embedding:type_name -> corkscrewdb.transport.v1.EmbeddingConfig
-	3,  // 10: corkscrewdb.transport.v1.InfoResponse.collections:type_name -> corkscrewdb.transport.v1.CollectionInfo
-	4,  // 11: corkscrewdb.transport.v1.InfoResponse.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
-	8,  // 12: corkscrewdb.transport.v1.PutRequest.entry:type_name -> corkscrewdb.transport.v1.Entry
-	42, // 13: corkscrewdb.transport.v1.PutVectorRequest.metadata:type_name -> corkscrewdb.transport.v1.PutVectorRequest.MetadataEntry
-	9,  // 14: corkscrewdb.transport.v1.SearchRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
-	9,  // 15: corkscrewdb.transport.v1.SearchVectorRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
-	10, // 16: corkscrewdb.transport.v1.SearchResponse.results:type_name -> corkscrewdb.transport.v1.SearchResult
-	11, // 17: corkscrewdb.transport.v1.HistoryResponse.versions:type_name -> corkscrewdb.transport.v1.Version
-	5,  // 18: corkscrewdb.transport.v1.ReplicaEntry.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
-	6,  // 19: corkscrewdb.transport.v1.ReplicaEntry.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
-	7,  // 20: corkscrewdb.transport.v1.ReplicaEntry.children:type_name -> corkscrewdb.transport.v1.ChildVector
-	43, // 21: corkscrewdb.transport.v1.ReplicaEntry.metadata:type_name -> corkscrewdb.transport.v1.ReplicaEntry.MetadataEntry
-	45, // 22: corkscrewdb.transport.v1.ReplicaEntry.wall_clock:type_name -> google.protobuf.Timestamp
-	25, // 23: corkscrewdb.transport.v1.PullEntriesResponse.entries:type_name -> corkscrewdb.transport.v1.ReplicaEntry
-	5,  // 24: corkscrewdb.transport.v1.SnapshotVersion.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
-	6,  // 25: corkscrewdb.transport.v1.SnapshotVersion.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
-	7,  // 26: corkscrewdb.transport.v1.SnapshotVersion.children:type_name -> corkscrewdb.transport.v1.ChildVector
-	44, // 27: corkscrewdb.transport.v1.SnapshotVersion.metadata:type_name -> corkscrewdb.transport.v1.SnapshotVersion.MetadataEntry
-	45, // 28: corkscrewdb.transport.v1.SnapshotVersion.wall_clock:type_name -> google.protobuf.Timestamp
-	28, // 29: corkscrewdb.transport.v1.SnapshotRecord.versions:type_name -> corkscrewdb.transport.v1.SnapshotVersion
-	29, // 30: corkscrewdb.transport.v1.PullSnapshotResponse.records:type_name -> corkscrewdb.transport.v1.SnapshotRecord
-	4,  // 31: corkscrewdb.transport.v1.RebalanceRequest.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
-	4,  // 32: corkscrewdb.transport.v1.FreezeRebalanceRequest.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
-	0,  // 33: corkscrewdb.transport.v1.ResolveRebalanceResponse.decision:type_name -> corkscrewdb.transport.v1.Decision
-	12, // 34: corkscrewdb.transport.v1.CorkScrewDB.Info:input_type -> corkscrewdb.transport.v1.InfoRequest
-	14, // 35: corkscrewdb.transport.v1.CorkScrewDB.EnsureCollection:input_type -> corkscrewdb.transport.v1.EnsureCollectionRequest
-	15, // 36: corkscrewdb.transport.v1.CorkScrewDB.DropCollection:input_type -> corkscrewdb.transport.v1.DropCollectionRequest
-	16, // 37: corkscrewdb.transport.v1.CorkScrewDB.Put:input_type -> corkscrewdb.transport.v1.PutRequest
-	17, // 38: corkscrewdb.transport.v1.CorkScrewDB.PutVector:input_type -> corkscrewdb.transport.v1.PutVectorRequest
-	18, // 39: corkscrewdb.transport.v1.CorkScrewDB.Delete:input_type -> corkscrewdb.transport.v1.DeleteRequest
-	19, // 40: corkscrewdb.transport.v1.CorkScrewDB.Search:input_type -> corkscrewdb.transport.v1.SearchRequest
-	20, // 41: corkscrewdb.transport.v1.CorkScrewDB.SearchVector:input_type -> corkscrewdb.transport.v1.SearchVectorRequest
-	22, // 42: corkscrewdb.transport.v1.CorkScrewDB.History:input_type -> corkscrewdb.transport.v1.HistoryRequest
-	24, // 43: corkscrewdb.transport.v1.CorkScrewDB.PullEntries:input_type -> corkscrewdb.transport.v1.PullEntriesRequest
-	24, // 44: corkscrewdb.transport.v1.CorkScrewDB.StreamEntries:input_type -> corkscrewdb.transport.v1.PullEntriesRequest
-	27, // 45: corkscrewdb.transport.v1.CorkScrewDB.PullSnapshot:input_type -> corkscrewdb.transport.v1.PullSnapshotRequest
-	31, // 46: corkscrewdb.transport.v1.CorkScrewDB.PrepareRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
-	31, // 47: corkscrewdb.transport.v1.CorkScrewDB.CommitRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
-	31, // 48: corkscrewdb.transport.v1.CorkScrewDB.PruneRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
-	32, // 49: corkscrewdb.transport.v1.CorkScrewDB.GetRaw:input_type -> corkscrewdb.transport.v1.GetRawRequest
-	34, // 50: corkscrewdb.transport.v1.CorkScrewDB.FreezeRebalance:input_type -> corkscrewdb.transport.v1.FreezeRebalanceRequest
-	35, // 51: corkscrewdb.transport.v1.CorkScrewDB.AbortRebalance:input_type -> corkscrewdb.transport.v1.AbortRebalanceRequest
-	36, // 52: corkscrewdb.transport.v1.CorkScrewDB.ResolveRebalance:input_type -> corkscrewdb.transport.v1.ResolveRebalanceRequest
-	13, // 53: corkscrewdb.transport.v1.CorkScrewDB.Info:output_type -> corkscrewdb.transport.v1.InfoResponse
-	1,  // 54: corkscrewdb.transport.v1.CorkScrewDB.EnsureCollection:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 55: corkscrewdb.transport.v1.CorkScrewDB.DropCollection:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 56: corkscrewdb.transport.v1.CorkScrewDB.Put:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 57: corkscrewdb.transport.v1.CorkScrewDB.PutVector:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 58: corkscrewdb.transport.v1.CorkScrewDB.Delete:output_type -> corkscrewdb.transport.v1.Empty
-	21, // 59: corkscrewdb.transport.v1.CorkScrewDB.Search:output_type -> corkscrewdb.transport.v1.SearchResponse
-	21, // 60: corkscrewdb.transport.v1.CorkScrewDB.SearchVector:output_type -> corkscrewdb.transport.v1.SearchResponse
-	23, // 61: corkscrewdb.transport.v1.CorkScrewDB.History:output_type -> corkscrewdb.transport.v1.HistoryResponse
-	26, // 62: corkscrewdb.transport.v1.CorkScrewDB.PullEntries:output_type -> corkscrewdb.transport.v1.PullEntriesResponse
-	26, // 63: corkscrewdb.transport.v1.CorkScrewDB.StreamEntries:output_type -> corkscrewdb.transport.v1.PullEntriesResponse
-	30, // 64: corkscrewdb.transport.v1.CorkScrewDB.PullSnapshot:output_type -> corkscrewdb.transport.v1.PullSnapshotResponse
-	1,  // 65: corkscrewdb.transport.v1.CorkScrewDB.PrepareRebalance:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 66: corkscrewdb.transport.v1.CorkScrewDB.CommitRebalance:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 67: corkscrewdb.transport.v1.CorkScrewDB.PruneRebalance:output_type -> corkscrewdb.transport.v1.Empty
-	33, // 68: corkscrewdb.transport.v1.CorkScrewDB.GetRaw:output_type -> corkscrewdb.transport.v1.GetRawResponse
-	1,  // 69: corkscrewdb.transport.v1.CorkScrewDB.FreezeRebalance:output_type -> corkscrewdb.transport.v1.Empty
-	1,  // 70: corkscrewdb.transport.v1.CorkScrewDB.AbortRebalance:output_type -> corkscrewdb.transport.v1.Empty
-	37, // 71: corkscrewdb.transport.v1.CorkScrewDB.ResolveRebalance:output_type -> corkscrewdb.transport.v1.ResolveRebalanceResponse
-	53, // [53:72] is the sub-list for method output_type
-	34, // [34:53] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	52, // 1: corkscrewdb.transport.v1.ChildVector.metadata:type_name -> corkscrewdb.transport.v1.ChildVector.MetadataEntry
+	53, // 2: corkscrewdb.transport.v1.Entry.metadata:type_name -> corkscrewdb.transport.v1.Entry.MetadataEntry
+	6,  // 3: corkscrewdb.transport.v1.Entry.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
+	54, // 4: corkscrewdb.transport.v1.SearchResult.metadata:type_name -> corkscrewdb.transport.v1.SearchResult.MetadataEntry
+	5,  // 5: corkscrewdb.transport.v1.Version.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
+	6,  // 6: corkscrewdb.transport.v1.Version.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
+	7,  // 7: corkscrewdb.transport.v1.Version.children:type_name -> corkscrewdb.transport.v1.ChildVector
+	55, // 8: corkscrewdb.transport.v1.Version.metadata:type_name -> corkscrewdb.transport.v1.Version.MetadataEntry
+	59, // 9: corkscrewdb.transport.v1.Version.wall_clock:type_name -> google.protobuf.Timestamp
+	2,  // 10: corkscrewdb.transport.v1.InfoResponse.embedding:type_name -> corkscrewdb.transport.v1.EmbeddingConfig
+	3,  // 11: corkscrewdb.transport.v1.InfoResponse.collections:type_name -> corkscrewdb.transport.v1.CollectionInfo
+	4,  // 12: corkscrewdb.transport.v1.InfoResponse.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
+	8,  // 13: corkscrewdb.transport.v1.PutRequest.entry:type_name -> corkscrewdb.transport.v1.Entry
+	56, // 14: corkscrewdb.transport.v1.PutVectorRequest.metadata:type_name -> corkscrewdb.transport.v1.PutVectorRequest.MetadataEntry
+	9,  // 15: corkscrewdb.transport.v1.SearchRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
+	9,  // 16: corkscrewdb.transport.v1.SearchVectorRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
+	10, // 17: corkscrewdb.transport.v1.SearchResponse.results:type_name -> corkscrewdb.transport.v1.SearchResult
+	11, // 18: corkscrewdb.transport.v1.HistoryResponse.versions:type_name -> corkscrewdb.transport.v1.Version
+	5,  // 19: corkscrewdb.transport.v1.ReplicaEntry.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
+	6,  // 20: corkscrewdb.transport.v1.ReplicaEntry.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
+	7,  // 21: corkscrewdb.transport.v1.ReplicaEntry.children:type_name -> corkscrewdb.transport.v1.ChildVector
+	57, // 22: corkscrewdb.transport.v1.ReplicaEntry.metadata:type_name -> corkscrewdb.transport.v1.ReplicaEntry.MetadataEntry
+	59, // 23: corkscrewdb.transport.v1.ReplicaEntry.wall_clock:type_name -> google.protobuf.Timestamp
+	25, // 24: corkscrewdb.transport.v1.PullEntriesResponse.entries:type_name -> corkscrewdb.transport.v1.ReplicaEntry
+	5,  // 25: corkscrewdb.transport.v1.SnapshotVersion.quantized:type_name -> corkscrewdb.transport.v1.QuantizedVector
+	6,  // 26: corkscrewdb.transport.v1.SnapshotVersion.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
+	7,  // 27: corkscrewdb.transport.v1.SnapshotVersion.children:type_name -> corkscrewdb.transport.v1.ChildVector
+	58, // 28: corkscrewdb.transport.v1.SnapshotVersion.metadata:type_name -> corkscrewdb.transport.v1.SnapshotVersion.MetadataEntry
+	59, // 29: corkscrewdb.transport.v1.SnapshotVersion.wall_clock:type_name -> google.protobuf.Timestamp
+	28, // 30: corkscrewdb.transport.v1.SnapshotRecord.versions:type_name -> corkscrewdb.transport.v1.SnapshotVersion
+	29, // 31: corkscrewdb.transport.v1.PullSnapshotResponse.records:type_name -> corkscrewdb.transport.v1.SnapshotRecord
+	4,  // 32: corkscrewdb.transport.v1.RebalanceRequest.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
+	4,  // 33: corkscrewdb.transport.v1.FreezeRebalanceRequest.shards:type_name -> corkscrewdb.transport.v1.ShardAssignment
+	0,  // 34: corkscrewdb.transport.v1.ResolveRebalanceResponse.decision:type_name -> corkscrewdb.transport.v1.Decision
+	8,  // 35: corkscrewdb.transport.v1.BatchEntry.entry:type_name -> corkscrewdb.transport.v1.Entry
+	38, // 36: corkscrewdb.transport.v1.PutBatchRequest.entries:type_name -> corkscrewdb.transport.v1.BatchEntry
+	6,  // 37: corkscrewdb.transport.v1.SearchMultiRequest.sparse:type_name -> corkscrewdb.transport.v1.SparseBlock
+	9,  // 38: corkscrewdb.transport.v1.SearchMultiRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
+	40, // 39: corkscrewdb.transport.v1.SearchMultiRequest.fusion:type_name -> corkscrewdb.transport.v1.FusionConfig
+	9,  // 40: corkscrewdb.transport.v1.SearchBM25Request.filters:type_name -> corkscrewdb.transport.v1.Filter
+	59, // 41: corkscrewdb.transport.v1.EntityLease.acquired_at:type_name -> google.protobuf.Timestamp
+	59, // 42: corkscrewdb.transport.v1.EntityLease.expires_at:type_name -> google.protobuf.Timestamp
+	43, // 43: corkscrewdb.transport.v1.EntityLockResponse.lease:type_name -> corkscrewdb.transport.v1.EntityLease
+	43, // 44: corkscrewdb.transport.v1.EntityLockResponse.holder:type_name -> corkscrewdb.transport.v1.EntityLease
+	43, // 45: corkscrewdb.transport.v1.ListEntityLocksResponse.leases:type_name -> corkscrewdb.transport.v1.EntityLease
+	9,  // 46: corkscrewdb.transport.v1.SearchPrefixRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
+	9,  // 47: corkscrewdb.transport.v1.SearchPrefixVectorRequest.filters:type_name -> corkscrewdb.transport.v1.Filter
+	12, // 48: corkscrewdb.transport.v1.CorkScrewDB.Info:input_type -> corkscrewdb.transport.v1.InfoRequest
+	14, // 49: corkscrewdb.transport.v1.CorkScrewDB.EnsureCollection:input_type -> corkscrewdb.transport.v1.EnsureCollectionRequest
+	15, // 50: corkscrewdb.transport.v1.CorkScrewDB.DropCollection:input_type -> corkscrewdb.transport.v1.DropCollectionRequest
+	16, // 51: corkscrewdb.transport.v1.CorkScrewDB.Put:input_type -> corkscrewdb.transport.v1.PutRequest
+	17, // 52: corkscrewdb.transport.v1.CorkScrewDB.PutVector:input_type -> corkscrewdb.transport.v1.PutVectorRequest
+	18, // 53: corkscrewdb.transport.v1.CorkScrewDB.Delete:input_type -> corkscrewdb.transport.v1.DeleteRequest
+	19, // 54: corkscrewdb.transport.v1.CorkScrewDB.Search:input_type -> corkscrewdb.transport.v1.SearchRequest
+	20, // 55: corkscrewdb.transport.v1.CorkScrewDB.SearchVector:input_type -> corkscrewdb.transport.v1.SearchVectorRequest
+	50, // 56: corkscrewdb.transport.v1.CorkScrewDB.SearchPrefix:input_type -> corkscrewdb.transport.v1.SearchPrefixRequest
+	51, // 57: corkscrewdb.transport.v1.CorkScrewDB.SearchPrefixVector:input_type -> corkscrewdb.transport.v1.SearchPrefixVectorRequest
+	22, // 58: corkscrewdb.transport.v1.CorkScrewDB.History:input_type -> corkscrewdb.transport.v1.HistoryRequest
+	24, // 59: corkscrewdb.transport.v1.CorkScrewDB.PullEntries:input_type -> corkscrewdb.transport.v1.PullEntriesRequest
+	24, // 60: corkscrewdb.transport.v1.CorkScrewDB.StreamEntries:input_type -> corkscrewdb.transport.v1.PullEntriesRequest
+	27, // 61: corkscrewdb.transport.v1.CorkScrewDB.PullSnapshot:input_type -> corkscrewdb.transport.v1.PullSnapshotRequest
+	31, // 62: corkscrewdb.transport.v1.CorkScrewDB.PrepareRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
+	31, // 63: corkscrewdb.transport.v1.CorkScrewDB.CommitRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
+	31, // 64: corkscrewdb.transport.v1.CorkScrewDB.PruneRebalance:input_type -> corkscrewdb.transport.v1.RebalanceRequest
+	32, // 65: corkscrewdb.transport.v1.CorkScrewDB.GetRaw:input_type -> corkscrewdb.transport.v1.GetRawRequest
+	34, // 66: corkscrewdb.transport.v1.CorkScrewDB.FreezeRebalance:input_type -> corkscrewdb.transport.v1.FreezeRebalanceRequest
+	35, // 67: corkscrewdb.transport.v1.CorkScrewDB.AbortRebalance:input_type -> corkscrewdb.transport.v1.AbortRebalanceRequest
+	36, // 68: corkscrewdb.transport.v1.CorkScrewDB.ResolveRebalance:input_type -> corkscrewdb.transport.v1.ResolveRebalanceRequest
+	39, // 69: corkscrewdb.transport.v1.CorkScrewDB.PutBatch:input_type -> corkscrewdb.transport.v1.PutBatchRequest
+	41, // 70: corkscrewdb.transport.v1.CorkScrewDB.SearchMulti:input_type -> corkscrewdb.transport.v1.SearchMultiRequest
+	42, // 71: corkscrewdb.transport.v1.CorkScrewDB.SearchBM25:input_type -> corkscrewdb.transport.v1.SearchBM25Request
+	44, // 72: corkscrewdb.transport.v1.CorkScrewDB.AcquireEntityLock:input_type -> corkscrewdb.transport.v1.AcquireEntityLockRequest
+	46, // 73: corkscrewdb.transport.v1.CorkScrewDB.RenewEntityLock:input_type -> corkscrewdb.transport.v1.RenewEntityLockRequest
+	47, // 74: corkscrewdb.transport.v1.CorkScrewDB.ReleaseEntityLock:input_type -> corkscrewdb.transport.v1.ReleaseEntityLockRequest
+	48, // 75: corkscrewdb.transport.v1.CorkScrewDB.ListEntityLocks:input_type -> corkscrewdb.transport.v1.ListEntityLocksRequest
+	13, // 76: corkscrewdb.transport.v1.CorkScrewDB.Info:output_type -> corkscrewdb.transport.v1.InfoResponse
+	1,  // 77: corkscrewdb.transport.v1.CorkScrewDB.EnsureCollection:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 78: corkscrewdb.transport.v1.CorkScrewDB.DropCollection:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 79: corkscrewdb.transport.v1.CorkScrewDB.Put:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 80: corkscrewdb.transport.v1.CorkScrewDB.PutVector:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 81: corkscrewdb.transport.v1.CorkScrewDB.Delete:output_type -> corkscrewdb.transport.v1.Empty
+	21, // 82: corkscrewdb.transport.v1.CorkScrewDB.Search:output_type -> corkscrewdb.transport.v1.SearchResponse
+	21, // 83: corkscrewdb.transport.v1.CorkScrewDB.SearchVector:output_type -> corkscrewdb.transport.v1.SearchResponse
+	21, // 84: corkscrewdb.transport.v1.CorkScrewDB.SearchPrefix:output_type -> corkscrewdb.transport.v1.SearchResponse
+	21, // 85: corkscrewdb.transport.v1.CorkScrewDB.SearchPrefixVector:output_type -> corkscrewdb.transport.v1.SearchResponse
+	23, // 86: corkscrewdb.transport.v1.CorkScrewDB.History:output_type -> corkscrewdb.transport.v1.HistoryResponse
+	26, // 87: corkscrewdb.transport.v1.CorkScrewDB.PullEntries:output_type -> corkscrewdb.transport.v1.PullEntriesResponse
+	26, // 88: corkscrewdb.transport.v1.CorkScrewDB.StreamEntries:output_type -> corkscrewdb.transport.v1.PullEntriesResponse
+	30, // 89: corkscrewdb.transport.v1.CorkScrewDB.PullSnapshot:output_type -> corkscrewdb.transport.v1.PullSnapshotResponse
+	1,  // 90: corkscrewdb.transport.v1.CorkScrewDB.PrepareRebalance:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 91: corkscrewdb.transport.v1.CorkScrewDB.CommitRebalance:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 92: corkscrewdb.transport.v1.CorkScrewDB.PruneRebalance:output_type -> corkscrewdb.transport.v1.Empty
+	33, // 93: corkscrewdb.transport.v1.CorkScrewDB.GetRaw:output_type -> corkscrewdb.transport.v1.GetRawResponse
+	1,  // 94: corkscrewdb.transport.v1.CorkScrewDB.FreezeRebalance:output_type -> corkscrewdb.transport.v1.Empty
+	1,  // 95: corkscrewdb.transport.v1.CorkScrewDB.AbortRebalance:output_type -> corkscrewdb.transport.v1.Empty
+	37, // 96: corkscrewdb.transport.v1.CorkScrewDB.ResolveRebalance:output_type -> corkscrewdb.transport.v1.ResolveRebalanceResponse
+	1,  // 97: corkscrewdb.transport.v1.CorkScrewDB.PutBatch:output_type -> corkscrewdb.transport.v1.Empty
+	21, // 98: corkscrewdb.transport.v1.CorkScrewDB.SearchMulti:output_type -> corkscrewdb.transport.v1.SearchResponse
+	21, // 99: corkscrewdb.transport.v1.CorkScrewDB.SearchBM25:output_type -> corkscrewdb.transport.v1.SearchResponse
+	45, // 100: corkscrewdb.transport.v1.CorkScrewDB.AcquireEntityLock:output_type -> corkscrewdb.transport.v1.EntityLockResponse
+	45, // 101: corkscrewdb.transport.v1.CorkScrewDB.RenewEntityLock:output_type -> corkscrewdb.transport.v1.EntityLockResponse
+	45, // 102: corkscrewdb.transport.v1.CorkScrewDB.ReleaseEntityLock:output_type -> corkscrewdb.transport.v1.EntityLockResponse
+	49, // 103: corkscrewdb.transport.v1.CorkScrewDB.ListEntityLocks:output_type -> corkscrewdb.transport.v1.ListEntityLocksResponse
+	76, // [76:104] is the sub-list for method output_type
+	48, // [48:76] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_corkscrewdb_proto_init() }
@@ -3062,7 +4607,7 @@ func file_corkscrewdb_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_corkscrewdb_proto_rawDesc), len(file_corkscrewdb_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   44,
+			NumMessages:   58,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

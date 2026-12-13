@@ -31,15 +31,15 @@ func newViewLRU(capacity int) *viewLRU {
 	return &viewLRU{cap: capacity, ll: list.New(), items: make(map[uint64]*list.Element)}
 }
 
-func (c *viewLRU) get(clock uint64) (*viewEntry, bool) {
+func (c *viewLRU) get(clock uint64) (viewEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.items[clock]; ok {
 		c.ll.MoveToFront(el)
 		c.hits++
-		return el.Value.(*viewEntry), true
+		return *el.Value.(*viewEntry), true
 	}
-	return nil, false
+	return viewEntry{}, false
 }
 
 func (c *viewLRU) put(clock uint64, idx *index, dim int) {
