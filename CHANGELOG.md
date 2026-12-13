@@ -2,6 +2,12 @@
 
 All notable changes to CorkScrewDB are documented here.
 
+## v0.7.1 — 2026-12-13
+
+### Fixed
+
+- **Optional CUDA backend build tag (`eos_runtime_cuda.go` / `eos_runtime_nocuda.go`)** — gated `m31labs.dev/eos/runtime/backends/cuda` behind `//go:build linux && cgo && cuda` so plain Linux `CGO_ENABLED=1` builds, `-race` tests, and `go install` downstream work without CUDA SDK headers installed.
+
 ## v0.7.0 — 2026-12-13
 
 ### Added

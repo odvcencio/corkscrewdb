@@ -11,8 +11,6 @@ import (
 	"sync"
 
 	eosruntime "m31labs.dev/eos/runtime"
-	"m31labs.dev/eos/runtime/backends/cuda"
-	"m31labs.dev/eos/runtime/backends/metal"
 	mll "m31labs.dev/mll"
 )
 
@@ -638,7 +636,7 @@ func LoadImportedBGECandidateProvider(packagePath string) (EmbeddingProvider, er
 	if strings.TrimSpace(packagePath) == "" {
 		return nil, fmt.Errorf("corkscrewdb: imported BGE candidate package path is required")
 	}
-	rt := eosruntime.New(cuda.New(), metal.New())
+	rt := newEosRuntime()
 	embedder, err := eosruntime.LoadImportedBERTEmbedderCandidate(context.Background(), packagePath, rt)
 	if err != nil {
 		return nil, err
@@ -818,7 +816,7 @@ func loadEosProvider(cfg loadEosConfig) (*eosProvider, error) {
 	if strings.TrimSpace(cfg.ArtifactPath) == "" {
 		return nil, fmt.Errorf("corkscrewdb: Eos artifact path is required")
 	}
-	rt := eosruntime.New(cuda.New(), metal.New())
+	rt := newEosRuntime()
 	model, err := rt.LoadEmbeddingPackage(context.Background(), cfg.ArtifactPath)
 	if err != nil {
 		if cfg.TempDir != "" {
