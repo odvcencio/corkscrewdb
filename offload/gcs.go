@@ -81,6 +81,16 @@ type GCSConfig struct {
 	MaxRetries      int   // zero defaults to 3; negative disables retries
 	HTTPClient      *http.Client
 	UnsignedPayload bool
+
+	// Timeout bounds a single HTTP round-trip when HTTPClient is nil.
+	// Zero defaults to 2 minutes.
+	Timeout time.Duration
+
+	// KMSKeyName is sent as x-goog-encryption-kms-key-name (customer-managed
+	// encryption keys, CMEK). Empty uses the bucket default.
+	KMSKeyName string
+	// StorageClass is sent as x-goog-storage-class (e.g. NEARLINE, COLDLINE).
+	StorageClass string
 }
 
 type serviceAccount struct {
@@ -103,14 +113,14 @@ type GCSBackend struct {
 	store *xmlObjectStore
 	sa    *serviceAccount
 
-	mu           sync.Mutex
-	cachedToken  string
-	cachedUntil  time.Time
-	now          func() time.Time
-	metadataURL  string
-	tokenURI     string
-	hmacSigner   sigv4Signer
-	hasHMAC      bool
+	mu          sync.Mutex
+	cachedToken string
+	cachedUntil time.Time
+	now         func() time.Time
+	metadataURL string
+	tokenURI    string
+	hmacSigner  sigv4Signer
+	hasHMAC     bool
 }
 
 // NewGCSBackend creates a GCS backend from cfg.
@@ -129,10 +139,8 @@ func NewGCSBackend(cfg GCSConfig) (*GCSBackend, error) {
 	if endpoint == "" {
 		endpoint = defaultGCSEndpoint
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
+	client := defaultClient(cfg.HTTPClient, cfg.Timeout)
+	scheme, host := parseEndpoint(endpoint)
 
 	b := &GCSBackend{cfg: cfg, now: time.Now}
 	b.metadataURL = cfg.MetadataURL
@@ -195,7 +203,12 @@ func NewGCSBackend(cfg GCSConfig) (*GCSBackend, error) {
 		listV2:          false, // GCS XML uses v1 marker pagination
 		unsignedPayload: cfg.UnsignedPayload,
 		backoffBase:     100 * time.Millisecond,
+		opTimeout:       defaultOpTimeout,
+		metaPrefix:      "x-goog-meta-",
+		writeHeaders:    gcsWriteHeaders(cfg),
 	}
+	b.store.scheme = scheme
+	b.store.host = host
 	return b, nil
 }
 
@@ -211,7 +224,30 @@ func (b *GCSBackend) Push(key string, reader io.Reader) error {
 }
 
 func (b *GCSBackend) PushContext(ctx context.Context, key string, reader io.Reader) error {
-	return b.store.push(ctx, key, reader)
+	return b.store.push(ctx, key, reader, pushOptions{})
+}
+
+// PushWithMetadata uploads reader and attaches user metadata
+// (sent as x-goog-meta-*).
+func (b *GCSBackend) PushWithMetadata(ctx context.Context, key string, reader io.Reader, meta map[string]string) error {
+	return b.store.push(ctx, key, reader, pushOptions{meta: meta})
+}
+
+// Head returns size and user metadata for key without downloading it.
+func (b *GCSBackend) Head(ctx context.Context, key string) (ObjectInfo, error) {
+	return b.store.head(ctx, key)
+}
+
+// gcsWriteHeaders builds the CMEK / storage-class headers.
+func gcsWriteHeaders(cfg GCSConfig) map[string]string {
+	h := map[string]string{}
+	if cfg.KMSKeyName != "" {
+		h["x-goog-encryption-kms-key-name"] = cfg.KMSKeyName
+	}
+	if cfg.StorageClass != "" {
+		h["x-goog-storage-class"] = cfg.StorageClass
+	}
+	return h
 }
 
 func (b *GCSBackend) List(prefix string) ([]string, error) {
@@ -439,11 +475,11 @@ func metadataTokenURL(base string) string {
 
 func parseServiceAccount(data []byte) (*serviceAccount, error) {
 	var raw struct {
-		Type        string `json:"type"`
-		ClientEmail string `json:"client_email"`
-		PrivateKey  string `json:"private_key"`
+		Type         string `json:"type"`
+		ClientEmail  string `json:"client_email"`
+		PrivateKey   string `json:"private_key"`
 		PrivateKeyID string `json:"private_key_id"`
-		TokenURI    string `json:"token_uri"`
+		TokenURI     string `json:"token_uri"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("offload: gcs: parse credentials json: %w", err)

@@ -3,6 +3,7 @@ package rawstore
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"lukechampine.com/blake3"
@@ -34,9 +36,44 @@ type location struct {
 	valLen  uint32
 }
 
+// Stats is a snapshot of Store counters.
+type Stats struct {
+	Puts          uint64 // blobs newly written to the active segment
+	Dedups        uint64 // Put requests satisfied by an existing blob
+	Fsyncs        uint64 // Sync() calls on the active segment
+	LocalHits     uint64 // Get/GetInto served from a local segment
+	RemoteFetches uint64 // Get/GetInto served via the cold-blob fetcher
+}
+
+// ColdFetcher fetches the raw frame value for an evicted sealed segment.
+// It must return exactly length bytes stored at (segment, offset) in the
+// remote copy of the segment's value.
+type ColdFetcher func(ctx context.Context, segment int, offset int64, length uint32) ([]byte, error)
+
+// pendingPut is one caller's encoded frames waiting on the commit leader.
+type pendingPut struct {
+	buf     *[]byte        // pooled frame buffer (owned by caller until done)
+	entries []pendingEntry // index entries to publish, offsets relative to buf
+	done    chan struct{}
+	err     error
+	keys    [][32]byte
+}
+
+type pendingEntry struct {
+	key [32]byte
+	loc location // segment and offset are finalized by the leader
+	rel int64    // frame offset relative to the start of the request buffer
+}
+
 // Store is a per-collection content-addressed blob store for raw float32 vectors.
+//
+// Locking: mu guards the in-memory index, segment handles and active-segment
+// bookkeeping; it is held only briefly for index lookups and publication, never
+// across fsync. writeMu serializes the commit leader's writes and fsyncs, so Get
+// (which takes mu.RLock) is never blocked by disk I/O on the write path.
 type Store struct {
 	mu        sync.RWMutex
+	writeMu   sync.Mutex // serializes active-segment writes/fsync and rotation
 	dir       string
 	index     map[[32]byte]location // blake3-256 key -> location (pointer-free)
 	readFDs   map[int]*os.File      // segment num -> cached read-only handle (pread)
@@ -44,6 +81,39 @@ type Store struct {
 	activeNum int
 	activeSz  int64
 	readOnly  bool
+	dirty     bool // active segment has bytes not yet fsynced
+
+	qmu     sync.Mutex
+	queue   []*pendingPut
+	leading bool
+
+	coldFetch ColdFetcher
+	evicted   map[int]struct{} // sealed segments served only via coldFetch
+
+	puts          atomic.Uint64
+	dedups        atomic.Uint64
+	fsyncs        atomic.Uint64
+	localHits     atomic.Uint64
+	remoteFetches atomic.Uint64
+}
+
+// SetColdFetcher installs the hook used to serve evicted sealed segments.
+// Passing nil removes the hook.
+func (s *Store) SetColdFetcher(fn func(ctx context.Context, segment int, offset int64, length uint32) ([]byte, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.coldFetch = fn
+}
+
+// Stats returns a snapshot of the store counters.
+func (s *Store) Stats() Stats {
+	return Stats{
+		Puts:          s.puts.Load(),
+		Dedups:        s.dedups.Load(),
+		Fsyncs:        s.fsyncs.Load(),
+		LocalHits:     s.localHits.Load(),
+		RemoteFetches: s.remoteFetches.Load(),
+	}
 }
 
 const maxSegmentBytes = 64 << 20
@@ -144,7 +214,15 @@ func (s *Store) scanSegment(num int) error {
 		return err
 	}
 	fileSize := info.Size()
-	if err := readSegmentHeader(f); err != nil {
+	var segHdr [headerLen]byte
+	if _, err := f.ReadAt(segHdr[:], 0); err != nil {
+		_ = f.Close()
+		if errors.Is(err, io.EOF) {
+			return ErrRVSFormat
+		}
+		return err
+	}
+	if err := checkSegmentHeader(segHdr[:]); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -154,15 +232,20 @@ func (s *Store) scanSegment(num int) error {
 	if s.readFDs == nil {
 		s.readFDs = make(map[int]*os.File)
 	}
+	// One reused frame-header buffer for the whole scan: ReadAt at an explicit
+	// offset avoids a Seek per frame and keeps the buffer off the heap.
+	var hdr [frameHeaderLen]byte
 	offset := int64(headerLen)
 	for {
 		if offset+frameHeaderLen > fileSize {
 			break // clean EOF or truncated trailing frame header
 		}
-		key, valLen, err := readFrameHeader(f)
-		if err != nil {
-			break // tail EOF or truncated trailing frame: stop scanning
+		if _, err := f.ReadAt(hdr[:], offset); err != nil {
+			break // tail EOF or read failure: stop scanning
 		}
+		var key [32]byte
+		copy(key[:], hdr[:keyLen])
+		valLen := binary.LittleEndian.Uint32(hdr[keyLen:])
 		if int64(valLen) > maxRVSValueBytes {
 			break // inflated length prefix: corruption, stop scanning
 		}
@@ -170,13 +253,10 @@ func (s *Store) scanSegment(num int) error {
 			break // truncated trailing frame: stop scanning
 		}
 		s.index[key] = location{segment: num, offset: offset, valLen: valLen}
-		if _, err := f.Seek(int64(valLen), io.SeekCurrent); err != nil {
-			break
-		}
 		offset += frameHeaderLen + int64(valLen)
 	}
 	// Retain this read-only handle as the cached pread FD for the segment;
-	// ReadAt ignores the file position left by the scan.
+	// ReadAt ignores any file position.
 	s.readFDs[num] = f
 	return nil
 }
@@ -227,111 +307,36 @@ func (s *Store) closeReadFDsLocked() {
 // Put writes the raw bytes content-addressed by blake3-256, fsyncs, and
 // returns the key. A duplicate key is a no-op (dedup).
 func (s *Store) Put(raw []byte) ([]byte, error) {
-	if s.readOnly {
-		return nil, ErrReadOnly
-	}
-	sum := blake3.Sum256(raw)
-	key := sum[:]
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.index[sum]; ok {
-		return append([]byte(nil), key...), nil // dedup
-	}
-	if s.activeSz > headerLen && s.activeSz+int64(frameHeaderLen+len(raw)) > maxSegmentBytes {
-		if err := s.rotateLocked(); err != nil {
-			return nil, err
-		}
-	}
-	offset := s.activeSz
-	var frame bytes.Buffer
-	if err := writeFrame(&frame, key, raw); err != nil {
+	keys, err := s.commit([][]byte{raw})
+	if err != nil {
 		return nil, err
 	}
-	if _, err := s.active.Write(frame.Bytes()); err != nil {
-		return nil, err
-	}
-	if err := s.active.Sync(); err != nil { // fsync blob BEFORE caller appends WAL
-		return nil, err
-	}
-	s.activeSz += int64(frame.Len())
-	s.index[sum] = location{segment: s.activeNum, offset: offset, valLen: uint32(len(raw))}
-	return append([]byte(nil), key...), nil
+	return keys[0], nil
 }
 
 // PutBatch writes multiple raw blobs content-addressed by blake3-256 with a
 // single coalesced write and single fsync per touched segment, returning the
 // content hashes in input order. Duplicate blobs are deduplicated cleanly.
 func (s *Store) PutBatch(raws [][]byte) ([][]byte, error) {
+	if len(raws) == 0 {
+		if s.readOnly {
+			return nil, ErrReadOnly
+		}
+		return nil, nil
+	}
+	return s.commit(raws)
+}
+
+// commit hashes raws lock-free, takes the RLock dedup fast path, then hands
+// the remaining frames to the leader/follower commit queue. It returns the
+// keys in input order once every frame is durable and published.
+func (s *Store) commit(raws [][]byte) ([][]byte, error) {
 	if s.readOnly {
 		return nil, ErrReadOnly
-	}
-	if len(raws) == 0 {
-		return nil, nil
 	}
 	sums := make([][32]byte, len(raws))
 	for i, raw := range raws {
 		sums[i] = blake3.Sum256(raw)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	type pendingLoc struct {
-		key [32]byte
-		loc location
-	}
-	var buf bytes.Buffer
-	var pending []pendingLoc
-	flush := func() error {
-		if buf.Len() == 0 {
-			return nil
-		}
-		if _, err := s.active.Write(buf.Bytes()); err != nil {
-			return err
-		}
-		if err := s.active.Sync(); err != nil {
-			return err
-		}
-		s.activeSz += int64(buf.Len())
-		for _, p := range pending {
-			s.index[p.key] = p.loc
-		}
-		buf.Reset()
-		pending = pending[:0]
-		return nil
-	}
-
-	inBatch := make(map[[32]byte]struct{}, len(raws))
-	for i, raw := range raws {
-		sum := sums[i]
-		key := sum[:]
-		if _, ok := s.index[sum]; ok {
-			continue
-		}
-		if _, dup := inBatch[sum]; dup {
-			continue
-		}
-		frameLen := int64(frameHeaderLen + len(raw))
-		if s.activeSz+int64(buf.Len()) > headerLen && s.activeSz+int64(buf.Len())+frameLen > maxSegmentBytes {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-			if err := s.rotateLocked(); err != nil {
-				return nil, err
-			}
-		}
-		offset := s.activeSz + int64(buf.Len())
-		if err := writeFrame(&buf, key, raw); err != nil {
-			return nil, err
-		}
-		pending = append(pending, pendingLoc{
-			key: sum,
-			loc: location{segment: s.activeNum, offset: offset, valLen: uint32(len(raw))},
-		})
-		inBatch[sum] = struct{}{}
-	}
-	if err := flush(); err != nil {
-		return nil, err
 	}
 	keys := make([][]byte, len(raws))
 	for i := range sums {
@@ -339,7 +344,198 @@ func (s *Store) PutBatch(raws [][]byte) ([][]byte, error) {
 		copy(k, sums[i][:])
 		keys[i] = k
 	}
+
+	// Dedup fast path under RLock: blobs already indexed cost no write.
+	needed := make([]int, 0, len(raws))
+	s.mu.RLock()
+	for i := range sums {
+		if _, ok := s.index[sums[i]]; ok {
+			s.dedups.Add(1)
+			continue
+		}
+		needed = append(needed, i)
+	}
+	s.mu.RUnlock()
+	if len(needed) == 0 {
+		return keys, nil
+	}
+
+	// Encode the frames for not-yet-indexed, first-occurrence keys into one
+	// pooled buffer, outside any store lock.
+	bufp := getFrameBuf()
+	pw := &pendingPut{buf: bufp, done: make(chan struct{})}
+	seen := make(map[[32]byte]struct{}, len(needed))
+	for _, i := range needed {
+		sum := sums[i]
+		if _, dup := seen[sum]; dup {
+			s.dedups.Add(1)
+			continue
+		}
+		seen[sum] = struct{}{}
+		raw := raws[i]
+		start := len(*bufp)
+		*bufp = appendFrame(*bufp, sum[:], raw)
+		pw.entries = append(pw.entries, pendingEntry{key: sum, rel: int64(start), loc: location{valLen: uint32(len(raw))}})
+	}
+
+	err := s.submitPut(pw)
+	putFrameBuf(bufp)
+	if err != nil {
+		return nil, err
+	}
 	return keys, nil
+}
+
+// submitPut enqueues pw and either becomes the commit leader or waits for the
+// current leader to durably commit it.
+func (s *Store) submitPut(pw *pendingPut) error {
+	s.qmu.Lock()
+	s.queue = append(s.queue, pw)
+	if s.leading {
+		s.qmu.Unlock()
+		<-pw.done
+		return pw.err
+	}
+	s.leading = true
+	s.qmu.Unlock()
+
+	for {
+		s.qmu.Lock()
+		batch := s.queue
+		s.queue = nil
+		if len(batch) == 0 {
+			s.leading = false
+			s.qmu.Unlock()
+			break
+		}
+		s.qmu.Unlock()
+		s.commitBatch(batch)
+		for _, p := range batch {
+			close(p.done)
+		}
+	}
+	return pw.err
+}
+
+// commitBatch writes every pending frame buffer in order, rotating segments as
+// needed, fsyncs each touched segment once, then publishes the index entries.
+// writeMu serializes writes against GC, Close and EvictSegment; mu is taken
+// only briefly to swap the active segment and to publish the index, so Get
+// (which takes mu.RLock) is never blocked by fsync.
+func (s *Store) commitBatch(batch []*pendingPut) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	type published struct {
+		key [32]byte
+		loc location
+	}
+	var pubs []published
+	failedFrom := -1
+	var failErr error
+
+	for bi, pw := range batch {
+		data := *pw.buf
+		runLen := int64(len(data))
+		// Only the leader mutates activeSz/active, and it holds writeMu, so
+		// these reads need no lock; mu is still taken for the rotation swap.
+		s.mu.RLock()
+		activeSz, segNum := s.activeSz, s.activeNum
+		s.mu.RUnlock()
+		if activeSz > headerLen && activeSz+runLen > maxSegmentBytes {
+			if err := s.rotateWrite(); err != nil {
+				failedFrom, failErr = bi, err
+				break
+			}
+			s.mu.RLock()
+			activeSz, segNum = s.activeSz, s.activeNum
+			s.mu.RUnlock()
+		}
+		if _, err := s.active.Write(data); err != nil {
+			failedFrom, failErr = bi, err
+			break
+		}
+		s.mu.Lock()
+		s.activeSz += runLen
+		s.dirty = true
+		s.mu.Unlock()
+		for _, e := range pw.entries {
+			pubs = append(pubs, published{key: e.key, loc: location{segment: segNum, offset: activeSz + e.rel, valLen: e.loc.valLen}})
+		}
+	}
+
+	// One fsync per touched segment for the whole round, before any caller is
+	// told its blob is durable. Only the segment currently active can be dirty.
+	s.mu.RLock()
+	dirty := s.dirty
+	s.mu.RUnlock()
+	if dirty {
+		if err := s.active.Sync(); err != nil {
+			s.failAll(batch, err)
+			return
+		}
+		s.fsyncs.Add(1)
+		s.mu.Lock()
+		s.dirty = false
+		s.mu.Unlock()
+	}
+
+	// Publish the index only for bytes that are durable, then settle results.
+	s.mu.Lock()
+	for _, p := range pubs {
+		if _, ok := s.index[p.key]; ok {
+			s.dedups.Add(1)
+			continue
+		}
+		s.index[p.key] = p.loc
+		s.puts.Add(1)
+	}
+	s.mu.Unlock()
+	if failedFrom >= 0 {
+		for _, pw := range batch[failedFrom:] {
+			pw.err = failErr
+		}
+	}
+}
+
+// failAll marks every request in batch failed with err.
+func (s *Store) failAll(batch []*pendingPut, err error) {
+	for _, pw := range batch {
+		pw.err = err
+	}
+}
+
+// rotateWrite seals the active segment and opens the next one. Caller holds
+// writeMu (so no concurrent writes), and mu is taken for the swap.
+func (s *Store) rotateWrite() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rotateLocked()
+}
+
+// --- pooled frame buffers ----------------------------------------------------
+
+const maxPooledFrameBuf = 1 << 20
+
+var frameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64<<10)
+		return &b
+	},
+}
+
+func getFrameBuf() *[]byte {
+	b := frameBufPool.Get().(*[]byte)
+	*b = (*b)[:0]
+	return b
+}
+
+func putFrameBuf(b *[]byte) {
+	if cap(*b) > maxPooledFrameBuf {
+		return
+	}
+	*b = (*b)[:0]
+	frameBufPool.Put(b)
 }
 
 // Get returns the raw bytes for key, verifying integrity by re-hashing.
@@ -347,6 +543,15 @@ func (s *Store) PutBatch(raws [][]byte) ([][]byte, error) {
 // segment handle while holding the read lock, so concurrent Gets proceed in
 // parallel and GC/Close cannot close the handle mid-read.
 func (s *Store) Get(key []byte) ([]byte, error) {
+	return s.GetInto(key, nil)
+}
+
+// GetInto is Get that reuses dst's backing array when it has enough capacity
+// (the returned slice aliases dst in that case). A nil or short dst allocates.
+// Evicted sealed segments are served through the cold-blob fetcher installed
+// with SetColdFetcher, and the fetched bytes are verified exactly like local
+// reads (frame key/length check plus blake3 re-hash).
+func (s *Store) GetInto(key []byte, dst []byte) ([]byte, error) {
 	k, okKey := keyArray(key)
 	if !okKey {
 		return nil, fmt.Errorf("%w: %x", ErrNotFound, key)
@@ -362,6 +567,22 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 			s.mu.RUnlock()
 			return nil, fmt.Errorf("%w: frame value length too large %d (max %d)", ErrRVSFormat, loc.valLen, maxRVSValueBytes)
 		}
+		if _, isEvicted := s.evicted[loc.segment]; isEvicted {
+			fetch := s.coldFetch
+			s.mu.RUnlock()
+			if fetch == nil {
+				return nil, fmt.Errorf("%w: segment %d evicted and no cold fetcher installed", ErrNotFound, loc.segment)
+			}
+			val, err := fetch(context.Background(), loc.segment, loc.offset+frameHeaderLen, loc.valLen)
+			if err != nil {
+				return nil, err
+			}
+			if uint32(len(val)) != loc.valLen || blake3.Sum256(val) != k {
+				return nil, fmt.Errorf("%w: %x", ErrIntegrity, key)
+			}
+			s.remoteFetches.Add(1)
+			return append(dst[:0], val...), nil
+		}
 		f := s.readFDs[loc.segment]
 		if f == nil {
 			s.mu.RUnlock()
@@ -370,7 +591,13 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 			}
 			continue // re-validate index/FD under a fresh read lock
 		}
-		buf := make([]byte, frameHeaderLen+int(loc.valLen))
+		frameLen := frameHeaderLen + int(loc.valLen)
+		var buf []byte
+		if cap(dst) >= frameLen {
+			buf = dst[:frameLen]
+		} else {
+			buf = make([]byte, frameLen)
+		}
 		_, err := f.ReadAt(buf, loc.offset)
 		s.mu.RUnlock()
 		if err != nil {
@@ -385,22 +612,68 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 		if blake3.Sum256(val) != k {
 			return nil, fmt.Errorf("%w: %x", ErrIntegrity, key)
 		}
+		s.localHits.Add(1)
 		return val, nil
 	}
 }
 
-// GC reclaims every blob whose key is not in reachable. Callers MUST invoke GC
-// only after the new snapshot is durably renamed. It rewrites live blobs into a
-// fresh segment, then removes the old ones.
+// EvictSegment drops the local read handle for a sealed segment and marks it
+// evicted, so subsequent reads of its blobs go through the cold-blob fetcher.
+// The active segment cannot be evicted. The segment file itself is left in
+// place (it can be dropped by the tiering layer once remote copies exist).
+func (s *Store) EvictSegment(segment int) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if segment == s.activeNum && s.active != nil {
+		return fmt.Errorf("rawstore: cannot evict active segment %d", segment)
+	}
+	found := false
+	for _, loc := range s.index {
+		if loc.segment == segment {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("rawstore: segment %d has no indexed blobs", segment)
+	}
+	if f, ok := s.readFDs[segment]; ok {
+		_ = f.Close()
+		delete(s.readFDs, segment)
+	}
+	if s.evicted == nil {
+		s.evicted = make(map[int]struct{})
+	}
+	s.evicted[segment] = struct{}{}
+	return nil
+}
+
 // GC reclaims every blob whose key is not in reachable. Callers MUST invoke GC
 // only after the new snapshot is durably renamed. Live blobs are streamed, in
 // (segment, offset) order, from one open reader per old segment into fresh
 // segment(s) numbered after the old maximum, rotating at maxSegmentBytes; the
 // old segments are removed only after the compacted segments are durable.
 func (s *Store) GC(reachable map[string]struct{}) error {
+	set := make(map[[32]byte]struct{}, len(reachable))
+	for k := range reachable {
+		if len(k) == keyLen {
+			var a [32]byte
+			copy(a[:], k)
+			set[a] = struct{}{}
+		}
+	}
+	return s.GCSet(set)
+}
+
+// GCSet is GC keyed by fixed-size blake3 keys, avoiding string-keyed lookups.
+func (s *Store) GCSet(reachable map[[32]byte]struct{}) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	oldSegs, err := listSegments(s.dir)
@@ -413,7 +686,7 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 	if len(oldSegs) <= 1 {
 		allLive := true
 		for k := range s.index {
-			if _, ok := reachable[string(k[:])]; !ok {
+			if _, ok := reachable[k]; !ok {
 				allLive = false
 				break
 			}
@@ -430,7 +703,7 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 	}
 	live := make([]liveLoc, 0, len(s.index))
 	for k, loc := range s.index {
-		if _, ok := reachable[string(k[:])]; !ok {
+		if _, ok := reachable[k]; !ok {
 			continue
 		}
 		live = append(live, liveLoc{key: k, loc: loc})
@@ -451,6 +724,7 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 	var outFile *os.File
 	var outW *bufio.Writer
 	var curOff int64 // offset of the next frame within the current output segment
+	var copyBuf []byte
 
 	var reader *os.File
 	readerSeg := 0
@@ -517,6 +791,11 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 	}
 
 	var hdr [frameHeaderLen]byte
+	hasher := blake3.New(32, nil)
+	var sum [32]byte
+	if len(copyBuf) < 64<<10 {
+		copyBuf = make([]byte, 64<<10)
+	}
 	for _, e := range live {
 		frameLen := int64(frameHeaderLen) + int64(e.loc.valLen)
 		if curOff > headerLen && curOff+frameLen > maxSegmentBytes {
@@ -556,11 +835,12 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 		if _, err := outW.Write(hdr[:]); err != nil {
 			return fail(err)
 		}
-		h := blake3.New(32, nil)
-		if _, err := io.CopyN(outW, io.TeeReader(reader, h), int64(storedValLen)); err != nil {
+		hasher.Reset()
+		if _, err := io.CopyBuffer(outW, io.TeeReader(io.LimitReader(reader, int64(storedValLen)), hasher), copyBuf); err != nil {
 			return fail(err)
 		}
-		if !bytes.Equal(h.Sum(nil), e.key[:]) {
+		hasher.Sum(sum[:0])
+		if !bytes.Equal(sum[:], e.key[:]) {
 			return fail(fmt.Errorf("%w: %x", ErrIntegrity, e.key[:]))
 		}
 		curOff += frameLen
@@ -612,8 +892,12 @@ func (s *Store) GC(reachable map[string]struct{}) error {
 
 func (s *Store) rotateLocked() error {
 	if s.active != nil {
-		if err := s.active.Sync(); err != nil {
-			return err
+		if s.dirty {
+			if err := s.active.Sync(); err != nil {
+				return err
+			}
+			s.fsyncs.Add(1)
+			s.dirty = false
 		}
 		_ = s.active.Close()
 	}
@@ -665,14 +949,22 @@ func fsyncDir(dir string) error {
 	return d.Close()
 }
 
-// Close fsyncs and closes the active segment and every cached read handle.
+// Close fsyncs (only when the active segment has unsynced bytes) and closes
+// the active segment and every cached read handle.
 func (s *Store) Close() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var firstErr error
 	if s.active != nil {
-		if err := s.active.Sync(); err != nil {
-			firstErr = err
+		if s.dirty {
+			if err := s.active.Sync(); err != nil {
+				firstErr = err
+			} else {
+				s.fsyncs.Add(1)
+				s.dirty = false
+			}
 		}
 		if err := s.active.Close(); err != nil && firstErr == nil {
 			firstErr = err

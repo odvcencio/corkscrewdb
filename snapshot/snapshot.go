@@ -11,13 +11,23 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
 	// snapshotBufferSize is the streaming buffer used for snapshot I/O in
 	// both directions (loader readers and writer files).
 	snapshotBufferSize = 256 << 10
+
+	// snapshotBulkChunkElems is the number of uint32 elements encoded or
+	// decoded per scratch chunk for bulk columns (sparse indices/values
+	// and compact-child ResNorm/Norm columns): 8192 elements = 32 KiB of
+	// scratch, reused for every chunk instead of one ReadFull/CRC update
+	// per element.
+	snapshotBulkChunkElems = 8192
 
 	snapshotMagic   = uint32(0x43534442)
 	snapshotVersion = uint8(7) // v7 adds QuantizedVector.Norm (true-MIPS migration)
@@ -105,9 +115,10 @@ func WriteFile(path string, data Data) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	// Stream directly into the temp file through a buffered writer; never
-	// materialize the whole snapshot in memory.
-	bw := bufio.NewWriterSize(tmp, snapshotBufferSize)
+	// Stream directly into the temp file through a pooled buffered writer;
+	// never materialize the whole snapshot in memory.
+	bw := getSnapshotBufioWriter(tmp)
+	defer putSnapshotBufioWriter(bw)
 	if err := writeSnapshot(bw, data); err != nil {
 		_ = tmp.Close()
 		return err
@@ -127,58 +138,115 @@ func WriteFile(path string, data Data) error {
 		return err
 	}
 	cleanupTmp = false
-	dirFile, err := os.Open(dir)
+	return fsyncDir(dir)
+}
+
+// fsyncDir fsyncs a directory so that the renamed snapshot's directory
+// entry is durable, mirroring the WAL and rawstore writers. On filesystems
+// lacking directory-fsync support the syscall may return EINVAL/ENOTSUP;
+// that is treated as a non-fatal no-op.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	if err := dirFile.Sync(); err != nil {
-		_ = dirFile.Close()
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+			return nil
+		}
 		return err
 	}
-	return dirFile.Close()
+	return d.Close()
 }
 
-// snapshotWriter encodes fixed-width little-endian values with stack
-// scratch arrays, avoiding any-boxing/reflection per field.
+// snapshotBufioWriterPool pools the 256 KiB buffered writers used for
+// snapshot encoding so repeated writes do not reallocate the buffer.
+var snapshotBufioWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, snapshotBufferSize) },
+}
+
+func getSnapshotBufioWriter(w io.Writer) *bufio.Writer {
+	bw := snapshotBufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw
+}
+
+func putSnapshotBufioWriter(bw *bufio.Writer) {
+	bw.Reset(io.Discard)
+	snapshotBufioWriterPool.Put(bw)
+}
+
+// snapshotWriter encodes fixed-width little-endian values through a
+// concrete *bufio.Writer while folding every emitted byte into a running
+// CRC32 (crc32.Update, no hash-interface boxing). Scalars encode into the
+// struct's tmp array, so no per-field slice escapes to the heap; bulk
+// uint32 columns encode into scratch in chunks.
 type snapshotWriter struct {
-	w io.Writer
+	bw      *bufio.Writer
+	tmp     [8]byte
+	scratch []byte
+	crc     uint32
+}
+
+// writeRaw writes p (checksummed) to the buffered writer.
+func (s *snapshotWriter) writeRaw(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if _, err := s.bw.Write(p); err != nil {
+		return err
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, p)
+	return nil
 }
 
 func (s *snapshotWriter) writeUint8(v uint8) error {
-	var b [8]byte
-	b[0] = v
-	_, err := s.w.Write(b[:1])
-	return err
+	s.tmp[0] = v
+	return s.writeRaw(s.tmp[:1])
 }
 
 func (s *snapshotWriter) writeUint32(v uint32) error {
-	var b [8]byte
-	binary.LittleEndian.PutUint32(b[:4], v)
-	_, err := s.w.Write(b[:4])
-	return err
+	binary.LittleEndian.PutUint32(s.tmp[:4], v)
+	return s.writeRaw(s.tmp[:4])
 }
 
 func (s *snapshotWriter) writeUint64(v uint64) error {
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], v)
-	_, err := s.w.Write(b[:])
-	return err
+	binary.LittleEndian.PutUint64(s.tmp[:], v)
+	return s.writeRaw(s.tmp[:])
+}
+
+// scratchBytes returns a scratch slice of length n, growing the reusable
+// backing array only when it is too small.
+func (s *snapshotWriter) scratchBytes(n int) []byte {
+	if cap(s.scratch) < n {
+		s.scratch = make([]byte, n)
+	}
+	return s.scratch[:n]
 }
 
 func (s *snapshotWriter) writeBytes(raw []byte) error {
 	if err := s.writeUint32(uint32(len(raw))); err != nil {
 		return err
 	}
-	_, err := s.w.Write(raw)
-	return err
+	return s.writeRaw(raw)
 }
 
 func (s *snapshotWriter) writeString(str string) error {
 	if err := s.writeUint32(uint32(len(str))); err != nil {
 		return err
 	}
-	_, err := io.WriteString(s.w, str)
-	return err
+	if len(str) == 0 {
+		return nil
+	}
+	if _, err := s.bw.WriteString(str); err != nil {
+		return err
+	}
+	// crc32.Update has no string form. View the string's bytes without
+	// copying (converting the string to a byte slice would allocate); the
+	// slice only lives for the Update call, which does not retain it.
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, unsafe.Slice(unsafe.StringData(str), len(str)))
+	return nil
 }
 
 // writeMetadata writes a length-prefixed JSON metadata map. Empty maps
@@ -196,12 +264,12 @@ func (s *snapshotWriter) writeMetadata(metadata map[string]string) error {
 	return s.writeBytes(raw)
 }
 
-// writeSnapshot streams a snapshot in wire format to w, followed by the
-// unchecksummed CRC32 trailer (written to w directly, not through the
-// hashing writer).
-func writeSnapshot(w io.Writer, data Data) error {
-	h := crc32.NewIEEE()
-	sw := &snapshotWriter{w: io.MultiWriter(w, h)}
+// writeSnapshot streams a snapshot in wire format to bw, followed by the
+// unchecksummed CRC32 trailer (written to bw directly, bypassing the
+// running checksum). The caller owns bw and must flush it.
+func writeSnapshot(bw *bufio.Writer, data Data) error {
+	var sw snapshotWriter
+	sw.bw = bw
 
 	if err := sw.writeUint32(snapshotMagic); err != nil {
 		return err
@@ -275,7 +343,7 @@ func writeSnapshot(w io.Writer, data Data) error {
 				if err := sw.writeUint8(1); err != nil {
 					return err
 				}
-				if _, err := sw.w.Write(version.RawHash); err != nil {
+				if err := sw.writeRaw(version.RawHash); err != nil {
 					return err
 				}
 			} else if err := sw.writeUint8(0); err != nil {
@@ -289,15 +357,29 @@ func writeSnapshot(w io.Writer, data Data) error {
 				if err := sw.writeUint32(uint32(len(version.Sparse.Indices))); err != nil {
 					return err
 				}
-				for _, idx := range version.Sparse.Indices {
-					if err := sw.writeUint32(idx); err != nil {
+				// Bulk-encode indices and values into scratch in chunks:
+				// one buffered write + CRC update per chunk, not per element.
+				for start := 0; start < len(version.Sparse.Indices); {
+					end := min(start+snapshotBulkChunkElems, len(version.Sparse.Indices))
+					buf := sw.scratchBytes((end - start) * 4)
+					for i := start; i < end; i++ {
+						binary.LittleEndian.PutUint32(buf[(i-start)*4:], version.Sparse.Indices[i])
+					}
+					if err := sw.writeRaw(buf); err != nil {
 						return err
 					}
+					start = end
 				}
-				for _, val := range version.Sparse.Values {
-					if err := sw.writeUint32(math.Float32bits(val)); err != nil {
+				for start := 0; start < len(version.Sparse.Values); {
+					end := min(start+snapshotBulkChunkElems, len(version.Sparse.Values))
+					buf := sw.scratchBytes((end - start) * 4)
+					for i := start; i < end; i++ {
+						binary.LittleEndian.PutUint32(buf[(i-start)*4:], math.Float32bits(version.Sparse.Values[i]))
+					}
+					if err := sw.writeRaw(buf); err != nil {
 						return err
 					}
+					start = end
 				}
 			} else if err := sw.writeUint8(0); err != nil {
 				return err
@@ -313,10 +395,10 @@ func writeSnapshot(w io.Writer, data Data) error {
 				return err
 			}
 			if childEncoding == childEncodingCompactQuantizedOrdinal {
-				if err := writeCompactQuantizedOrdinalChildren(sw, version.Children); err != nil {
+				if err := writeCompactQuantizedOrdinalChildren(&sw, version.Children); err != nil {
 					return err
 				}
-			} else if err := writeLegacyChildren(sw, version.Children); err != nil {
+			} else if err := writeLegacyChildren(&sw, version.Children); err != nil {
 				return err
 			}
 			if err := sw.writeString(version.Text); err != nil {
@@ -343,9 +425,8 @@ func writeSnapshot(w io.Writer, data Data) error {
 			}
 		}
 	}
-	var trailer [4]byte
-	binary.LittleEndian.PutUint32(trailer[:], h.Sum32())
-	_, err := w.Write(trailer[:])
+	binary.LittleEndian.PutUint32(sw.tmp[:4], sw.crc)
+	_, err := bw.Write(sw.tmp[:4])
 	return err
 }
 
@@ -354,7 +435,12 @@ func writeSnapshot(w io.Writer, data Data) error {
 // streams via writeSnapshot into a buffered temp file.
 func marshal(data Data) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := writeSnapshot(&buf, data); err != nil {
+	bw := getSnapshotBufioWriter(&buf)
+	defer putSnapshotBufioWriter(bw)
+	if err := writeSnapshot(bw, data); err != nil {
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -460,24 +546,37 @@ func writeCompactQuantizedOrdinalChildren(
 		return err
 	}
 	for _, child := range children {
-		if _, err := sw.w.Write(child.Quantized.MSE); err != nil {
+		if err := sw.writeRaw(child.Quantized.MSE); err != nil {
 			return err
 		}
 	}
 	for _, child := range children {
-		if _, err := sw.w.Write(child.Quantized.Signs); err != nil {
+		if err := sw.writeRaw(child.Quantized.Signs); err != nil {
 			return err
 		}
 	}
-	for _, child := range children {
-		if err := sw.writeUint32(math.Float32bits(child.Quantized.ResNorm)); err != nil {
+	// ResNorm and Norm columns, bulk-encoded into scratch in chunks.
+	for start := 0; start < len(children); {
+		end := min(start+snapshotBulkChunkElems, len(children))
+		buf := sw.scratchBytes((end - start) * 4)
+		for i := start; i < end; i++ {
+			binary.LittleEndian.PutUint32(buf[(i-start)*4:], math.Float32bits(children[i].Quantized.ResNorm))
+		}
+		if err := sw.writeRaw(buf); err != nil {
 			return err
 		}
+		start = end
 	}
-	for _, child := range children {
-		if err := sw.writeUint32(math.Float32bits(child.Quantized.Norm)); err != nil {
+	for start := 0; start < len(children); {
+		end := min(start+snapshotBulkChunkElems, len(children))
+		buf := sw.scratchBytes((end - start) * 4)
+		for i := start; i < end; i++ {
+			binary.LittleEndian.PutUint32(buf[(i-start)*4:], math.Float32bits(children[i].Quantized.Norm))
+		}
+		if err := sw.writeRaw(buf); err != nil {
 			return err
 		}
+		start = end
 	}
 	return nil
 }

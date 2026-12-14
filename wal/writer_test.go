@@ -48,18 +48,68 @@ func TestWriterAppendAndReaderReplay(t *testing.T) {
 	}
 }
 
-func TestWriterCreatesFile(t *testing.T) {
+func TestWriterCreatesFileOnFirstAppend(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.wal")
 	w, err := NewWriter(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file created before first append: %v", err)
+	}
+	if err := w.Append(Entry{Kind: EntryPut, CollectionID: "c", VectorID: "a", LamportClock: 1}); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("wal file not created: %v", err)
+		t.Fatalf("wal file not created on append: %v", err)
+	}
+}
+
+// TestWriterZeroWriteCloseCreatesNothing verifies lazy open: Open+Close with
+// no writes leaves no file behind.
+func TestWriterZeroWriteCloseCreatesNothing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.wal")
+	w, err := NewWriterWithSync(path, SyncEvery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("zero-write close created %s (err=%v)", path, err)
+	}
+}
+
+// TestWriterCleanCloseSkipsFsync verifies that a writer with no dirty bytes
+// does not fsync on Close.
+func TestWriterCleanCloseSkipsFsync(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "000001.wal")
+	w, err := NewWriterWithSync(path, SyncOnRotate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(Entry{Kind: EntryPut, CollectionID: "c", VectorID: "a", LamportClock: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Pending bytes exist: the first Close must sync.
+	if !w.needsSync {
+		t.Fatal("expected needsSync after append in SyncOnRotate mode")
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if w.needsSync || w.dirtyBytes != 0 {
+		t.Fatalf("after Sync: needsSync=%v dirtyBytes=%d", w.needsSync, w.dirtyBytes)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

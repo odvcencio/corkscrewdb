@@ -18,8 +18,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -115,8 +115,8 @@ type fakeListResult struct {
 	NextMarker            string             `xml:"NextMarker,omitempty"`
 }
 type fakeInitResult struct {
-	XMLName xml.Name `xml:"InitiateMultipartUploadResult"`
-	UploadID string `xml:"UploadId"`
+	XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
+	UploadID string   `xml:"UploadId"`
 }
 type fakeCompleteResult struct {
 	XMLName xml.Name `xml:"CompleteMultipartUploadResult"`
@@ -1146,9 +1146,10 @@ func TestManagerSingleListManifestAndRaw(t *testing.T) {
 	if lists != 1 {
 		t.Fatalf("List calls = %d want exactly 1 per sweep", lists)
 	}
-	// manifest(1) + sealed wal(1) + snapshot(1) + raw(2) = 5 pushes.
-	if pushes != 5 {
-		t.Fatalf("pushes = %d want 5", pushes)
+	// manifest(1) + sealed wal(1) + snapshot(1) + raw(2) = 5 objects,
+	// plus the verified offload-manifest.json committed last = 6 pushes.
+	if pushes != 6 {
+		t.Fatalf("pushes = %d want 6", pushes)
 	}
 	for _, rel := range []string{
 		"manifest.json",
@@ -1173,8 +1174,9 @@ func TestManagerSingleListManifestAndRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	lists, pushes = cb.counts()
-	if lists != 2 || pushes != 5 {
-		t.Fatalf("after sweep2 lists=%d pushes=%d want 2/5", lists, pushes)
+	// Sweep 2: the 5 data objects are skipped; only the manifest is rewritten.
+	if lists != 2 || pushes != 7 {
+		t.Fatalf("after sweep2 lists=%d pushes=%d want 2/7", lists, pushes)
 	}
 
 	// Manifest content change => exactly one re-push.
@@ -1185,8 +1187,8 @@ func TestManagerSingleListManifestAndRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	lists, pushes = cb.counts()
-	if lists != 3 || pushes != 6 {
-		t.Fatalf("after manifest change lists=%d pushes=%d want 3/6", lists, pushes)
+	if lists != 3 || pushes != 9 {
+		t.Fatalf("after manifest change lists=%d pushes=%d want 3/9", lists, pushes)
 	}
 	data, err := os.ReadFile(filepath.Join(coldDir, "manifest.json"))
 	if err != nil || string(data) != `{"version":2}` {
@@ -1201,8 +1203,8 @@ func TestManagerSingleListManifestAndRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, pushes = cb.counts()
-	if pushes != 7 {
-		t.Fatalf("after raw change pushes=%d want 7", pushes)
+	if pushes != 11 {
+		t.Fatalf("after raw change pushes=%d want 11", pushes)
 	}
 }
 
@@ -1222,8 +1224,10 @@ func TestManagerPreexistingMutableHashCompare(t *testing.T) {
 	if err := mgr.PushNow(); err != nil {
 		t.Fatal(err)
 	}
-	if _, pushes := cb.counts(); pushes != 4 {
-		t.Fatalf("pushes=%d want 4 (identical pre-existing manifest skipped)", pushes)
+	// 4 data objects + offload-manifest.json; the pre-seeded manifest.json
+	// is identical and must be skipped.
+	if _, pushes := cb.counts(); pushes != 5 {
+		t.Fatalf("pushes=%d want 5 (identical pre-existing manifest skipped)", pushes)
 	}
 	// A fresh manager over a changed manifest must re-push it.
 	if err := os.WriteFile(filepath.Join(dbDir, "manifest.json"), []byte(`{"version":99}`), 0o644); err != nil {
@@ -1237,8 +1241,9 @@ func TestManagerPreexistingMutableHashCompare(t *testing.T) {
 	if err := mgr2.PushNow(); err != nil {
 		t.Fatal(err)
 	}
-	if _, pushes := cb.counts(); pushes-before != 1 {
-		t.Fatalf("changed manifest re-pushes=%d want 1", pushes-before)
+	// Changed manifest.json (1) + offload-manifest.json commit (1).
+	if _, pushes := cb.counts(); pushes-before != 2 {
+		t.Fatalf("changed manifest re-pushes=%d want 2", pushes-before)
 	}
 }
 

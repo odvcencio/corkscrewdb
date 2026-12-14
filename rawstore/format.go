@@ -17,28 +17,30 @@ const (
 // ErrRVSFormat is returned for an unreadable or too-old .rvs segment header.
 var ErrRVSFormat = errors.New("rawstore: invalid or too-old .rvs segment")
 
-func writeSegmentHeader(w io.Writer) error {
-	if err := binary.Write(w, binary.LittleEndian, rvsMagic); err != nil {
-		return err
-	}
-	return binary.Write(w, binary.LittleEndian, rvsVersion)
+// segmentHeader returns the 5-byte .rvs segment header (magic LE u32 + version).
+func segmentHeader() [headerLen]byte {
+	var h [headerLen]byte
+	binary.LittleEndian.PutUint32(h[:4], rvsMagic)
+	h[4] = rvsVersion
+	return h
 }
 
-func readSegmentHeader(r io.Reader) error {
-	var magic uint32
-	if err := binary.Read(r, binary.LittleEndian, &magic); err != nil {
-		if errors.Is(err, io.EOF) {
-			return ErrRVSFormat
-		}
-		return err
+func writeSegmentHeader(w io.Writer) error {
+	h := segmentHeader()
+	_, err := w.Write(h[:])
+	return err
+}
+
+// checkSegmentHeader validates a raw 5-byte segment header.
+func checkSegmentHeader(b []byte) error {
+	if len(b) < headerLen {
+		return ErrRVSFormat
 	}
+	magic := binary.LittleEndian.Uint32(b[:4])
 	if magic != rvsMagic {
 		return fmt.Errorf("%w: magic %x", ErrRVSFormat, magic)
 	}
-	var version uint8
-	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
-		return err
-	}
+	version := b[4]
 	if version < rvsVersion {
 		return fmt.Errorf("%w: version %d", ErrRVSFormat, version)
 	}
@@ -46,6 +48,25 @@ func readSegmentHeader(r io.Reader) error {
 		return fmt.Errorf("%w: unsupported version %d", ErrRVSFormat, version)
 	}
 	return nil
+}
+
+func readSegmentHeader(r io.Reader) error {
+	var b [headerLen]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return ErrRVSFormat
+		}
+		return err
+	}
+	return checkSegmentHeader(b[:])
+}
+
+// appendFrame appends key(32) + valueLen(u32 LE) + value to dst.
+// Caller must pass a 32-byte key.
+func appendFrame(dst, key, value []byte) []byte {
+	dst = append(dst, key...)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(value)))
+	return append(dst, value...)
 }
 
 // writeFrame writes key(32) + valueLen(u32) + bytes.

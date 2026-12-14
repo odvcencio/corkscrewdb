@@ -103,14 +103,23 @@ func (e Entry) Encode(w io.Writer) error {
 func (e Entry) appendBinary(dst []byte) ([]byte, error) {
 	start := len(dst)
 
-	metaJSON, err := json.Marshal(e.Metadata)
-	if err != nil {
-		return dst, err
+	var (
+		metaJSON []byte
+		err      error
+	)
+	if len(e.Metadata) > 0 {
+		metaJSON, err = json.Marshal(e.Metadata)
+		if err != nil {
+			return dst, err
+		}
 	}
 	var childMetaJSONs [][]byte
 	if len(e.Children) > 0 {
 		childMetaJSONs = make([][]byte, len(e.Children))
 		for i := range e.Children {
+			if len(e.Children[i].Metadata) == 0 {
+				continue
+			}
 			childMetaJSONs[i], err = json.Marshal(e.Children[i].Metadata)
 			if err != nil {
 				return dst, err
@@ -382,7 +391,19 @@ func (d *entryDecoder) readQuantized(hasNorm bool, isChild bool) (*QuantizedVect
 }
 
 func ReadEntry(r io.Reader) (Entry, error) {
-	d := &entryDecoder{r: r, h: crc32.NewIEEE()}
+	return (&entryDecoder{}).decode(r)
+}
+
+// decode reads one entry from r using d's state (scratch buffer and CRC
+// hasher). d is reset for every call, so a single entryDecoder can be reused
+// across entries without per-entry allocation of the hasher or scratch.
+func (d *entryDecoder) decode(r io.Reader) (Entry, error) {
+	d.r = r
+	if d.h == nil {
+		d.h = crc32.NewIEEE()
+	} else {
+		d.h.Reset()
+	}
 
 	var entry Entry
 	magic, err := d.readU16()
@@ -583,9 +604,12 @@ func (c *countingReader) Read(p []byte) (int, error) {
 //     io.ErrUnexpectedEOF,
 //   - any other failure (CRC mismatch / bad magic / format) is interior
 //     corruption and surfaces as-is.
-func readEntryCounting(r io.Reader) (Entry, int64, error) {
+func readEntryCounting(r io.Reader, d *entryDecoder) (Entry, int64, error) {
 	cr := &countingReader{r: r}
-	entry, err := ReadEntry(cr)
+	if d == nil {
+		d = &entryDecoder{}
+	}
+	entry, err := d.decode(cr)
 	if err != nil {
 		if errors.Is(err, io.EOF) && cr.n == 0 {
 			return entry, 0, io.EOF // clean tail

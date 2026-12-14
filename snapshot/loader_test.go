@@ -43,3 +43,17 @@ func TestLoadAndFindLatest(t *testing.T) {
 		t.Fatalf("MaxLamport = %d, want 2", loaded.MaxLamport)
 	}
 }
+
+// TestFsyncDir exercises the directory-fsync helper used by WriteFile after
+// the rename; it must succeed on a real directory and error on a missing
+// one. EINVAL/ENOTSUP from filesystems lacking dir-fsync support are
+// swallowed as a non-fatal no-op (matching wal and rawstore).
+func TestFsyncDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := fsyncDir(dir); err != nil {
+		t.Fatalf("fsyncDir on a real directory failed: %v", err)
+	}
+	if err := fsyncDir(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("fsyncDir on a missing directory should error")
+	}
+}

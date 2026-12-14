@@ -46,6 +46,21 @@ type S3Config struct {
 	MaxRetries      int
 	HTTPClient      *http.Client
 	UnsignedPayload bool // sign with UNSIGNED-PAYLOAD instead of the exact body hash
+
+	// Timeout bounds a single HTTP round-trip when HTTPClient is nil.
+	// Zero defaults to 2 minutes.
+	Timeout time.Duration
+
+	// ServerSideEncryption is sent as x-amz-server-side-encryption
+	// ("AES256" or "aws:kms"). Empty sends no SSE header.
+	ServerSideEncryption string
+	// SSEKMSKeyID is sent as x-amz-server-side-encryption-aws-kms-key-id.
+	SSEKMSKeyID string
+	// SSEKMSEncryptionContext is sent as x-amz-server-side-encryption-context
+	// (base64-encoded JSON per the S3 API).
+	SSEKMSEncryptionContext string
+	// StorageClass is sent as x-amz-storage-class (e.g. STANDARD_IA).
+	StorageClass string
 }
 
 // S3Backend implements Backend, ContextBackend and RangeBackend over the
@@ -63,6 +78,8 @@ type xmlObjectStore struct {
 	bucket          string
 	prefix          string
 	endpoint        string
+	scheme          string // pre-parsed once in the constructor
+	host            string // pre-parsed once in the constructor
 	forcePathStyle  bool
 	partSize        int64
 	maxRetries      int
@@ -71,6 +88,80 @@ type xmlObjectStore struct {
 	listV2          bool
 	unsignedPayload bool
 	backoffBase     time.Duration
+	opTimeout       time.Duration
+	// metaPrefix is the user-metadata header prefix ("x-amz-meta-" or
+	// "x-goog-meta-").
+	metaPrefix string
+	// writeHeaders are sent and signed on PUT and multipart initiation
+	// (SSE / KMS / storage class).
+	writeHeaders map[string]string
+}
+
+const defaultHTTPTimeout = 2 * time.Minute
+const defaultOpTimeout = 10 * time.Minute
+
+// parseEndpoint splits a base endpoint into scheme and host. Both are
+// empty when the endpoint is not an absolute URL.
+func parseEndpoint(endpoint string) (scheme, host string) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	return u.Scheme, u.Host
+}
+
+// defaultClient returns cfg-provided client or one with a bounded timeout.
+func defaultClient(c *http.Client, timeout time.Duration) *http.Client {
+	if c != nil {
+		return c
+	}
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+// withOpTimeout derives a context bounded by the store's per-operation
+// timeout; the returned cancel must be called.
+func (s *xmlObjectStore) withOpTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	t := s.opTimeout
+	if t <= 0 {
+		t = defaultOpTimeout
+	}
+	return context.WithTimeout(ctx, t)
+}
+
+// s3WriteHeaders builds the SSE / KMS / storage-class headers.
+func s3WriteHeaders(cfg S3Config) map[string]string {
+	h := map[string]string{}
+	if cfg.ServerSideEncryption != "" {
+		h["x-amz-server-side-encryption"] = cfg.ServerSideEncryption
+	}
+	if cfg.SSEKMSKeyID != "" {
+		h["x-amz-server-side-encryption-aws-kms-key-id"] = cfg.SSEKMSKeyID
+	}
+	if cfg.SSEKMSEncryptionContext != "" {
+		h["x-amz-server-side-encryption-context"] = cfg.SSEKMSEncryptionContext
+	}
+	if cfg.StorageClass != "" {
+		h["x-amz-storage-class"] = cfg.StorageClass
+	}
+	return h
+}
+
+// mergeHeaders returns the store's write headers merged with extra.
+func (s *xmlObjectStore) mergeHeaders(extra map[string]string) map[string]string {
+	if len(s.writeHeaders) == 0 {
+		return extra
+	}
+	out := make(map[string]string, len(s.writeHeaders)+len(extra))
+	for k, v := range s.writeHeaders {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
 }
 
 func normalizePartSize(got int64, customEndpoint bool) int64 {
@@ -113,10 +204,7 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 	if endpoint == "" {
 		endpoint = "https://" + "s3." + region + ".amazonaws.com"
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
+	client := defaultClient(cfg.HTTPClient, cfg.Timeout)
 	var signer requestSigner = noopSigner{}
 	if cfg.AccessKeyID != "" {
 		signer = sigv4Signer{
@@ -129,12 +217,15 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 			service: "s3",
 		}
 	}
+	scheme, host := parseEndpoint(endpoint)
 	b := &S3Backend{cfg: cfg}
 	b.store = &xmlObjectStore{
 		kind:            "s3",
 		bucket:          cfg.Bucket,
 		prefix:          strings.Trim(cfg.Prefix, "/"),
 		endpoint:        endpoint,
+		scheme:          scheme,
+		host:            host,
 		forcePathStyle:  cfg.ForcePathStyle,
 		partSize:        normalizePartSize(cfg.PartSize, customEndpoint),
 		maxRetries:      normalizeMaxRetries(cfg.MaxRetries),
@@ -143,6 +234,9 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 		listV2:          true,
 		unsignedPayload: cfg.UnsignedPayload,
 		backoffBase:     100 * time.Millisecond,
+		opTimeout:       defaultOpTimeout,
+		writeHeaders:    s3WriteHeaders(cfg),
+		metaPrefix:      "x-amz-meta-",
 	}
 	return b, nil
 }
@@ -152,7 +246,19 @@ func (b *S3Backend) Push(key string, reader io.Reader) error {
 }
 
 func (b *S3Backend) PushContext(ctx context.Context, key string, reader io.Reader) error {
-	return b.store.push(ctx, key, reader)
+	return b.store.push(ctx, key, reader, pushOptions{})
+}
+
+// PushWithMetadata uploads reader and attaches the given user metadata
+// (sent as x-amz-meta-*). Keys are lower-cased by S3.
+func (b *S3Backend) PushWithMetadata(ctx context.Context, key string, reader io.Reader, meta map[string]string) error {
+	return b.store.push(ctx, key, reader, pushOptions{meta: meta})
+}
+
+// Head returns the user metadata of an object (lower-cased keys, without
+// the x-amz-meta- prefix) and its size, without downloading the body.
+func (b *S3Backend) Head(ctx context.Context, key string) (ObjectInfo, error) {
+	return b.store.head(ctx, key)
 }
 
 func (b *S3Backend) List(prefix string) ([]string, error) {
@@ -184,9 +290,9 @@ func (b *S3Backend) DeleteContext(ctx context.Context, key string) error {
 }
 
 var (
-	_ Backend         = (*S3Backend)(nil)
-	_ ContextBackend  = (*S3Backend)(nil)
-	_ RangeBackend    = (*S3Backend)(nil)
+	_ Backend        = (*S3Backend)(nil)
+	_ ContextBackend = (*S3Backend)(nil)
+	_ RangeBackend   = (*S3Backend)(nil)
 )
 
 // ---- URL construction ----
@@ -233,8 +339,8 @@ func (s *xmlObjectStore) bucketURL(q url.Values) string {
 	if s.forcePathStyle {
 		return withQuery(base+"/"+uriEncodeRFC3986(s.bucket, true), q)
 	}
-	if u, err := url.Parse(base); err == nil && u.Host != "" {
-		return withQuery(u.Scheme+"://"+s.bucket+"."+u.Host, q)
+	if s.host != "" {
+		return withQuery(s.scheme+"://"+s.bucket+"."+s.host, q)
 	}
 	return withQuery(base+"/"+uriEncodeRFC3986(s.bucket, true), q)
 }
@@ -246,8 +352,8 @@ func (s *xmlObjectStore) objectURL(key string, q url.Values) string {
 	if s.forcePathStyle {
 		return withQuery(base+"/"+uriEncodeRFC3986(s.bucket, true)+"/"+obj, q)
 	}
-	if u, err := url.Parse(base); err == nil && u.Host != "" {
-		return withQuery(u.Scheme+"://"+s.bucket+"."+u.Host+"/"+obj, q)
+	if s.host != "" {
+		return withQuery(s.scheme+"://"+s.bucket+"."+s.host+"/"+obj, q)
 	}
 	return withQuery(base+"/"+uriEncodeRFC3986(s.bucket, true)+"/"+obj, q)
 }
@@ -356,12 +462,58 @@ func (s *xmlObjectStore) doBytes(ctx context.Context, method, urlStr string, bod
 
 // ---- object operations ----
 
-func (s *xmlObjectStore) putObject(ctx context.Context, key string, body []byte) error {
-	_, _, _, err := s.doBytes(ctx, http.MethodPut, s.objectURL(key, nil), body, map[string]string{
-		"Content-Type": "application/octet-stream",
-	})
+// putObject uploads body in a single PUT. The SHA-256 of body is sent as
+// user metadata (x-<prov>-meta-sha256) so restart dedup can use HEAD
+// instead of downloading the object.
+func (s *xmlObjectStore) putObject(ctx context.Context, key string, body []byte, meta map[string]string) error {
+	h := map[string]string{"Content-Type": "application/octet-stream"}
+	for k, v := range meta {
+		h[k] = v
+	}
+	_, _, _, err := s.doBytes(ctx, http.MethodPut, s.objectURL(key, nil), body, s.mergeHeaders(h))
 	return err
 }
+
+// ObjectInfo describes a remote object as reported by HEAD.
+type ObjectInfo struct {
+	Size int64
+	// Meta holds user metadata with lower-cased keys and the provider
+	// prefix stripped (e.g. "sha256").
+	Meta map[string]string
+}
+
+// head issues a HEAD request for key and extracts size + user metadata.
+func (s *xmlObjectStore) head(ctx context.Context, key string) (ObjectInfo, error) {
+	ctx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
+	status, hdr, rc, err := s.do(ctx, http.MethodHead, s.objectURL(key, nil), nil, nil, emptyPayloadHash)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return ObjectInfo{}, fmt.Errorf("offload: %s: head %q: %w", s.kind, key, errNotFound)
+		}
+		return ObjectInfo{}, err
+	}
+	if rc != nil {
+		_ = rc.Close()
+	}
+	info := ObjectInfo{Meta: map[string]string{}}
+	if cl := hdr.Get("Content-Length"); cl != "" {
+		info.Size, _ = strconv.ParseInt(cl, 10, 64)
+	}
+	for name, vals := range hdr {
+		lname := strings.ToLower(name)
+		if len(vals) == 0 {
+			continue
+		}
+		if strings.HasPrefix(lname, s.metaPrefix) {
+			info.Meta[strings.TrimPrefix(lname, s.metaPrefix)] = vals[0]
+		}
+	}
+	return info, nil
+}
+
+// errNotFound marks a missing remote object.
+var errNotFound = errors.New("not found")
 
 type initiateResult struct {
 	UploadID string `xml:"UploadId"`
@@ -383,48 +535,61 @@ type xmlErrorBody struct {
 	Message string   `xml:"Message"`
 }
 
-// readChunk reads up to size bytes. full reports whether exactly size
-// bytes were read (i.e. there may be more data).
-func readChunk(r io.Reader, size int64) (buf []byte, full bool, err error) {
-	buf = make([]byte, size)
-	n, err := io.ReadFull(r, buf)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		return buf[:n], false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return buf, true, nil
+// pushOptions carries per-object metadata for an upload.
+type pushOptions struct {
+	// meta is sent as user metadata (x-amz-meta-* / x-goog-meta-*).
+	meta map[string]string
 }
 
-func (s *xmlObjectStore) push(ctx context.Context, key string, reader io.Reader) error {
-	first, full, err := readChunk(reader, s.partSize)
-	if err != nil {
+// push streams reader to the object key. Data up to partSize is sent in a
+// single PUT; larger payloads use multipart upload with a single reusable
+// part buffer (no per-part double-buffering).
+func (s *xmlObjectStore) push(ctx context.Context, key string, reader io.Reader, opts pushOptions) error {
+	buf := make([]byte, s.partSize)
+	n, err := io.ReadFull(reader, buf)
+	switch {
+	case err == io.EOF || err == io.ErrUnexpectedEOF:
+		// Entire object fits in one PUT.
+		return s.putObject(ctx, key, buf[:n], s.metaHeaders(opts))
+	case err != nil:
 		return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, err)
 	}
-	if !full {
-		return s.putObject(ctx, key, first)
-	}
-	// Peek one byte: exactly PartSize bytes total still fits a single PUT.
-	one := make([]byte, 1)
-	n, err := io.ReadFull(reader, one)
-	if n == 0 {
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, err)
+	// Buffer full: probe for more data with a 1-byte read. If none, one PUT.
+	var probe [1]byte
+	pn, perr := io.ReadFull(reader, probe[:])
+	if pn == 0 {
+		if perr != nil && perr != io.EOF && perr != io.ErrUnexpectedEOF {
+			return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, perr)
 		}
-		return s.putObject(ctx, key, first)
+		return s.putObject(ctx, key, buf, s.metaHeaders(opts))
 	}
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, err)
+	if perr != nil && perr != io.EOF && perr != io.ErrUnexpectedEOF {
+		return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, perr)
 	}
-	leftover := one[:n]
-	return s.pushMultipart(ctx, key, reader, first, leftover)
+	// Multipart: the probe byte is prepended to the remainder of the stream.
+	rest := io.MultiReader(bytes.NewReader(probe[:pn]), reader)
+	return s.pushMultipart(ctx, key, rest, buf, opts)
 }
 
-func (s *xmlObjectStore) pushMultipart(ctx context.Context, key string, reader io.Reader, first, leftover []byte) error {
+// metaHeaders turns opts into request headers, including the user metadata.
+func (s *xmlObjectStore) metaHeaders(opts pushOptions) map[string]string {
+	if len(opts.meta) == 0 {
+		return nil
+	}
+	h := make(map[string]string, len(opts.meta))
+	for k, v := range opts.meta {
+		h[s.metaPrefix+k] = v
+	}
+	return h
+}
+
+// pushMultipart uploads the stream in partSize chunks. first is the
+// already-filled first part; buf-sized reads reuse a single part buffer.
+func (s *xmlObjectStore) pushMultipart(ctx context.Context, key string, reader io.Reader, first []byte, opts pushOptions) error {
 	q := url.Values{}
 	q.Set("uploads", "")
-	_, _, data, err := s.doBytes(ctx, http.MethodPost, s.objectURL(key, q), nil, nil)
+	initHeaders := s.mergeHeaders(s.metaHeaders(opts))
+	_, _, data, err := s.doBytes(ctx, http.MethodPost, s.objectURL(key, q), nil, initHeaders)
 	if err != nil {
 		return fmt.Errorf("offload: %s: initiate multipart %q: %w", s.kind, key, err)
 	}
@@ -437,7 +602,10 @@ func (s *xmlObjectStore) pushMultipart(ctx context.Context, key string, reader i
 	abort := func() {
 		aq := url.Values{}
 		aq.Set("uploadId", uploadID)
-		_, _, _, _ = s.doBytes(context.Background(), http.MethodDelete, s.objectURL(key, aq), nil, nil)
+		// Use a fresh context: the caller's may already be cancelled.
+		actx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _, _, _ = s.doBytes(actx, http.MethodDelete, s.objectURL(key, aq), nil, nil)
 	}
 
 	var parts []completePart
@@ -459,43 +627,30 @@ func (s *xmlObjectStore) pushMultipart(ctx context.Context, key string, reader i
 		return nil
 	}
 
-	if err := upload(1, first); err != nil {
+	// Single reusable part buffer for every chunk after the first.
+	buf := make([]byte, s.partSize)
+	partNumber := 1
+	if err := upload(partNumber, first); err != nil {
 		abort()
 		return fmt.Errorf("offload: %s: upload part 1 of %q: %w", s.kind, key, err)
 	}
-	pending := leftover
-	partNumber := 1
-	for pending != nil {
-		chunk := append([]byte(nil), pending...)
-		pending = nil
-		need := s.partSize - int64(len(chunk))
-		if need > 0 {
-			rest := make([]byte, need)
-			n, rerr := io.ReadFull(reader, rest)
-			chunk = append(chunk, rest[:n]...)
-			if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-				abort()
-				return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, rerr)
-			}
-		}
-		partNumber++
-		if err := upload(partNumber, chunk); err != nil {
+	for {
+		n, rerr := io.ReadFull(reader, buf)
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
 			abort()
-			return fmt.Errorf("offload: %s: upload part %d of %q: %w", s.kind, partNumber, key, err)
+			return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, rerr)
 		}
-		if int64(len(chunk)) < s.partSize {
-			break
-		}
-		one := make([]byte, 1)
-		n, perr := io.ReadFull(reader, one)
 		if n == 0 {
 			break
 		}
-		if perr != nil && perr != io.EOF && perr != io.ErrUnexpectedEOF {
+		partNumber++
+		if err := upload(partNumber, buf[:n]); err != nil {
 			abort()
-			return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, perr)
+			return fmt.Errorf("offload: %s: upload part %d of %q: %w", s.kind, partNumber, key, err)
 		}
-		pending = one[:n]
+		if rerr != nil { // short read: stream exhausted
+			break
+		}
 	}
 
 	sort.Slice(parts, func(i, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
@@ -590,6 +745,8 @@ func (s *xmlObjectStore) list(ctx context.Context, prefix string) ([]string, err
 }
 
 func (s *xmlObjectStore) pull(ctx context.Context, key string, w io.Writer) error {
+	ctx, cancel := s.withOpTimeout(ctx)
+	defer cancel()
 	_, _, rc, err := s.do(ctx, http.MethodGet, s.objectURL(key, nil), nil, nil, emptyPayloadHash)
 	if err != nil {
 		return err
