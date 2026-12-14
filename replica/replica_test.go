@@ -356,7 +356,7 @@ func TestStreamerPullBinarySearchBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		clock uint64
 		id    string
-	}{	{10, "a"}, {20, "b1"}, {20, "b2"}, {30, "c"}, {50, "d"}} {
+	}{{10, "a"}, {20, "b1"}, {20, "b2"}, {30, "c"}, {50, "d"}} {
 		s.Record("docs", walEntryAt(tc.clock, tc.id))
 	}
 
@@ -364,17 +364,17 @@ func TestStreamerPullBinarySearchBoundaries(t *testing.T) {
 		since uint64
 		want  []uint64
 	}{
-		{0, []uint64{10, 20, 20, 30, 50}},   // before first
-		{9, []uint64{10, 20, 20, 30, 50}},   // just before first
-		{10, []uint64{20, 20, 30, 50}},      // exact first
-		{15, []uint64{20, 20, 30, 50}},      // in a gap
-		{19, []uint64{20, 20, 30, 50}},      // just before duplicates
-		{20, []uint64{30, 50}},              // exact duplicate clock: strictly greater
-		{29, []uint64{30, 50}},              // gap
-		{30, []uint64{50}},                  // exact
-		{49, []uint64{50}},                  // just before last
-		{50, []uint64{}},                    // at last: empty, latest still reported
-		{1 << 40, []uint64{}},               // past last
+		{0, []uint64{10, 20, 20, 30, 50}}, // before first
+		{9, []uint64{10, 20, 20, 30, 50}}, // just before first
+		{10, []uint64{20, 20, 30, 50}},    // exact first
+		{15, []uint64{20, 20, 30, 50}},    // in a gap
+		{19, []uint64{20, 20, 30, 50}},    // just before duplicates
+		{20, []uint64{30, 50}},            // exact duplicate clock: strictly greater
+		{29, []uint64{30, 50}},            // gap
+		{30, []uint64{50}},                // exact
+		{49, []uint64{50}},                // just before last
+		{50, []uint64{}},                  // at last: empty, latest still reported
+		{1 << 40, []uint64{}},             // past last
 	}
 	for _, tc := range cases {
 		resp := s.Pull("docs", tc.since, 100)
@@ -424,7 +424,7 @@ func TestStreamerOutOfOrderInsert(t *testing.T) {
 	for _, tc := range []struct {
 		clock uint64
 		id    string
-	}{	{30, "c"}, {10, "a"}, {20, "b1"}, {20, "b2"}, {25, "b3"}, {1, "z"}} {
+	}{{30, "c"}, {10, "a"}, {20, "b1"}, {20, "b2"}, {25, "b3"}, {1, "z"}} {
 		s.Record("docs", walEntryAt(tc.clock, tc.id))
 	}
 	resp := s.Pull("docs", 0, 100)
@@ -766,5 +766,138 @@ func TestFollowerPullTooOldPropagates(t *testing.T) {
 	}
 	if applier.entryCount() != 2 || caught.LastClock() != 4 {
 		t.Fatalf("boundary follower: applied=%d clock=%d, want 2/4", applier.entryCount(), caught.LastClock())
+	}
+}
+
+// Double Stop must be a no-op rather than closing stopCh twice (panic).
+func TestFollowerDoubleStopNoPanic(t *testing.T) {
+	s := NewStreamer()
+	s.Record("docs", walEntryAt(1, "v"))
+	follower, err := NewFollower(FollowerConfig{
+		Collection: "docs",
+		Applier:    &mockApplier{},
+		Puller:     &mockPuller{streamer: s},
+		Interval:   10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower.Start()
+	follower.Stop()
+	follower.Stop()
+}
+
+// Cancelling the context must wake a PullBlockingContext well before wait.
+func TestPullBlockingContextCancelWakesUp(t *testing.T) {
+	s := NewStreamer()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan PullResponse, 1)
+	go func() {
+		done <- s.PullBlockingContext(ctx, "docs", 0, 10, time.Hour)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	select {
+	case resp := <-done:
+		if len(resp.Entries) != 0 {
+			t.Fatalf("got %d entries after cancel, want 0", len(resp.Entries))
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("cancel took %v to wake, want prompt", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PullBlockingContext did not return after cancel")
+	}
+}
+
+// LatestClock is tracked per collection: writes to one collection must not
+// affect another, and unknown collections report 0.
+func TestStreamerLatestClockPerCollection(t *testing.T) {
+	s := NewStreamer()
+	s.Record("a", walEntryAt(7, "x"))
+	s.Record("b", walEntryAt(3, "y"))
+	s.Record("a", walEntryAt(9, "z"))
+	if got := s.LatestClock("a"); got != 9 {
+		t.Fatalf("LatestClock(a)=%d, want 9", got)
+	}
+	if got := s.LatestClock("b"); got != 3 {
+		t.Fatalf("LatestClock(b)=%d, want 3", got)
+	}
+	if got := s.LatestClock("missing"); got != 0 {
+		t.Fatalf("LatestClock(missing)=%d, want 0", got)
+	}
+}
+
+// A too-old pull surfaced through PullEntries must make the follower fall
+// back to CatchUp (snapshot) automatically in the stream path.
+type snapshotCountingPuller struct {
+	streamer  *Streamer
+	snap      SnapshotData
+	snapCalls int
+	mu        sync.Mutex
+}
+
+func (p *snapshotCountingPuller) PullEntries(req PullRequest) (PullResponse, error) {
+	return p.streamer.Pull(req.Collection, req.SinceClock, req.MaxEntries), nil
+}
+
+func (p *snapshotCountingPuller) PullSnapshot(req SnapshotRequest) (SnapshotResponse, error) {
+	p.mu.Lock()
+	p.snapCalls++
+	p.mu.Unlock()
+	return SnapshotResponse{Data: p.snap}, nil
+}
+
+func (p *snapshotCountingPuller) StreamEntries(ctx context.Context, req PullRequest, handle func(PullResponse) error) error {
+	resp := p.streamer.Pull(req.Collection, req.SinceClock, req.MaxEntries)
+	if err := handle(resp); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestFollowerPullTooOldAutoCatchUp(t *testing.T) {
+	s := NewStreamer()
+	s.SetMaxEntriesPerCollection(2)
+	for i := uint64(1); i <= 4; i++ {
+		s.Record("docs", walEntryAt(i, "v"))
+	}
+	puller := &snapshotCountingPuller{
+		streamer: s,
+		snap:     SnapshotData{Collection: "docs", MaxLamport: 4},
+	}
+	follower, err := NewFollower(FollowerConfig{
+		Collection: "docs",
+		LastClock:  0,
+		Applier:    &mockApplier{},
+		Puller:     puller,
+		Interval:   time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower.Start()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := follower.Stats()
+		if st.CatchUps >= 1 && follower.LastClock() == 4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("auto CatchUp did not happen: stats=%+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	follower.Stop()
+	st := follower.Stats()
+	if st.TooOld == 0 {
+		t.Fatalf("TooOld=0, want >=1")
+	}
+	puller.mu.Lock()
+	defer puller.mu.Unlock()
+	if puller.snapCalls < 1 {
+		t.Fatalf("snapshot calls=%d, want >=1", puller.snapCalls)
 	}
 }

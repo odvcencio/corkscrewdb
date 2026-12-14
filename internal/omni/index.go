@@ -154,28 +154,86 @@ func (m *Model) writeIndex(w io.Writer, docs iter.Seq2[string, error], hybrid bo
 	if _, err := checked.Write(m.indexHeader(hybrid)); err != nil {
 		return 0, err
 	}
-	row := make([]byte, m.width/2)
+	rowBytes := m.width / 2
+
+	// Rows are embedded in parallel batches but written strictly in input
+	// order, so the output is byte-identical to the sequential path. Each
+	// batch slot owns its own row buffer; the model is read-only here.
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	batchSize := 4 * workers
+	if batchSize < 8 {
+		batchSize = 8
+	}
+	texts := make([]string, 0, batchSize)
+	rows := make([][]byte, batchSize)
+	for i := range rows {
+		rows[i] = make([]byte, rowBytes)
+	}
 	var count int64
+
+	flush := func() error {
+		if len(texts) == 0 {
+			return nil
+		}
+		var wg sync.WaitGroup
+		// Reuse-mapped rows read from prior and are done serially to keep
+		// ReadAt access ordered and avoid concurrent use of prior.src.
+		sem := make(chan struct{}, workers)
+		for i, text := range texts {
+			ordinal := count + int64(i)
+			if _, ok := reuse[ordinal]; ok {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, text string) {
+				defer func() { <-sem; wg.Done() }()
+				if hybrid {
+					m.hybridRow(rows[i], text)
+				} else {
+					quantize4(rows[i], m.Embed(text))
+				}
+			}(i, text)
+		}
+		wg.Wait()
+		for i := range texts {
+			ordinal := count + int64(i)
+			if from, ok := reuse[ordinal]; ok {
+				if from < 0 || from >= prior.count {
+					return fmt.Errorf("invalid source row %d", from)
+				}
+				if _, err := prior.src.ReadAt(rows[i], indexHeaderSize+from*int64(rowBytes)); err != nil {
+					return err
+				}
+			}
+			if _, err := checked.Write(rows[i]); err != nil {
+				return err
+			}
+		}
+		count += int64(len(texts))
+		texts = texts[:0]
+		return nil
+	}
+
 	for text, err := range docs {
 		if err != nil {
+			if ferr := flush(); ferr != nil {
+				return count, ferr
+			}
 			return count, err
 		}
-		if from, ok := reuse[count]; ok {
-			if from < 0 || from >= prior.count {
-				return count, fmt.Errorf("invalid source row %d", from)
-			}
-			if _, err := prior.src.ReadAt(row, indexHeaderSize+from*int64(len(row))); err != nil {
+		texts = append(texts, text)
+		if len(texts) == batchSize {
+			if err := flush(); err != nil {
 				return count, err
 			}
-		} else if hybrid {
-			m.hybridRow(row, text)
-		} else {
-			quantize4(row, m.Embed(text))
 		}
-		if _, err := checked.Write(row); err != nil {
-			return count, err
-		}
-		count++
+	}
+	if err := flush(); err != nil {
+		return count, err
 	}
 	if _, err := dst.Write(sum.Sum(nil)); err != nil {
 		return count, err
@@ -240,6 +298,7 @@ func (h hits) Less(i, j int) bool { return rankHit(h[i], h[j]) > 0 }
 func (h hits) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *hits) Push(v any)        { *h = append(*h, v.(Hit)) }
 func (h *hits) Pop() any          { a := *h; *h = a[:len(a)-1]; return a[len(a)-1] }
+
 // shortHit embeds the hybrid term tags directly in the heap entry, avoiding
 // a per-shortlist-entry map.
 type shortHit struct {

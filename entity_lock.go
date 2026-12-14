@@ -3,6 +3,7 @@ package corkscrewdb
 import (
 	"bytes"
 	"container/heap"
+	"container/list"
 	"errors"
 	"fmt"
 	"path"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"lukechampine.com/blake3"
 )
 
 // DefaultEntityLockTTL is the default lease duration when TTL <= 0.
@@ -84,11 +86,63 @@ var entityLineBreak = []byte{'\n'}
 // of Tagger instances (a single Tagger is not goroutine-safe because it
 // reuses its matches buffer, so taggers are checked out exclusively).
 type cachedEntityParser struct {
-	pool          *gotreesitter.ParserPool
-	query         *gotreesitter.Query // compiled TagsQuery; nil if none/uncompilable
-	taggerPool    sync.Pool           // *gotreesitter.Tagger; only when tokenFactory != nil
-	tokenFactory  gotreesitter.TokenSourceFactory
-	entryName     string
+	pool         *gotreesitter.ParserPool
+	query        *gotreesitter.Query // compiled TagsQuery; nil if none/uncompilable
+	taggerPool   sync.Pool           // *gotreesitter.Tagger; only when tokenFactory != nil
+	tokenFactory gotreesitter.TokenSourceFactory
+	entryName    string
+}
+
+// astCacheMax bounds the content-hash AST extraction cache.
+const astCacheMax = 256
+
+type astCacheEntry struct {
+	key      [32]byte
+	entities []CodeEntity
+}
+
+var astCache = struct {
+	sync.Mutex
+	ll    *list.List
+	items map[[32]byte]*list.Element
+}{ll: list.New(), items: make(map[[32]byte]*list.Element)}
+
+func astCacheKey(filePath string, src []byte) [32]byte {
+	h := blake3.New(32, nil)
+	h.Write([]byte(filePath))
+	h.Write([]byte{0})
+	h.Write(src)
+	var k [32]byte
+	h.Sum(k[:0])
+	return k
+}
+
+func astCacheGet(k [32]byte) ([]CodeEntity, bool) {
+	astCache.Lock()
+	defer astCache.Unlock()
+	el, ok := astCache.items[k]
+	if !ok {
+		return nil, false
+	}
+	astCache.ll.MoveToFront(el)
+	return el.Value.(*astCacheEntry).entities, true
+}
+
+func astCachePut(k [32]byte, ents []CodeEntity) {
+	astCache.Lock()
+	defer astCache.Unlock()
+	if el, ok := astCache.items[k]; ok {
+		astCache.ll.MoveToFront(el)
+		el.Value.(*astCacheEntry).entities = ents
+		return
+	}
+	el := astCache.ll.PushFront(&astCacheEntry{key: k, entities: ents})
+	astCache.items[k] = el
+	for astCache.ll.Len() > astCacheMax {
+		back := astCache.ll.Back()
+		astCache.ll.Remove(back)
+		delete(astCache.items, back.Value.(*astCacheEntry).key)
+	}
 }
 
 var entityParsers sync.Map // map[string]*cachedEntityParser, keyed by entry.Name
@@ -170,6 +224,35 @@ func extractCodeEntities(filePath string, src []byte, includeSource bool) ([]Cod
 	if entry == nil {
 		return nil, nil
 	}
+	key := astCacheKey(cleanPath, src)
+	if cached, ok := astCacheGet(key); ok {
+		return cloneEntities(cached, includeSource), nil
+	}
+	ents, err := extractCodeEntitiesUncached(cleanPath, entry, src, includeSource)
+	if err != nil {
+		return nil, err
+	}
+	astCachePut(key, cloneEntities(ents, true))
+	return cloneEntities(ents, includeSource), nil
+}
+
+// cloneEntities returns a copy so cached slices are never shared with callers.
+// When includeSource is false the Source field is blanked.
+func cloneEntities(in []CodeEntity, includeSource bool) []CodeEntity {
+	if in == nil {
+		return nil
+	}
+	out := make([]CodeEntity, len(in))
+	copy(out, in)
+	if !includeSource {
+		for i := range out {
+			out[i].Source = ""
+		}
+	}
+	return out
+}
+
+func extractCodeEntitiesUncached(cleanPath string, entry *grammars.LangEntry, src []byte, includeSource bool) ([]CodeEntity, error) {
 	cp := cachedParserFor(entry, cleanPath)
 	var tree *gotreesitter.Tree
 	var err error
@@ -397,16 +480,19 @@ type EntityLockRequest struct {
 
 // EntityLease represents an active exclusive lease on a code entity or file.
 type EntityLease struct {
-	LeaseID    string    `json:"lease_id"`
-	FilePath   string    `json:"file_path"`
-	Entity     string    `json:"entity"`
-	Kind       string    `json:"kind,omitempty"`
-	Language   string    `json:"language,omitempty"`
-	StartByte  uint32    `json:"start_byte,omitempty"`
-	EndByte    uint32    `json:"end_byte,omitempty"`
-	StartLine  uint32    `json:"start_line,omitempty"`
-	EndLine    uint32    `json:"end_line,omitempty"`
-	Owner      string    `json:"owner"`
+	LeaseID   string `json:"lease_id"`
+	FilePath  string `json:"file_path"`
+	Entity    string `json:"entity"`
+	Kind      string `json:"kind,omitempty"`
+	Language  string `json:"language,omitempty"`
+	StartByte uint32 `json:"start_byte,omitempty"`
+	EndByte   uint32 `json:"end_byte,omitempty"`
+	StartLine uint32 `json:"start_line,omitempty"`
+	EndLine   uint32 `json:"end_line,omitempty"`
+	Owner     string `json:"owner"`
+	// FenceToken is a monotonic, manager-wide fencing token assigned at
+	// acquisition. Later grants always carry a strictly larger token.
+	FenceToken uint64    `json:"fence_token"`
 	AcquiredAt time.Time `json:"acquired_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
@@ -440,6 +526,7 @@ type EntityLockManager struct {
 	byOwnerPos map[string]int         // leaseID -> index in byOwner[owner]
 	expiry     leaseExpiryHeap        // min-heap by ExpiresAt (+ leaseID->index)
 	seq        uint64
+	fence      uint64 // last issued FenceToken; guarded by mu
 	lastSweep  time.Time
 	nowFn      func() time.Time
 }
@@ -674,7 +761,9 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 		return "*", "file", "", 0, uint32(len(req.Source)), 1, sourceLineCount(req.Source), nil
 	}
 
+	hasGrammar := false
 	if len(req.Source) > 0 {
+		hasGrammar = grammars.DetectLanguage(cleanPath) != nil
 		entities, parseErr := extractCodeEntities(cleanPath, req.Source, false)
 		if parseErr != nil {
 			return "", "", "", 0, 0, 0, 0, fmt.Errorf("corkscrewdb: parse %s for entity lock: %w", cleanPath, parseErr)
@@ -700,7 +789,6 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 			return "span:" + strconv.Itoa(int(startByte)) + "-" + strconv.Itoa(int(endByte)), "span", "", startByte, endByte,
 				lineAtByte(req.Source, startByte), lineAtByte(req.Source, endOff), nil
 		}
-		hasGrammar := grammars.DetectLanguage(cleanPath) != nil
 		if entity != "" && entity != "*" && (len(entities) > 0 || hasGrammar) {
 			if matched, ok, matchErr := matchCodeEntity(entities, entity); matchErr != nil {
 				return "", "", "", 0, 0, 0, 0, matchErr
@@ -883,8 +971,10 @@ func (m *EntityLockManager) Acquire(req EntityLockRequest) (EntityLease, error) 
 
 	m.seq++
 	leaseID := "elock-" + strconv.FormatUint(uint64(now.UnixNano()), 36) + "-" + strconv.FormatUint(m.seq, 36)
+	m.fence++
 	lease := EntityLease{
 		LeaseID:    leaseID,
+		FenceToken: m.fence,
 		FilePath:   cleanPath,
 		Entity:     entityKey,
 		Kind:       kind,
@@ -1010,7 +1100,6 @@ func (m *EntityLockManager) List(filePath string) []EntityLease {
 	cleanPath := normalizeEntityFilePath(filePath)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureInitLocked()
 
 	now := m.now()
@@ -1029,6 +1118,8 @@ func (m *EntityLockManager) List(filePath string) []EntityLease {
 			out = append(out, lease)
 		}
 	}
+	m.mu.Unlock()
+	// Sort outside the lock: the snapshot is already copied by value.
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].FilePath != out[j].FilePath {
 			return out[i].FilePath < out[j].FilePath

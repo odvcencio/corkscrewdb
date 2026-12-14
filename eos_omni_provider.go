@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -125,6 +126,78 @@ func newEmbeddedOmniProvider(id string, assets fs.FS, path, expectedSHA256 strin
 	}, nil
 }
 
+// maxOmniFileBytes bounds how much of an .omni artifact is read into memory.
+const maxOmniFileBytes = 64 << 20
+
+// omniFileCacheEntry caches a decoded model keyed by absolute path and the
+// file's size and mtime. The model is immutable after Decode, so sharing it
+// across providers is safe and the output is unchanged.
+type omniFileCacheEntry struct {
+	size   int64
+	mtime  int64
+	model  *omni.Model
+	sumHex string
+}
+
+var (
+	omniFileCacheMu sync.Mutex
+	omniFileCache   = map[string]omniFileCacheEntry{}
+)
+
+// loadOmniFileCached reads and decodes an .omni file, enforcing the 64 MiB
+// limit and reusing a previously decoded model when the path, size and mtime
+// are unchanged.
+func loadOmniFileCached(path string) (*omni.Model, string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("corkscrewdb: Omni artifact %q is not a regular file", path)
+	}
+	if fi.Size() > maxOmniFileBytes {
+		return nil, "", fmt.Errorf("corkscrewdb: Omni artifact %q is %d bytes, exceeds limit of %d", path, fi.Size(), maxOmniFileBytes)
+	}
+	mtime := fi.ModTime().UnixNano()
+
+	omniFileCacheMu.Lock()
+	if e, ok := omniFileCache[abs]; ok && e.size == fi.Size() && e.mtime == mtime {
+		omniFileCacheMu.Unlock()
+		return e.model, e.sumHex, nil
+	}
+	omniFileCacheMu.Unlock()
+
+	// Read at most the limit plus one byte so a file that grows after Stat
+	// is still rejected.
+	data, err := io.ReadAll(io.LimitReader(f, maxOmniFileBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxOmniFileBytes {
+		return nil, "", fmt.Errorf("corkscrewdb: Omni artifact %q exceeds limit of %d bytes", path, maxOmniFileBytes)
+	}
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
+	model, err := omni.Decode(data)
+	if err != nil {
+		return nil, "", fmt.Errorf("corkscrewdb: decode Omni model %q: %w", path, err)
+	}
+
+	omniFileCacheMu.Lock()
+	omniFileCache[abs] = omniFileCacheEntry{size: fi.Size(), mtime: mtime, model: model, sumHex: sumHex}
+	omniFileCacheMu.Unlock()
+	return model, sumHex, nil
+}
+
 // OpenEosOmniProvider opens a pure-Go Omni embedder (.omni) from disk. It
 // supports Matryoshka truncation via WithOutputDim (with re-normalization)
 // and WithEosProviderID. Decoder query instructions are not supported.
@@ -139,15 +212,9 @@ func OpenEosOmniProvider(path string, opts ...EosEmbedderOption) (EmbeddingProvi
 	if cfg.outputDim < 0 {
 		return nil, fmt.Errorf("corkscrewdb: output dim must be >= 0, got %d", cfg.outputDim)
 	}
-	data, err := os.ReadFile(path)
+	model, sumHex, err := loadOmniFileCached(path)
 	if err != nil {
 		return nil, err
-	}
-	sum := sha256.Sum256(data)
-	sumHex := hex.EncodeToString(sum[:])
-	model, err := omni.Decode(data)
-	if err != nil {
-		return nil, fmt.Errorf("corkscrewdb: decode Omni model %q: %w", path, err)
 	}
 	if model == nil || model.Dim() <= 0 {
 		return nil, fmt.Errorf("corkscrewdb: Omni model %q returned invalid dimension", path)

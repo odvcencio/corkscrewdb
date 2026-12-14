@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"m31labs.dev/turboquant"
 )
@@ -39,15 +40,65 @@ func saveIndexFile(path string, idx *index, maxLamport uint64, rawStore, sparse 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	payload, err := marshalIndexFile(idx, maxLamport, rawStore, sparse)
+	return writeAtomicStream(path, func(w *bufio.Writer) (uint32, error) {
+		return streamIndexFile(w, idx, maxLamport, rawStore, sparse)
+	})
+}
+
+// indexWritePool recycles 256 KiB bufio.Writers across saves.
+var indexWritePool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, indexIOBufSize) },
+}
+
+// writeAtomicStream writes via os.CreateTemp in path's directory, streams the
+// body through a pooled bufio.Writer, appends the CRC32 trailer, and renames
+// the temp file into place. The body func returns the running CRC.
+func writeAtomicStream(path string, body func(w *bufio.Writer) (uint32, error)) (err error) {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+	tmpName := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	bw := indexWritePool.Get().(*bufio.Writer)
+	bw.Reset(f)
+	defer func() {
+		bw.Reset(io.Discard)
+		indexWritePool.Put(bw)
+	}()
+	crc, err := body(bw)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc)
+	if _, err := f.Write(trailer[:]); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // indexWriter streams little-endian primitives through a buffered writer while
@@ -92,12 +143,30 @@ func (s *indexWriter) bytesField(raw []byte) {
 	s.raw(raw)
 }
 
+// marshalIndexFile renders the full .tqi payload (body + CRC32 trailer) into
+// memory. It shares the streaming encoder; file saves use writeAtomicStream.
 func marshalIndexFile(idx *index, maxLamport uint64, rawStore, sparse bool) ([]byte, error) {
+	var out bytes.Buffer
+	bw := bufio.NewWriterSize(&out, indexIOBufSize)
+	crc, err := streamIndexFile(bw, idx, maxLamport, rawStore, sparse)
+	if err != nil {
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, err
+	}
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc)
+	out.Write(trailer[:])
+	return out.Bytes(), nil
+}
+
+// streamIndexFile writes the .tqi body into w, folding every byte into a
+// running CRC32 (the trailer is appended by the caller). Returns the CRC.
+func streamIndexFile(bw *bufio.Writer, idx *index, maxLamport uint64, rawStore, sparse bool) (uint32, error) {
 	entries := idx.snapshotEntries()
 
-	var out bytes.Buffer
-	w := &indexWriter{w: bufio.NewWriterSize(&out, indexIOBufSize)}
-
+	w := &indexWriter{w: bw}
 	w.u32(indexMagic)
 	w.u8(indexVersion)
 	w.u32(uint32(idx.Dim()))
@@ -114,6 +183,7 @@ func marshalIndexFile(idx *index, maxLamport uint64, rawStore, sparse bool) ([]b
 	w.u8(rawStoreByte)
 	w.u8(sparseByte)
 	w.u32(uint32(len(entries)))
+	var metaBuf bytes.Buffer
 	for i := range entries {
 		entry := &entries[i]
 		w.bytesField([]byte(entry.id))
@@ -122,24 +192,24 @@ func marshalIndexFile(idx *index, maxLamport uint64, rawStore, sparse bool) ([]b
 		w.u32(math.Float32bits(entry.qv.ResNorm))
 		w.u32(math.Float32bits(entry.qv.Norm))
 		w.bytesField([]byte(entry.text))
-		metaJSON, err := json.Marshal(entry.metadata)
-		if err != nil {
-			return nil, err
+		// Skip empty metadata: nil/empty maps encode as an empty field and
+		// decode back to nil, so the zero-length payload is the canonical form.
+		if len(entry.metadata) == 0 {
+			w.u32(0)
+		} else {
+			metaBuf.Reset()
+			if err := json.NewEncoder(&metaBuf).Encode(entry.metadata); err != nil {
+				return 0, err
+			}
+			raw := bytes.TrimRight(metaBuf.Bytes(), "\n")
+			w.bytesField(raw)
 		}
-		w.bytesField(metaJSON)
 		w.u64(entry.version)
 	}
 	if w.err != nil {
-		return nil, w.err
+		return 0, w.err
 	}
-	if err := w.w.Flush(); err != nil {
-		return nil, err
-	}
-	// CRC32 trailer: appended directly, not folded into its own checksum.
-	var trailer [4]byte
-	binary.LittleEndian.PutUint32(trailer[:], w.crc)
-	out.Write(trailer[:])
-	return out.Bytes(), nil
+	return w.crc, nil
 }
 
 // indexReader streams little-endian primitives from a buffered reader, folding

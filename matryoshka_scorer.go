@@ -33,6 +33,49 @@ func DefaultMatryoshkaSpec(dim int) (turboquant.MatryoshkaSpec, bool) {
 	}
 }
 
+// matTileBlocks is the number of FastScan blocks scored per worker tile. With
+// FastScanBlockSize=32 the stack tile is 8*32*4 = 1 KiB, staying L1-resident.
+const matTileBlocks = 8
+
+// fastHitPush inserts (index, score) into a bounded min-heap of FastScanHit
+// (worst kept on the root). h must have been pre-sized with cap >= k.
+func fastHitPush(h []turboquant.FastScanHit, k int, index int, score float32) []turboquant.FastScanHit {
+	if len(h) < k {
+		h = append(h, turboquant.FastScanHit{Index: index, Score: score})
+		i := len(h) - 1
+		for i > 0 {
+			p := (i - 1) / 2
+			if h[p].Score <= h[i].Score {
+				break
+			}
+			h[p], h[i] = h[i], h[p]
+			i = p
+		}
+		return h
+	}
+	if k <= 0 || score <= h[0].Score {
+		return h
+	}
+	h[0] = turboquant.FastScanHit{Index: index, Score: score}
+	i := 0
+	for {
+		l, r := 2*i+1, 2*i+2
+		smallest := i
+		if l < len(h) && h[l].Score < h[smallest].Score {
+			smallest = l
+		}
+		if r < len(h) && h[r].Score < h[smallest].Score {
+			smallest = r
+		}
+		if smallest == i {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+	return h
+}
+
 // matryoshkaIndex maintains an incremental band-major MatryoshkaCorpus
 // (B0 -> B1..Bm) backed by compact MatryoshkaIPQuantized codes (never retaining
 // raw float32 vectors in RAM).
@@ -422,12 +465,15 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 
 	var hits []turboquant.FastScanHit
 	// Parallel Stage-1 B0 via BandFastScan(0).ScoreRangeTo across workers.
+	// Each worker scores fixed-size L1 tiles (matTileBlocks blocks) into a
+	// stack array and feeds a pre-sized FastScanHit min-heap directly; there is
+	// no O(n) score buffer and no ScoredHit->FastScanHit copy.
 	if fs := corpus.BandFastScan(0); fs != nil && len(mpq.BandFast) > 0 && fs.Len() == corpus.Len() {
 		n := corpus.Len()
-		scores := make([]float32, n)
 		fq := mpq.BandFast[0]
 		numBlocks := fs.NumBlocks()
 		workers := runtime.GOMAXPROCS(0)
+		var cands []turboquant.FastScanHit
 		if numBlocks >= 16 && workers > 1 {
 			if workers > numBlocks/4 {
 				workers = numBlocks / 4
@@ -436,6 +482,7 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 				}
 			}
 			blocksPerWorker := (numBlocks + workers - 1) / workers
+			heaps := make([][]turboquant.FastScanHit, workers)
 			var wg sync.WaitGroup
 			for w := 0; w < workers; w++ {
 				sb := w * blocksPerWorker
@@ -447,30 +494,74 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 					eb = numBlocks
 				}
 				wg.Add(1)
-				go func(startB, endB int) {
+				go func(wi, startB, endB int) {
 					defer wg.Done()
-					startIdx := startB * turboquant.FastScanBlockSize
-					endIdx := endB * turboquant.FastScanBlockSize
-					if endIdx > n {
-						endIdx = n
+					var tile [matTileBlocks * turboquant.FastScanBlockSize]float32
+					h := make([]turboquant.FastScanHit, 0, stage1K)
+					for tb := startB; tb < endB; tb += matTileBlocks {
+						te := tb + matTileBlocks
+						if te > endB {
+							te = endB
+						}
+						startIdx := tb * turboquant.FastScanBlockSize
+						endIdx := te * turboquant.FastScanBlockSize
+						if endIdx > n {
+							endIdx = n
+						}
+						chunk := tile[:endIdx-startIdx]
+						fs.ScoreRangeTo(chunk, fq, tb, te)
+						for off, sc := range chunk {
+							row := startIdx + off
+							if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
+								continue
+							}
+							if len(h) == stage1K && sc <= h[0].Score {
+								continue
+							}
+							h = fastHitPush(h, stage1K, row, sc)
+						}
 					}
-					fs.ScoreRangeTo(scores[startIdx:endIdx], fq, startB, endB)
-				}(sb, eb)
+					heaps[wi] = h
+				}(w, sb, eb)
 			}
 			wg.Wait()
-		} else if numBlocks > 0 {
-			fs.ScoreRangeTo(scores, fq, 0, numBlocks)
-		}
-		heap := &scoredHitHeap{}
-		for row := 0; row < n; row++ {
-			if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
-				continue
+			merged := make([]turboquant.FastScanHit, 0, stage1K)
+			for _, h := range heaps {
+				for _, c := range h {
+					if len(merged) == stage1K && c.Score <= merged[0].Score {
+						continue
+					}
+					merged = fastHitPush(merged, stage1K, c.Index, c.Score)
+				}
 			}
-			pushHit(heap, stage1K, row, scores[row])
-		}
-		cands := make([]turboquant.FastScanHit, heap.Len())
-		for i, hh := range *heap {
-			cands[i] = turboquant.FastScanHit{Index: hh.Index, Score: hh.Score}
+			cands = merged
+		} else if numBlocks > 0 {
+			var tile [matTileBlocks * turboquant.FastScanBlockSize]float32
+			h := make([]turboquant.FastScanHit, 0, stage1K)
+			for tb := 0; tb < numBlocks; tb += matTileBlocks {
+				te := tb + matTileBlocks
+				if te > numBlocks {
+					te = numBlocks
+				}
+				startIdx := tb * turboquant.FastScanBlockSize
+				endIdx := te * turboquant.FastScanBlockSize
+				if endIdx > n {
+					endIdx = n
+				}
+				chunk := tile[:endIdx-startIdx]
+				fs.ScoreRangeTo(chunk, fq, tb, te)
+				for off, sc := range chunk {
+					row := startIdx + off
+					if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
+						continue
+					}
+					if len(h) == stage1K && sc <= h[0].Score {
+						continue
+					}
+					h = fastHitPush(h, stage1K, row, sc)
+				}
+			}
+			cands = h
 		}
 		if numBands == 1 {
 			hits = cands

@@ -428,7 +428,7 @@ func deriveOpenEmbedderProviderID(artifactPath string, id eosruntime.EmbedderIde
 // followed immediately by SectionCount 64-byte directory entries, each
 // beginning with its 4-byte section tag.
 var (
-	mllFileHeaderSize = int(reflect.TypeOf(mll.FileHeader{}).Size())
+	mllFileHeaderSize     = int(reflect.TypeOf(mll.FileHeader{}).Size())
 	mllSectionCountOffset = func() int {
 		if f, ok := reflect.TypeOf(mll.FileHeader{}).FieldByName("SectionCount"); ok {
 			return int(f.Offset)
@@ -775,7 +775,6 @@ type eosProvider struct {
 	tokenizerSHA string // hex-encoded SHA256 of the tokenizer .mll; empty for custom-loaded providers
 
 	mu      sync.Mutex
-	closeMu sync.Mutex
 	tempDir string
 	closed  bool
 }
@@ -1022,6 +1021,9 @@ func (p *eosProvider) Encode(text string) ([]float32, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil, fmt.Errorf("corkscrewdb: Eos provider is closed")
+	}
 	result, err := p.model.Embed(context.Background(), tokens)
 	if err != nil {
 		return nil, err
@@ -1053,6 +1055,9 @@ func (p *eosProvider) EncodeBatch(texts []string) ([][]float32, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil, fmt.Errorf("corkscrewdb: Eos provider is closed")
+	}
 	result, err := p.model.EmbedBatch(context.Background(), batches)
 	if err != nil {
 		return nil, err
@@ -1078,8 +1083,10 @@ func (p *eosProvider) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.closeMu.Lock()
-	defer p.closeMu.Unlock()
+	// Hold p.mu so Close cannot remove tempDir while Encode/EncodeBatch is
+	// running the model; they check p.closed under the same lock.
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
 		return nil
 	}

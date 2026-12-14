@@ -348,7 +348,9 @@ func (h *hnswIndex) insertNode(nodeIdx int, queryVec []float32) {
 		return
 	}
 
-	pq := h.flat.quantizer.PrepareQuery(queryVec)
+	pqPtr := h.flat.prepareQueryPooled(queryVec)
+	defer h.flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 
 	// Greedy traverse from top level down to nodeLevel+1.
 	current := h.entryNode
@@ -398,7 +400,16 @@ func (h *hnswIndex) greedyClosest(start int, pq turboquant.PreparedQuery, level 
 	}
 	h.flat.mu.RLock()
 	defer h.flat.mu.RUnlock()
+	return h.greedyClosestLocked(start, pq, level)
+}
 
+// greedyClosestLocked is greedyClosest for callers that ALREADY hold
+// h.flat.mu.RLock(). It must not acquire the lock itself: a reentrant RLock can
+// deadlock against a pending writer.
+func (h *hnswIndex) greedyClosestLocked(start int, pq turboquant.PreparedQuery, level int) int {
+	if level >= len(h.layers) || start >= len(h.layers[level]) {
+		return start
+	}
 	current := start
 	if current >= len(h.flat.entries) {
 		return start
@@ -635,13 +646,21 @@ func (h *hnswIndex) selectNeighborsHeuristic(candidates []hnswCandidate, m int) 
 
 	type kept struct {
 		idx int32
-		pq  turboquant.PreparedQuery
+		pq  *turboquant.PreparedQuery
 	}
 	keptList := make([]kept, 0, m)
 	discarded := make([]int32, 0, len(candidates))
-	prepFor := func(idx int32) turboquant.PreparedQuery {
+	var pqs []*turboquant.PreparedQuery
+	defer func() {
+		for _, p := range pqs {
+			h.flat.releasePreparedQuery(p)
+		}
+	}()
+	prepFor := func(idx int32) *turboquant.PreparedQuery {
 		approx := h.flat.quantizer.Dequantize(h.flat.entries[int(idx)].qv)
-		return h.flat.quantizer.PrepareQuery(approx)
+		p := h.flat.prepareQueryPooled(approx)
+		pqs = append(pqs, p)
+		return p
 	}
 	for _, c := range candidates {
 		if len(keptList) >= m {
@@ -654,14 +673,14 @@ func (h *hnswIndex) selectNeighborsHeuristic(candidates []hnswCandidate, m int) 
 		keep := true
 		for _, r := range keptList {
 			// sim(c, r): score c's codes against r's prepared query.
-			simCR := h.flat.quantizer.InnerProductPrepared(h.flat.entries[int(c.idx)].qv, r.pq)
+			simCR := h.flat.quantizer.InnerProductPrepared(h.flat.entries[int(c.idx)].qv, *r.pq)
 			if simCR > c.score { // r is closer to c than q is to c → c is redundant
 				keep = false
 				break
 			}
 		}
 		if keep {
-			var pq turboquant.PreparedQuery
+			var pq *turboquant.PreparedQuery
 			if len(keptList)+1 < m {
 				pq = prepFor(c.idx)
 			}
@@ -705,7 +724,9 @@ func (h *hnswIndex) pruneNeighborsHeuristic(nodeIdx int, neighbors []int32, maxN
 		return neighbors
 	}
 	approx := h.flat.quantizer.Dequantize(h.flat.entries[nodeIdx].qv)
-	pqNode := h.flat.quantizer.PrepareQuery(approx)
+	pqNodePtr := h.flat.prepareQueryPooled(approx)
+	defer h.flat.releasePreparedQuery(pqNodePtr)
+	pqNode := *pqNodePtr
 	// Score each neighbor vs nodeIdx, sort descending (closest first).
 	cands := make([]hnswCandidate, 0, len(neighbors))
 	for _, ni := range neighbors {
@@ -726,31 +747,50 @@ func (h *hnswIndex) pruneNeighborsHeuristic(nodeIdx int, neighbors []int32, maxN
 	}
 	type kept struct {
 		idx int32
-		pq  turboquant.PreparedQuery
+		pq  *turboquant.PreparedQuery
 	}
 	keptList := make([]kept, 0, maxN)
-	prepFor := func(idx int32) turboquant.PreparedQuery {
+	var pqs []*turboquant.PreparedQuery
+	defer func() {
+		for _, p := range pqs {
+			h.flat.releasePreparedQuery(p)
+		}
+	}()
+	// prepFor is only invoked when the kept entry may still be compared against,
+	// i.e. not for the last slot we can fill (no later candidate will read it).
+	prepFor := func(idx int32) *turboquant.PreparedQuery {
 		a := h.flat.quantizer.Dequantize(h.flat.entries[int(idx)].qv)
-		return h.flat.quantizer.PrepareQuery(a)
+		p := h.flat.prepareQueryPooled(a)
+		pqs = append(pqs, p)
+		return p
 	}
 	for _, c := range cands {
 		if len(keptList) >= maxN {
 			break
 		}
+		last := len(keptList)+1 >= maxN
 		if isHub(c.idx) { // hub edges exempt from RNG domination
-			keptList = append(keptList, kept{idx: c.idx, pq: prepFor(c.idx)})
+			var pq *turboquant.PreparedQuery
+			if !last {
+				pq = prepFor(c.idx)
+			}
+			keptList = append(keptList, kept{idx: c.idx, pq: pq})
 			continue
 		}
 		keep := true
 		for _, r := range keptList {
-			simCR := h.flat.quantizer.InnerProductPrepared(h.flat.entries[int(c.idx)].qv, r.pq)
+			simCR := h.flat.quantizer.InnerProductPrepared(h.flat.entries[int(c.idx)].qv, *r.pq)
 			if simCR > c.score {
 				keep = false
 				break
 			}
 		}
 		if keep {
-			keptList = append(keptList, kept{idx: c.idx, pq: prepFor(c.idx)})
+			var pq *turboquant.PreparedQuery
+			if !last {
+				pq = prepFor(c.idx)
+			}
+			keptList = append(keptList, kept{idx: c.idx, pq: pq})
 		}
 	}
 	out := make([]int32, len(keptList))
@@ -988,22 +1028,23 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 		}
 	}
 	for level := h.maxLevel; level >= 1; level-- {
-		current = h.greedyClosest(current, pq, level)
+		current = h.greedyClosestLocked(current, pq, level)
 	}
 
 	ef := h.searchEf(k, len(filters) > 0)
 	raw := h.beamSearchLocked(current, pq, ef, 0, filterBits)
 
 	resultHeap := make([]SearchResult, 0, k)
+	slots := make([]int32, 0, k) // flat slot per admitted result (no idIndex re-lookup)
 	for _, c := range raw {
 		idx := int(c.idx)
 		entry := &h.flat.entries[idx]
 		if filterBits == nil && !matchesFilters(entry.metadata, filters) {
 			continue
 		}
-		r := SearchResult{ID: entry.id, Score: c.score, Version: entry.version}
 		if len(resultHeap) < k {
-			resultHeap = append(resultHeap, r)
+			resultHeap = append(resultHeap, SearchResult{ID: entry.id, Score: c.score, Version: entry.version})
+			slots = append(slots, c.idx)
 		}
 	}
 
@@ -1014,11 +1055,8 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 	}
 
 	cands := make([]candidate, 0, len(resultHeap))
-	for _, r := range resultHeap {
-		pos, ok := h.flat.idIndex[r.ID]
-		if !ok {
-			continue
-		}
+	for i, r := range resultHeap {
+		pos := int(slots[i])
 		entry := &h.flat.entries[pos]
 		cands = append(cands, candidate{
 			id:             entry.id,
@@ -1030,6 +1068,84 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 		})
 	}
 	return cands, query
+}
+
+// searchWithOpts is Search with a per-call beam width override and an optional
+// score floor. The graph is always traversed with full neighbor expansion for
+// connectivity; only results with score >= minScore are admitted when
+// hasMinScore is true. efOverride <= 0 uses the configured EfSearch (filtered
+// searches still get the usual 4x widening).
+func (h *hnswIndex) searchWithOpts(query []float32, k int, filters []FilterOption, efOverride int, minScore float32, hasMinScore bool) []SearchResult {
+	if k <= 0 {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	n := len(h.idToNode)
+	if n == 0 || h.entryNode < 0 {
+		return nil
+	}
+
+	pqPtr := h.flat.prepareQueryPooled(query)
+	defer h.flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
+
+	h.flat.mu.RLock()
+	defer h.flat.mu.RUnlock()
+
+	admitScore := func(s float32) bool { return !hasMinScore || s >= minScore }
+
+	var filterBits *roaringBitset
+	if len(filters) > 0 && h.flat.metaIdx != nil {
+		filterBits, _ = h.flat.metaIdx.Match(filters)
+		if filterBits.Count() == 0 {
+			return nil
+		}
+	}
+
+	current := h.entryNode
+	if h.isTombstoned(current) {
+		current = h.pickLiveEntry()
+		if current < 0 {
+			return nil
+		}
+	}
+	for level := h.maxLevel; level >= 1; level-- {
+		current = h.greedyClosestLocked(current, pq, level)
+	}
+
+	ef := h.searchEf(k, len(filters) > 0)
+	if efOverride > 0 {
+		ef = efOverride
+		if ef < k {
+			ef = k
+		}
+	}
+	raw := h.beamSearchLocked(current, pq, ef, 0, filterBits)
+
+	out := make([]SearchResult, 0, k)
+	for _, c := range raw {
+		if len(out) >= k {
+			break
+		}
+		if !admitScore(c.score) {
+			continue
+		}
+		entry := &h.flat.entries[int(c.idx)]
+		if filterBits == nil && !matchesFilters(entry.metadata, filters) {
+			continue
+		}
+		out = append(out, SearchResult{
+			ID:       entry.id,
+			Score:    c.score,
+			Text:     entry.text,
+			Metadata: cloneMetadata(entry.metadata),
+			Version:  entry.version,
+		})
+	}
+	sortSearchResults(out)
+	return out
 }
 
 // searchEf returns the beam width for a query.
@@ -1139,7 +1255,7 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 		}
 	}
 	for level := h.maxLevel; level >= 1; level-- {
-		current = h.greedyClosest(current, pq, level)
+		current = h.greedyClosestLocked(current, pq, level)
 	}
 
 	ef := h.searchEf(k, len(filters) > 0)

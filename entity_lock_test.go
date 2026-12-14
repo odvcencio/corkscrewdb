@@ -200,3 +200,58 @@ func TestPutCodeFileAndHybridSearch(t *testing.T) {
 		t.Fatalf("expected top hit for ParseHTTPRequest, got %+v", hits)
 	}
 }
+
+func TestEntityLockFenceTokenMonotonic(t *testing.T) {
+	mgr := NewEntityLockManager()
+	var last uint64
+	for i, name := range []string{"HandleHealth", "ParseHTTPRequest", "*"} {
+		file := "pkg/fence.go"
+		if name == "*" {
+			file = "pkg/fence_whole.go"
+		}
+		lease, err := mgr.Acquire(EntityLockRequest{
+			FilePath: file,
+			Entity:   name,
+			Source:   []byte(sampleGoLockSource),
+			Owner:    "agent-" + string(rune('a'+i)),
+			TTL:      time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("Acquire(%s): %v", name, err)
+		}
+		if lease.FenceToken <= last {
+			t.Fatalf("FenceToken not monotonic: %d after %d", lease.FenceToken, last)
+		}
+		last = lease.FenceToken
+	}
+}
+
+func TestExtractCodeEntitiesASTCacheHit(t *testing.T) {
+	src := []byte(sampleGoLockSource)
+	first, err := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := astCacheKey("pkg/cache_hit.go", src)
+	if _, ok := astCacheGet(key); !ok {
+		t.Fatal("expected AST cache entry after first extraction")
+	}
+	second, err := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) == 0 || len(first) != len(second) {
+		t.Fatalf("cache hit mismatch: %d vs %d entities", len(first), len(second))
+	}
+	for i := range first {
+		if first[i] != second[i] {
+			t.Fatalf("entity %d differs on cache hit: %+v vs %+v", i, first[i], second[i])
+		}
+	}
+	// Mutating a returned slice must not corrupt the cache.
+	second[0].Name = "mutated"
+	third, _ := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if third[0].Name == "mutated" {
+		t.Fatal("cache returned shared slice to caller")
+	}
+}

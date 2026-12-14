@@ -79,7 +79,9 @@ func TokenizeCodeAware(text string) []string {
 // reports ok=false as soon as it sees a non-ASCII byte so the caller can
 // fall back to the rune path (discarding any partial output).
 func tokenizeCodeAwareASCII(text string) ([]string, bool) {
-	var out []string
+	// Pre-size: identifier tokens average well under 1 per 4 bytes, and each
+	// identifier may emit several sub-tokens; len/4 avoids most regrowth.
+	out := make([]string, 0, len(text)/4+1)
 	n := len(text)
 	i := 0
 	for i < n {
@@ -119,7 +121,16 @@ func isDigitByte(b byte) bool { return '0' <= b && b <= '9' }
 func lowerASCII(s string) string {
 	for i := 0; i < len(s); i++ {
 		if isUpperByte(s[i]) {
-			b := []byte(s)
+			// Stack scratch for identifiers up to 64 bytes; only the final
+			// string conversion allocates.
+			var buf [64]byte
+			var b []byte
+			if len(s) <= len(buf) {
+				b = buf[:len(s)]
+			} else {
+				b = make([]byte, len(s))
+			}
+			copy(b, s)
 			for j, c := range b {
 				if isUpperByte(c) {
 					b[j] = c + ('a' - 'A')
@@ -141,7 +152,9 @@ func emitIdentTokensASCII(run string, out *[]string) {
 	if len(run) == 0 {
 		return
 	}
-	var parts []string
+	// Stack-backed parts buffer for the common (<= 8 sub-token) case.
+	var partsBuf [8]string
+	parts := partsBuf[:0]
 	segStart := 0
 	for i := 0; i <= len(run); i++ {
 		if i == len(run) || run[i] == '_' {
@@ -290,10 +303,10 @@ type bm25Scratch struct {
 
 // bm25Index is a concurrency-safe per-collection BM25F inverted index.
 type bm25Index struct {
-	mu          sync.RWMutex
-	keyToDoc    map[string]uint32
-	docs        []bm25Doc
-	postings    map[string][]bm25Posting
+	mu       sync.RWMutex
+	keyToDoc map[string]uint32
+	docs     []bm25Doc
+	postings map[string][]bm25Posting
 	// termDF is the live document frequency per term (number of alive docs
 	// containing the term). It lets deleteDocLocked stay O(T) instead of
 	// shifting every posting list, and lets Search compute IDF without
@@ -531,14 +544,47 @@ func (b *bm25Index) Search(query string, k int, accept func(key string) bool) []
 	if len(qTokens) == 0 {
 		return nil
 	}
-	// Deduplicate query terms with query-term frequency.
-	qtf := make(map[string]int, len(qTokens))
-	qOrder := make([]string, 0, len(qTokens))
-	for _, tok := range qTokens {
-		if qtf[tok] == 0 {
-			qOrder = append(qOrder, tok)
+	// Deduplicate query terms with query-term frequency. Short queries (the
+	// overwhelming majority) use stack arrays with linear dedup; the map is only
+	// allocated for long queries.
+	var qOrderBuf [8]string
+	var qtfBuf [8]int
+	var qOrder []string
+	var qtfArr []int
+	var qtfMap map[string]int
+	if len(qTokens) <= len(qOrderBuf) {
+		qOrder = qOrderBuf[:0]
+		qtfArr = qtfBuf[:0]
+		for _, tok := range qTokens {
+			found := -1
+			for i, t := range qOrder {
+				if t == tok {
+					found = i
+					break
+				}
+			}
+			if found < 0 {
+				qOrder = append(qOrder, tok)
+				qtfArr = append(qtfArr, 1)
+			} else {
+				qtfArr[found]++
+			}
 		}
-		qtf[tok]++
+	} else {
+		qtfMap = make(map[string]int, len(qTokens))
+		qOrder = make([]string, 0, len(qTokens))
+		for _, tok := range qTokens {
+			if qtfMap[tok] == 0 {
+				qOrder = append(qOrder, tok)
+			}
+			qtfMap[tok]++
+		}
+	}
+	qtfOf := func(i int, term string) float64 {
+		if qtfMap != nil {
+			return float64(qtfMap[term])
+		}
+		return float64(qtfArr[i])
 	}
 
 	b.mu.RLock()
@@ -586,7 +632,7 @@ func (b *bm25Index) Search(query string, k int, accept func(key string) bool) []
 		rejectGen = sc.gen
 	}
 
-	for _, term := range qOrder {
+	for qi, term := range qOrder {
 		pl := b.postings[term]
 		if len(pl) == 0 {
 			continue
@@ -606,7 +652,7 @@ func (b *bm25Index) Search(query string, k int, accept func(key string) bool) []
 			continue
 		}
 		idf := math.Log(1.0 + (nDocs-df+0.5)/(df+0.5))
-		qWeight := float64(qtf[term]) * idf
+		qWeight := qtfOf(qi, term) * idf
 		qScale := qWeight * (bm25K1 + 1.0)
 		for _, p := range pl {
 			docID := p.docID

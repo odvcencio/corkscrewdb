@@ -3,6 +3,7 @@ package corkscrewdb
 import (
 	"math/bits"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -275,6 +276,48 @@ type metaKeyIndex struct {
 	eq         map[string]*roaringBitset
 	sortedVals atomic.Pointer[sortedValsCache]
 	gen        atomic.Uint64
+	// numeric caches parsed numeric values (sorted ascending) alongside
+	// sortedVals; invalidated by the same gen counter.
+	numeric atomic.Pointer[numericValsCache]
+}
+
+// numericValsCache holds, for one metadata key, every distinct value that
+// parses as a float64, sorted ascending by value, with the raw string form for
+// bitset lookup. Range filters binary-search nums and then re-verify each
+// candidate with an exact parse (int64 or float64) to avoid float rounding.
+type numericValsCache struct {
+	gen  uint64
+	raws []string
+	nums []float64
+}
+
+func (mk *metaKeyIndex) numericValues() *numericValsCache {
+	gen := mk.gen.Load()
+	if c := mk.numeric.Load(); c != nil && c.gen == gen {
+		return c
+	}
+	type pv struct {
+		raw string
+		f   float64
+	}
+	pvs := make([]pv, 0, len(mk.eq))
+	for v, bs := range mk.eq {
+		if bs.Count() == 0 {
+			continue
+		}
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			pvs = append(pvs, pv{raw: v, f: f})
+		}
+	}
+	sort.Slice(pvs, func(i, j int) bool { return pvs[i].f < pvs[j].f })
+	c := &numericValsCache{gen: gen,
+		raws: make([]string, len(pvs)), nums: make([]float64, len(pvs))}
+	for i, p := range pvs {
+		c.raws[i] = p.raw
+		c.nums[i] = p.f
+	}
+	mk.numeric.Store(c)
+	return c
 }
 
 func newMetaKeyIndex() *metaKeyIndex {
@@ -393,16 +436,61 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 		bs    *roaringBitset
 		owned bool
 	}
-	var positives []stepInfo
-	var neqs []FilterOption
+	// Stack-backed scratch for the common short-filter case; spills to the heap
+	// only when more than 4 positive/negative predicates are supplied.
+	var posBuf [4]stepInfo
+	var negBuf [4]FilterOption
+	positives := posBuf[:0]
+	neqs := negBuf[:0]
 	for _, f := range filters {
-		if f.op == filterNeq {
+		if f.op == filterNeq || f.op == filterNotExists || f.op == filterNotIn {
 			neqs = append(neqs, f)
 			continue
 		}
 		var step *roaringBitset
 		var owned bool
 		switch f.op {
+		case filterExists:
+			ki := m.byKey[f.key]
+			if ki == nil {
+				return newRoaringBitset(), totalLive
+			}
+			step = ki.present // borrowed, read-only
+		case filterRangeFloat, filterRangeInt:
+			ki := m.byKey[f.key]
+			if ki == nil {
+				return newRoaringBitset(), totalLive
+			}
+			union := newRoaringBitset()
+			nc := ki.numericValues()
+			var lo, hi float64
+			var ilo, ihi int64
+			isInt := f.op == filterRangeInt
+			if isInt {
+				ilo, ihi = f.iMin, f.iMax
+				lo, hi = float64(ilo), float64(ihi)
+			} else {
+				lo, hi = f.fMin, f.fMax
+			}
+			start := sort.SearchFloat64s(nc.nums, lo)
+			for i := start; i < len(nc.nums) && nc.nums[i] <= hi; i++ {
+				raw := nc.raws[i]
+				if isInt {
+					x, err := strconv.ParseInt(raw, 10, 64)
+					if err != nil || x < ilo || x > ihi {
+						continue
+					}
+				} else if nc.nums[i] < lo || nc.nums[i] > hi {
+					continue
+				}
+				if bs := ki.eq[raw]; bs != nil {
+					union.OrInPlace(bs)
+				}
+			}
+			if union.Count() == 0 {
+				return union, totalLive
+			}
+			step, owned = union, true
 		case filterEq:
 			ki := m.byKey[f.key]
 			if f.value == "" {
@@ -486,10 +574,13 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 		}
 		positives = append(positives, stepInfo{bs: step, owned: owned})
 	}
-	// Ascending Count() order: most selective first, so early exits are cheap.
-	sort.SliceStable(positives, func(i, j int) bool {
-		return positives[i].bs.Count() < positives[j].bs.Count()
-	})
+	// Ascending Count() order: most selective first. Insertion sort on the
+	// (small, stack-backed) slice avoids sort.SliceStable's interface boxing.
+	for i := 1; i < len(positives); i++ {
+		for j := i; j > 0 && positives[j].bs.Count() < positives[j-1].bs.Count(); j-- {
+			positives[j], positives[j-1] = positives[j-1], positives[j]
+		}
+	}
 	var cur *roaringBitset
 	owned := false
 	for i, p := range positives {
@@ -518,6 +609,29 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 			owned = true
 		}
 		for _, f := range neqs {
+			switch f.op {
+			case filterNotExists:
+				if ki := m.byKey[f.key]; ki != nil {
+					cur.AndNotInPlace(ki.present)
+				}
+				if cur.Count() == 0 {
+					return cur, totalLive
+				}
+				continue
+			case filterNotIn:
+				ki := m.byKey[f.key]
+				if ki != nil {
+					for _, v := range f.values {
+						if bs := ki.eq[v]; bs != nil {
+							cur.AndNotInPlace(bs)
+						}
+					}
+				}
+				if cur.Count() == 0 {
+					return cur, totalLive
+				}
+				continue
+			}
 			if ki := m.byKey[f.key]; ki != nil {
 				if f.value == "" {
 					excl := m.hasMeta.Clone()

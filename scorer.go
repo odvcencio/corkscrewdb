@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,31 @@ type defaultScorer struct {
 	// pruneSkips counts candidates skipped by the query-time two-tier prune (D3).
 	// Test-only instrumentation; zero in normal use.
 	pruneSkips int
+}
+
+// validatePreparedQueries checks every prepared query once against the
+// quantizer dimension so hot scoring loops can use the Trusted batch API.
+func (s *defaultScorer) validatePreparedQueries(pqs []turboquant.PreparedQuery) error {
+	dim := s.quantizer.Dim()
+	for i := range pqs {
+		if err := turboquant.ValidatePreparedQuery(dim, pqs[i]); err != nil {
+			return fmt.Errorf("corkscrewdb: prepared query %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// pruneByBound reports whether a row can be skipped: its upper bound cannot
+// beat the heap root (when full) nor reach the optional minScore floor.
+func pruneByBound(pq turboquant.PreparedQuery, norm, resNorm float32, h scoredHitHeap, k int, minScore float32) bool {
+	bound, prunable := pq.ScoreUpperBound(norm, resNorm)
+	if !prunable {
+		return false
+	}
+	if bound < minScore {
+		return true
+	}
+	return len(h) == k && k > 0 && bound <= h[0].Score
 }
 
 func newDefaultScorer(q *turboquant.IPQuantizer) *defaultScorer {
@@ -98,16 +124,14 @@ func (s *defaultScorer) scoreTopKMultiFastScan(queries [][]float32, pqs []turboq
 	for qi := range queries {
 		h := newScoredHitHeap(k)
 		for _, cand := range hits[qi] {
-		if cand.Index < 0 || cand.Index >= len(s.corpus) {
-			continue
+			if cand.Index < 0 || cand.Index >= len(s.corpus) {
+				continue
+			}
+			sc := s.scoreCode(&s.corpus[cand.Index], pqs[qi])
+			pushHit(h, k, cand.Index, sc)
 		}
-		sc := s.scoreCode(&s.corpus[cand.Index], pqs[qi])
-		pushHit(h, k, cand.Index, sc)
-		}
-		res := make([]ScoredHit, h.Len())
-		copy(res, *h)
-		sortScoredHits(res)
-		out[qi] = res
+		sortScoredHits(*h)
+		out[qi] = []ScoredHit(*h)
 	}
 	return out, true
 }
@@ -195,10 +219,8 @@ func (s *defaultScorer) scoreTopKOver(corpus rowCorpus, pq turboquant.PreparedQu
 		score := s.scoreCode(code, pq)
 		pushHit(h, k, i, score)
 	}
-	out := make([]ScoredHit, h.Len())
-	copy(out, *h)
-	sortScoredHits(out)
-	return out
+	sortScoredHits(*h)
+	return []ScoredHit(*h)
 }
 
 // scoreTopKLiveUnfiltered runs a multi-core parallel flat scan over live
@@ -226,10 +248,8 @@ func (s *defaultScorer) scoreTopKLiveUnfiltered(entries []indexEntry, pq turboqu
 			score := s.scoreCode(&e.qv, pq)
 			pushHit(h, k, i, score)
 		}
-		out := make([]ScoredHit, h.Len())
-		copy(out, *h)
-		sortScoredHits(out)
-		return out
+		sortScoredHits(*h)
+		return []ScoredHit(*h)
 	}
 
 	if workers > n/512 {
@@ -286,10 +306,8 @@ func (s *defaultScorer) scoreTopKLiveUnfiltered(entries []indexEntry, pq turboqu
 			pushHit(merged, k, hit.Index, hit.Score)
 		}
 	}
-	out := make([]ScoredHit, merged.Len())
-	copy(out, *merged)
-	sortScoredHits(out)
-	return out
+	sortScoredHits(*merged)
+	return []ScoredHit(*merged)
 }
 
 // scoreTopKFilteredBitset scores only entries present in the precomputed
@@ -326,10 +344,8 @@ func (s *defaultScorer) scoreTopKFilteredBitset(corpus rowCorpus, pq turboquant.
 			pushHit(h, k, pos, score)
 			return true
 		})
-		out := make([]ScoredHit, h.Len())
-		copy(out, *h)
-		sortScoredHits(out)
-		return out
+		sortScoredHits(*h)
+		return []ScoredHit(*h)
 	}
 
 	// Broad filter on large corpus: multi-core parallel range scan with O(1) bitset test.
@@ -395,10 +411,8 @@ func (s *defaultScorer) scoreTopKRangeParallel(corpus rowCorpus, pq turboquant.P
 			pushHit(merged, k, hit.Index, hit.Score)
 		}
 	}
-	out := make([]ScoredHit, merged.Len())
-	copy(out, *merged)
-	sortScoredHits(out)
-	return out
+	sortScoredHits(*merged)
+	return []ScoredHit(*merged)
 }
 
 func (s *defaultScorer) scoreTopKPositionsParallel(corpus rowCorpus, pq turboquant.PreparedQuery, k int, positions []int, workers int) []ScoredHit {
@@ -462,10 +476,8 @@ func (s *defaultScorer) scoreTopKPositionsParallel(corpus rowCorpus, pq turboqua
 			pushHit(merged, k, hit.Index, hit.Score)
 		}
 	}
-	out := make([]ScoredHit, merged.Len())
-	copy(out, *merged)
-	sortScoredHits(out)
-	return out
+	sortScoredHits(*merged)
+	return []ScoredHit(*merged)
 }
 
 // scoreFastScanParallel executes a two-stage SIMD FastScan ADC search over idx's
@@ -587,10 +599,8 @@ func (s *defaultScorer) scoreFastScanParallel(
 			sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
 			pushHit(exactHeap, k, cand.Index, sc)
 		}
-		out := make([]ScoredHit, exactHeap.Len())
-		copy(out, *exactHeap)
-		sortScoredHits(out)
-		return out, true
+		sortScoredHits(*exactHeap)
+		return []ScoredHit(*exactHeap), true
 	}
 	scores := idx.acquireScoreBuf(n)
 	defer idx.releaseScoreBuf(scores)
@@ -622,10 +632,8 @@ func (s *defaultScorer) scoreFastScanParallel(
 		sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
 		pushHit(exactHeap, k, cand.Index, sc)
 	}
-	out := make([]ScoredHit, exactHeap.Len())
-	copy(out, *exactHeap)
-	sortScoredHits(out)
-	return out, true
+	sortScoredHits(*exactHeap)
+	return []ScoredHit(*exactHeap), true
 }
 
 // ScoreTopKMulti scores all queries in a single corpus pass: one batched
@@ -636,6 +644,9 @@ func (s *defaultScorer) scoreFastScanParallel(
 func (s *defaultScorer) ScoreTopKMulti(pqs []turboquant.PreparedQuery, k int, accept func(i int) bool) [][]ScoredHit {
 	if k <= 0 || len(pqs) == 0 {
 		return make([][]ScoredHit, len(pqs))
+	}
+	if err := s.validatePreparedQueries(pqs); err != nil {
+		panic(err)
 	}
 	n := len(s.corpus)
 	workers := runtime.GOMAXPROCS(0)
@@ -688,7 +699,7 @@ func (s *defaultScorer) ScoreTopKMulti(pqs []turboquant.PreparedQuery, k int, ac
 						skips++
 						continue
 					}
-					s.quantizer.InnerProductPreparedBatchTo(dst, s.corpus[i], pqs)
+					s.quantizer.InnerProductPreparedBatchToTrusted(dst, s.corpus[i], pqs)
 					for qi := range pqs {
 						pushHit(heaps[qi], k, i, dst[qi])
 					}
@@ -711,10 +722,8 @@ func (s *defaultScorer) ScoreTopKMulti(pqs []turboquant.PreparedQuery, k int, ac
 					pushHit(merged, k, hit.Index, hit.Score)
 				}
 			}
-			res := make([]ScoredHit, merged.Len())
-			copy(res, *merged)
-			sortScoredHits(res)
-			out[qi] = res
+			sortScoredHits(*merged)
+			out[qi] = []ScoredHit(*merged)
 		}
 		return out
 	}
@@ -743,17 +752,15 @@ func (s *defaultScorer) ScoreTopKMulti(pqs []turboquant.PreparedQuery, k int, ac
 			s.pruneSkips++
 			continue
 		}
-		s.quantizer.InnerProductPreparedBatchTo(dst, s.corpus[i], pqs)
+		s.quantizer.InnerProductPreparedBatchToTrusted(dst, s.corpus[i], pqs)
 		for qi := range pqs {
 			pushHit(heaps[qi], k, i, dst[qi])
 		}
 	}
 	out := make([][]ScoredHit, len(pqs))
 	for qi := range pqs {
-		res := make([]ScoredHit, heaps[qi].Len())
-		copy(res, *heaps[qi])
-		sortScoredHits(res)
-		out[qi] = res
+		sortScoredHits(*heaps[qi])
+		out[qi] = []ScoredHit(*heaps[qi])
 	}
 	return out
 }
@@ -771,9 +778,9 @@ type generationCorpusSetter interface {
 }
 
 type autoGPUScorer struct {
-	mu          sync.Mutex
-	quantizer   *turboquant.IPQuantizer
-	inner       Scorer
+	mu        sync.Mutex
+	quantizer *turboquant.IPQuantizer
+	inner     Scorer
 	// unavailable mirrors unavailableAtomic for collection.go, which reads
 	// ag.unavailable (bool) under ag.mu in searchVectorLocal. The atomic is
 	// authoritative for lock-free checks; both are set together under mu.

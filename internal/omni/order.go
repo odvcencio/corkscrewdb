@@ -33,11 +33,11 @@ type orderPool struct {
 	tok *tokTables
 	// Fixed MLP arrays mirroring net exactly; netFixed gates their use so
 	// hand-built pools that only set net keep the slice path.
-	netFixed                        bool
-	netWidth, netHidden             int
-	netW                            [10][20]float64
-	netHiddenBias, netOutBias       [10]float64
-	netFinal                        float64
+	netFixed                  bool
+	netWidth, netHidden       int
+	netW                      [10][20]float64
+	netHiddenBias, netOutBias [10]float64
+	netFinal                  float64
 	// Cue bitsets: unigram IDs in 8192 bits, bigram codes in a 128-slot
 	// open-addressing table (at most 64 codes). hasCueBits gates their use;
 	// cues map is retained for compatibility and fallback.

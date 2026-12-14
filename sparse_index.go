@@ -90,6 +90,8 @@ type sparsePosting struct {
 type sparseInvertedIndex struct {
 	postings map[uint32][]sparsePosting
 	ids      []string
+	slot     map[string]int           // id -> position in ids
+	vecs     map[string]*SparseVector // id -> indexed vector (for removal)
 }
 
 // sparseAccumulator is the pooled per-query score accumulator. touched
@@ -114,17 +116,85 @@ func newSparseInvertedIndex(set map[string]*SparseVector) *sparseInvertedIndex {
 	idx := &sparseInvertedIndex{
 		postings: make(map[uint32][]sparsePosting),
 		ids:      make([]string, 0, len(set)),
+		slot:     make(map[string]int, len(set)),
+		vecs:     make(map[string]*SparseVector, len(set)),
 	}
 	for id, sv := range set {
-		idx.ids = append(idx.ids, id)
-		if sv == nil {
-			continue
-		}
-		for i, term := range sv.Indices {
-			idx.postings[term] = append(idx.postings[term], sparsePosting{id: id, value: sv.Values[i]})
-		}
+		idx.Upsert(id, sv)
 	}
 	return idx
+}
+
+// Upsert inserts or replaces the sparse vector for id in place, touching only
+// the posting lists of the old and new terms (no full rebuild). A nil vec is
+// treated as a document with no sparse terms (it remains a candidate for
+// zero-score backfill).
+func (idx *sparseInvertedIndex) Upsert(id string, vec *SparseVector) {
+	if idx.postings == nil {
+		idx.postings = make(map[uint32][]sparsePosting)
+	}
+	if idx.slot == nil {
+		idx.slot = make(map[string]int)
+	}
+	if idx.vecs == nil {
+		idx.vecs = make(map[string]*SparseVector)
+	}
+	if _, ok := idx.slot[id]; ok {
+		idx.removePostings(id)
+	} else {
+		idx.slot[id] = len(idx.ids)
+		idx.ids = append(idx.ids, id)
+	}
+	idx.vecs[id] = vec
+	if vec == nil {
+		return
+	}
+	for i, term := range vec.Indices {
+		idx.postings[term] = append(idx.postings[term], sparsePosting{id: id, value: vec.Values[i]})
+	}
+}
+
+// Delete removes id from the index. Its posting entries are removed from the
+// affected term lists; the ids slice is compacted by swap-remove.
+func (idx *sparseInvertedIndex) Delete(id string) {
+	pos, ok := idx.slot[id]
+	if !ok {
+		return
+	}
+	idx.removePostings(id)
+	last := len(idx.ids) - 1
+	if pos != last {
+		moved := idx.ids[last]
+		idx.ids[pos] = moved
+		idx.slot[moved] = pos
+	}
+	idx.ids = idx.ids[:last]
+	delete(idx.slot, id)
+	delete(idx.vecs, id)
+}
+
+// removePostings drops id's entries from every posting list its stored vector
+// touches, deleting emptied lists so the term map does not grow unbounded.
+func (idx *sparseInvertedIndex) removePostings(id string) {
+	vec := idx.vecs[id]
+	if vec == nil {
+		return
+	}
+	for _, term := range vec.Indices {
+		pl := idx.postings[term]
+		for j := range pl {
+			if pl[j].id == id {
+				pl[j] = pl[len(pl)-1]
+				pl = pl[:len(pl)-1]
+				break
+			}
+		}
+		if len(pl) == 0 {
+			delete(idx.postings, term)
+		} else {
+			idx.postings[term] = pl
+		}
+	}
 }
 
 // search returns the top-k exact sparse dot products, with zero-score
@@ -146,6 +216,8 @@ func (idx *sparseInvertedIndex) search(
 	}()
 	// Filter pushdown: accept is evaluated exactly once per candidate,
 	// before any scoring, and remembered for backfill.
+	// The eager O(N) allowed-map is only built when accept is non-nil; with a
+	// nil accept every id is allowed and no map is needed.
 	var allowed map[string]bool
 	if accept != nil {
 		allowed = make(map[string]bool, len(idx.ids))

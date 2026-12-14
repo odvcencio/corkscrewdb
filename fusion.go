@@ -1,5 +1,10 @@
 package corkscrewdb
 
+import (
+	"slices"
+	"strings"
+)
+
 // FusionPolicy combines one or more positionally-ordered rankings
 // (rankings[0] = dense, rankings[1] = sparse) into a single fused ranking.
 // fuse is unexported: there is no exported fusion entry point; fusion is reached
@@ -67,17 +72,21 @@ func (a *fusedAccumulator) materialize() []SearchResult {
 	if len(a.scores) == 0 {
 		return nil
 	}
-	out := make([]SearchResult, len(a.scores))
-	for i, src := range a.first {
-		out[i] = SearchResult{
-			ID:       src.ID,
-			Score:    float32(a.scores[i]),
-			Text:     src.Text,
-			Metadata: src.Metadata,
-			Version:  src.Version,
-		}
+	// Rewrite first[] in place: it is never read again after materialize, so
+	// no second slice is allocated.
+	out := a.first
+	for i := range out {
+		out[i].Score = float32(a.scores[i])
 	}
-	sortSearchResults(out)
+	slices.SortFunc(out, func(x, y SearchResult) int {
+		if x.Score != y.Score {
+			if x.Score > y.Score {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(x.ID, y.ID)
+	})
 	return out
 }
 

@@ -30,15 +30,33 @@ func saveMatryoshkaFile(path string, m *matryoshkaIndex, maxLamport uint64) erro
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	payload, err := marshalMatryoshkaFile(codes, spec, seed, m.quantizer, maxLamport)
+	return writeAtomicStream(path, func(bw *bufio.Writer) (uint32, error) {
+		return streamMatryoshkaFile(bw, codes, spec, seed, m.quantizer, maxLamport)
+	})
+}
+
+// marshalMatryoshkaFile renders the full CSMQ payload (body + CRC32 trailer)
+// into memory. File saves stream via writeAtomicStream instead.
+func marshalMatryoshkaFile(
+	codes map[string]turboquant.MatryoshkaIPQuantized,
+	spec turboquant.MatryoshkaSpec,
+	seed int64,
+	q *turboquant.MatryoshkaIPQuantizer,
+	maxLamport uint64,
+) ([]byte, error) {
+	var out bytes.Buffer
+	bw := bufio.NewWriterSize(&out, matryoshkaIOBufSize)
+	crc, err := streamMatryoshkaFile(bw, codes, spec, seed, q, maxLamport)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
-		return err
+	if err := bw.Flush(); err != nil {
+		return nil, err
 	}
-	return os.Rename(tmp, path)
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc)
+	out.Write(trailer[:])
+	return out.Bytes(), nil
 }
 
 // matryoshkaWriter streams little-endian primitives through a buffered writer
@@ -83,15 +101,17 @@ func (s *matryoshkaWriter) bytesField(raw []byte) {
 	s.raw(raw)
 }
 
-func marshalMatryoshkaFile(
+// streamMatryoshkaFile writes the CSMQ body into bw, folding bytes into a
+// running CRC32 (returned; the caller appends the trailer).
+func streamMatryoshkaFile(
+	bw *bufio.Writer,
 	codes map[string]turboquant.MatryoshkaIPQuantized,
 	spec turboquant.MatryoshkaSpec,
 	seed int64,
 	q *turboquant.MatryoshkaIPQuantizer,
 	maxLamport uint64,
-) ([]byte, error) {
-	var out bytes.Buffer
-	w := &matryoshkaWriter{w: bufio.NewWriterSize(&out, matryoshkaIOBufSize)}
+) (uint32, error) {
+	w := &matryoshkaWriter{w: bw}
 
 	w.u32(matryoshkaMagic)
 	w.u8(matryoshkaVersion)
@@ -123,16 +143,9 @@ func marshalMatryoshkaFile(
 		w.bytesField(rowBuf)
 	}
 	if w.err != nil {
-		return nil, w.err
+		return 0, w.err
 	}
-	if err := w.w.Flush(); err != nil {
-		return nil, err
-	}
-	// CRC32 trailer: appended directly, not folded into its own checksum.
-	var trailer [4]byte
-	binary.LittleEndian.PutUint32(trailer[:], w.crc)
-	out.Write(trailer[:])
-	return out.Bytes(), nil
+	return w.crc, nil
 }
 
 // matryoshkaReader streams little-endian primitives from a buffered reader,

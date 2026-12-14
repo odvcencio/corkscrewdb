@@ -741,3 +741,58 @@ func TestHNSWDeleteReuseStress(t *testing.T) {
 		}
 	}
 }
+
+// TestHNSWSearchWithOpts verifies efOverride widens the beam and minScore
+// admits only results at or above the score floor.
+func TestHNSWSearchWithOpts(t *testing.T) {
+	dim := 32
+	n := 300
+	rng := rand.New(rand.NewSource(7))
+	hw := newHNSWIndex(dim, 4, 11, HNSWParams{M: 16, EfConstruction: 200, EfSearch: 10})
+	vecs := make([][]float32, n)
+	for i := range vecs {
+		vecs[i] = randVec(rng, dim)
+		hw.Add(fmt.Sprintf("v%d", i), vecs[i], "", nil, uint64(i+1))
+	}
+	q := vecs[0]
+	k := 5
+
+	// Baseline: no score floor, default beam.
+	base := hw.searchWithOpts(q, k, nil, 0, 0, false)
+	if len(base) != k {
+		t.Fatalf("baseline len = %d, want %d", len(base), k)
+	}
+	if base[0].ID != "v0" {
+		t.Fatalf("top result = %s, want v0", base[0].ID)
+	}
+
+	// efOverride should be honored: a wide beam returns at least as many
+	// results and a top score no worse than the narrow default.
+	wide := hw.searchWithOpts(q, k, nil, 200, 0, false)
+	if len(wide) != k {
+		t.Fatalf("efOverride len = %d, want %d", len(wide), k)
+	}
+	if wide[0].Score < base[0].Score-1e-6 {
+		t.Fatalf("wide top score %v below base %v", wide[0].Score, base[0].Score)
+	}
+
+	// minScore: every admitted result must clear the floor, and results must
+	// be a subset that stays sorted descending.
+	floor := base[len(base)-1].Score
+	got := hw.searchWithOpts(q, k, nil, 200, floor, true)
+	for _, r := range got {
+		if r.Score < floor {
+			t.Fatalf("result %s score %v below minScore %v", r.ID, r.Score, floor)
+		}
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Score > got[i-1].Score {
+			t.Fatalf("results not sorted descending at %d", i)
+		}
+	}
+
+	// An impossibly high floor admits nothing.
+	if none := hw.searchWithOpts(q, k, nil, 200, 1e9, true); len(none) != 0 {
+		t.Fatalf("expected no results above impossible floor, got %d", len(none))
+	}
+}

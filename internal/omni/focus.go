@@ -17,6 +17,10 @@ type focusScratch struct {
 	nuniq int
 }
 
+// focusScratchPool holds fixed-size scratch values only. focusScratch has no
+// dynamically grown slices, so every pooled value has the same bounded
+// footprint (about 170 KiB) and cannot retain oversized buffers. Put only
+// accepts values that match that layout.
 var focusScratchPool = sync.Pool{New: func() any { return new(focusScratch) }}
 
 func (s *focusScratch) reset() {

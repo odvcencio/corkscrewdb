@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const (
@@ -27,16 +28,54 @@ func saveHNSWFile(path string, h *hnswIndex) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	payload, err := marshalHNSWFile(h)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err := writeHNSWFile(f, h); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	ok = true
+	return nil
 }
+
+// marshalHNSWFile returns the serialized index as bytes. It is a convenience
+// wrapper over writeHNSWFile for callers that need an in-memory payload (tests,
+// fuzzing); the save path streams directly to disk and never calls it.
+func marshalHNSWFile(h *hnswIndex) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writeHNSWFile(&buf, h); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// hnswWriterPool recycles 256 KiB bufio.Writers across saves.
+var hnswWriterPool = sync.Pool{New: func() any {
+	return bufio.NewWriterSize(io.Discard, hnswIOBufSize)
+}}
 
 // hnswWriter streams little-endian primitives through a buffered writer while
 // folding every emitted byte into a running CRC32. Codecs use a fixed [8]byte
@@ -66,7 +105,9 @@ func (s *hnswWriter) u32(v uint32) {
 
 func (s *hnswWriter) i32(v int32) { s.u32(uint32(v)) }
 
-func marshalHNSWFile(h *hnswIndex) ([]byte, error) {
+// writeHNSWFile streams the serialized index to w through a pooled buffered
+// writer, folding every byte into a running CRC32 and appending the trailer.
+func writeHNSWFile(w io.Writer, h *hnswIndex) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -88,52 +129,57 @@ func marshalHNSWFile(h *hnswIndex) ([]byte, error) {
 	}
 	h.flat.mu.RUnlock()
 
-	var out bytes.Buffer
-	w := &hnswWriter{w: bufio.NewWriterSize(&out, hnswIOBufSize)}
+	bw := hnswWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	defer func() {
+		bw.Reset(io.Discard)
+		hnswWriterPool.Put(bw)
+	}()
+	sw := &hnswWriter{w: bw}
 
 	// Header.
-	w.u32(hnswMagic)
-	w.raw([]byte{hnswVersion})
+	sw.u32(hnswMagic)
+	sw.raw([]byte{hnswVersion})
 
 	// Params.
-	w.i32(int32(h.params.M))
-	w.i32(int32(h.params.EfConstruction))
-	w.i32(int32(h.params.EfSearch))
+	sw.i32(int32(h.params.M))
+	sw.i32(int32(h.params.EfConstruction))
+	sw.i32(int32(h.params.EfSearch))
 
 	// Graph metadata.
-	w.i32(int32(maxLevel))
-	w.i32(int32(entryNode))
+	sw.i32(int32(maxLevel))
+	sw.i32(int32(entryNode))
 
 	// Node IDs in compacted live order.
-	w.u32(uint32(len(liveIDs)))
+	sw.u32(uint32(len(liveIDs)))
 	for _, id := range liveIDs {
-		w.u32(uint32(len(id)))
-		w.raw([]byte(id))
+		sw.u32(uint32(len(id)))
+		sw.raw([]byte(id))
 	}
 
 	// Layers.
-	w.i32(int32(len(layers)))
+	sw.i32(int32(len(layers)))
 	for _, layer := range layers {
-		w.i32(int32(len(layer)))
+		sw.i32(int32(len(layer)))
 		for _, neighbors := range layer {
-			w.i32(int32(len(neighbors)))
+			sw.i32(int32(len(neighbors)))
 			for _, ni := range neighbors {
-				w.i32(ni)
+				sw.i32(ni)
 			}
 		}
 	}
 
-	if w.err != nil {
-		return nil, w.err
+	if sw.err != nil {
+		return sw.err
 	}
-	if err := w.w.Flush(); err != nil {
-		return nil, err
+	if err := bw.Flush(); err != nil {
+		return err
 	}
-	// CRC32 trailer: appended directly, not folded into its own checksum.
+	// CRC32 trailer: written directly, not folded into its own checksum.
 	var trailer [4]byte
-	binary.LittleEndian.PutUint32(trailer[:], w.crc)
-	out.Write(trailer[:])
-	return out.Bytes(), nil
+	binary.LittleEndian.PutUint32(trailer[:], sw.crc)
+	_, err := w.Write(trailer[:])
+	return err
 }
 
 // hnswReader streams little-endian primitives from a buffered reader, folding
@@ -266,7 +312,11 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 			return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node count negative %d", l, numNodes)
 		}
 		lists := make([][]int32, numNodes)
-		var slab []int32
+		// Stage per-node counts and the flat neighbour stream, then allocate the
+		// layer's slab once at its exact final size. Sub-slices point only into that
+		// final array, so no superseded append-growth backing array stays pinned.
+		counts := make([]int32, numNodes)
+		var flatNbrs []int32 // single slab per layer; sub-slices index into it
 		for nd := int32(0); nd < numNodes; nd++ {
 			numNeighbors, err := rd.i32()
 			if err != nil {
@@ -275,18 +325,24 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 			if numNeighbors < 0 || numNeighbors > maxHNSWNeighbors {
 				return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node %d neighbor count out of range %d", l, nd, numNeighbors)
 			}
-			if numNeighbors == 0 {
-				continue
-			}
-			start := len(slab)
+			counts[nd] = numNeighbors
 			for k := int32(0); k < numNeighbors; k++ {
 				v, err := rd.i32()
 				if err != nil {
 					return nil, err
 				}
-				slab = append(slab, v)
+				flatNbrs = append(flatNbrs, v)
 			}
-			lists[nd] = slab[start:len(slab):len(slab)]
+		}
+		slab := flatNbrs
+		off := 0
+		for nd := int32(0); nd < numNodes; nd++ {
+			c := int(counts[nd])
+			if c == 0 {
+				continue
+			}
+			lists[nd] = slab[off : off+c : off+c]
+			off += c
 		}
 		layers[l] = lists
 	}

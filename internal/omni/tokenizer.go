@@ -61,6 +61,18 @@ var tokTablesCache sync.Map // *Model -> *tokTables (orderless models only)
 
 var wordBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }}
 
+// maxPooledWordBuf caps the capacity of word buffers returned to wordBufPool
+// so one pathological input cannot pin a huge slice in the pool.
+const maxPooledWordBuf = 4096
+
+func putWordBuf(wb *[]byte, word []byte) {
+	if cap(word) > maxPooledWordBuf {
+		word = make([]byte, 0, 64)
+	}
+	*wb = word[:0]
+	wordBufPool.Put(wb)
+}
+
 func buildTokTables(vocab map[string]int) *tokTables {
 	t := &tokTables{subvocab: make(map[string]int, len(vocab))}
 	for b := range t.asciiPunct {
@@ -218,7 +230,7 @@ func (m *Model) segment(ids []int, text string) []int {
 func (m *Model) segmentASCII(ids []int, text string, tables *tokTables) []int {
 	wb := wordBufPool.Get().(*[]byte)
 	word := (*wb)[:0]
-	defer func() { *wb = word; wordBufPool.Put(wb) }()
+	defer putWordBuf(wb, word)
 	flush := func() {
 		if len(word) > 0 {
 			ids = m.piecesBytes(ids, word, tables)
@@ -250,7 +262,7 @@ func (m *Model) segmentASCII(ids []int, text string, tables *tokTables) []int {
 func (m *Model) segmentNFD(ids []int, text string, tables *tokTables) []int {
 	wb := wordBufPool.Get().(*[]byte)
 	word := (*wb)[:0]
-	defer func() { *wb = word; wordBufPool.Put(wb) }()
+	defer putWordBuf(wb, word)
 	flush := func() {
 		if len(word) > 0 {
 			ids = m.piecesBytes(ids, word, tables)

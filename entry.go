@@ -2,6 +2,7 @@ package corkscrewdb
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -103,6 +104,11 @@ const (
 	filterIn
 	filterPrefix
 	filterRange
+	filterExists
+	filterNotExists
+	filterNotIn
+	filterRangeFloat
+	filterRangeInt
 )
 
 // FilterOption restricts search results by metadata predicate.
@@ -114,6 +120,9 @@ type FilterOption struct {
 	values []string
 	hasMin bool
 	hasMax bool
+	// Numeric bounds for filterRangeFloat / filterRangeInt.
+	fMin, fMax float64
+	iMin, iMax int64
 }
 
 // Filter creates an exact equality metadata filter (meta[key] == value).
@@ -152,8 +161,69 @@ func FilterRange(key, min, max string) FilterOption {
 	}
 }
 
+// FilterExists restricts results to entries where the metadata key is present.
+func FilterExists(key string) FilterOption {
+	return FilterOption{op: filterExists, key: key}
+}
+
+// FilterNotExists restricts results to entries where the metadata key is absent.
+func FilterNotExists(key string) FilterOption {
+	return FilterOption{op: filterNotExists, key: key}
+}
+
+// FilterNotIn restricts results to entries where meta[key] is absent or is not
+// one of values.
+func FilterNotIn(key string, values ...string) FilterOption {
+	cp := make([]string, len(values))
+	copy(cp, values)
+	return FilterOption{op: filterNotIn, key: key, values: cp}
+}
+
+// FilterRangeFloat restricts results to entries where meta[key] parses as a
+// float64 within the inclusive range [min, max].
+func FilterRangeFloat(key string, min, max float64) FilterOption {
+	return FilterOption{op: filterRangeFloat, key: key, fMin: min, fMax: max}
+}
+
+// FilterRangeInt restricts results to entries where meta[key] parses as an
+// int64 within the inclusive range [min, max].
+func FilterRangeInt(key string, min, max int64) FilterOption {
+	return FilterOption{op: filterRangeInt, key: key, iMin: min, iMax: max}
+}
+
 func (f FilterOption) matches(meta map[string]string) bool {
 	switch f.op {
+	case filterExists:
+		_, ok := meta[f.key]
+		return ok
+	case filterNotExists:
+		_, ok := meta[f.key]
+		return !ok
+	case filterNotIn:
+		v, ok := meta[f.key]
+		if !ok {
+			return true
+		}
+		for _, cand := range f.values {
+			if v == cand {
+				return false
+			}
+		}
+		return true
+	case filterRangeFloat:
+		v, ok := meta[f.key]
+		if !ok {
+			return false
+		}
+		x, err := strconv.ParseFloat(v, 64)
+		return err == nil && x >= f.fMin && x <= f.fMax
+	case filterRangeInt:
+		v, ok := meta[f.key]
+		if !ok {
+			return false
+		}
+		x, err := strconv.ParseInt(v, 10, 64)
+		return err == nil && x >= f.iMin && x <= f.iMax
 	case filterEq:
 		if meta == nil {
 			return false
@@ -300,17 +370,17 @@ const (
 )
 
 type collectionConfig struct {
-	bitWidth      int
-	seed          int64
-	indexType     IndexType
-	indexTypeSet  bool // true iff WithIndexType was supplied (IndexFlat is the zero value)
-	hnsw          HNSWParams
-	hnswSet       bool // true iff WithHNSWParams was supplied
-	rawStore      bool // default true; cleared by WithoutRawStore
-	rawStoreSet   bool
-	coldTier      coldTierMode
-	coldTierSet   bool
-	recomputeSet  bool // set by WithRecomputeRawFromText; survives later option application
+	bitWidth           int
+	seed               int64
+	indexType          IndexType
+	indexTypeSet       bool // true iff WithIndexType was supplied (IndexFlat is the zero value)
+	hnsw               HNSWParams
+	hnswSet            bool // true iff WithHNSWParams was supplied
+	rawStore           bool // default true; cleared by WithoutRawStore
+	rawStoreSet        bool
+	coldTier           coldTierMode
+	coldTierSet        bool
+	recomputeSet       bool // set by WithRecomputeRawFromText; survives later option application
 	rerankDepth        int
 	sparseEnabled      bool
 	autoBM25           bool
