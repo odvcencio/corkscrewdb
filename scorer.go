@@ -1,9 +1,9 @@
 package corkscrewdb
 
 import (
-	"container/heap"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"m31labs.dev/turboquant"
 )
@@ -38,6 +38,7 @@ type Scorer interface {
 type defaultScorer struct {
 	quantizer *turboquant.IPQuantizer
 	corpus    []turboquant.IPQuantized
+	fsCorpus  *turboquant.FastScanCorpus
 	// pruneSkips counts candidates skipped by the query-time two-tier prune (D3).
 	// Test-only instrumentation; zero in normal use.
 	pruneSkips int
@@ -50,17 +51,85 @@ func newDefaultScorer(q *turboquant.IPQuantizer) *defaultScorer {
 // SetCorpus installs the row-ordered quantized corpus the scorer scans.
 func (s *defaultScorer) SetCorpus(corpus []turboquant.IPQuantized) {
 	s.corpus = corpus
+	s.fsCorpus = nil
 }
 
-// pushHit inserts (idx, score) into a bounded top-k min-heap (worst on root).
+func (s *defaultScorer) fastScanCorpus() *turboquant.FastScanCorpus {
+	if s.quantizer == nil || s.quantizer.BitWidth() > 5 || len(s.corpus) < fastScanMinRows {
+		return nil
+	}
+	if s.fsCorpus != nil && s.fsCorpus.Len() == len(s.corpus) {
+		return s.fsCorpus
+	}
+	fs := turboquant.NewFastScanCorpusCap(s.quantizer, len(s.corpus))
+	for i := range s.corpus {
+		fs.Append(s.corpus[i])
+	}
+	s.fsCorpus = fs
+	return fs
+}
+
+// scoreTopKMultiFastScan routes raw-query multi scoring through
+// FastScanCorpus.TopKBatch (SIMD ADC shortlist) with exact rescoring.
+// Returns (nil, false) when FastScan is not eligible.
+func (s *defaultScorer) scoreTopKMultiFastScan(queries [][]float32, pqs []turboquant.PreparedQuery, k int, accept func(i int) bool) ([][]ScoredHit, bool) {
+	if accept != nil || k <= 0 || len(queries) == 0 {
+		return nil, false
+	}
+	fs := s.fastScanCorpus()
+	if fs == nil {
+		return nil, false
+	}
+	fqs := make([]turboquant.FastScanQuery, len(queries))
+	for i, q := range queries {
+		fq := s.quantizer.AllocFastScanQuery()
+		s.quantizer.PrepareFastScanQueryTo(&fq, q)
+		fqs[i] = fq
+	}
+	shortlistK := k * 4
+	if shortlistK < 64 {
+		shortlistK = 64
+	}
+	if shortlistK > fs.Len() {
+		shortlistK = fs.Len()
+	}
+	hits := fs.TopKBatch(fqs, shortlistK)
+	out := make([][]ScoredHit, len(queries))
+	for qi := range queries {
+		h := newScoredHitHeap(k)
+		for _, cand := range hits[qi] {
+		if cand.Index < 0 || cand.Index >= len(s.corpus) {
+			continue
+		}
+		sc := s.scoreCode(&s.corpus[cand.Index], pqs[qi])
+		pushHit(h, k, cand.Index, sc)
+		}
+		res := make([]ScoredHit, h.Len())
+		copy(res, *h)
+		sortScoredHits(res)
+		out[qi] = res
+	}
+	return out, true
+}
+
+// pushHit inserts (idx, score) into a bounded top-k typed min-heap (worst on root).
 func pushHit(h *scoredHitHeap, k int, idx int, score float32) {
 	hit := ScoredHit{Index: idx, Score: score}
 	if h.Len() < k {
-		heap.Push(h, hit)
-	} else if score > (*h)[0].Score {
+		*h = append(*h, hit)
+		h.siftUp(len(*h) - 1)
+	} else if k > 0 && score > (*h)[0].Score {
 		(*h)[0] = hit
-		heap.Fix(h, 0)
+		h.siftDown(0)
 	}
+}
+
+func newScoredHitHeap(k int) *scoredHitHeap {
+	if k < 0 {
+		k = 0
+	}
+	h := make(scoredHitHeap, 0, k)
+	return &h
 }
 
 // rowCorpus abstracts the row-ordered quantized codes a scorer scans. Both the
@@ -110,7 +179,7 @@ func (s *defaultScorer) scoreTopKOver(corpus rowCorpus, pq turboquant.PreparedQu
 	if accept == nil && n >= parallelScanThreshold && workers > 1 {
 		return s.scoreTopKRangeParallel(corpus, pq, k, nil, workers)
 	}
-	h := &scoredHitHeap{}
+	h := newScoredHitHeap(k)
 	for i := 0; i < n; i++ {
 		if accept != nil && !accept(i) { // filter pushdown BEFORE scoring
 			continue
@@ -141,7 +210,7 @@ func (s *defaultScorer) scoreTopKLiveUnfiltered(entries []indexEntry, pq turboqu
 	n := len(entries)
 	workers := runtime.GOMAXPROCS(0)
 	if n < parallelScanThreshold || workers <= 1 {
-		h := &scoredHitHeap{}
+		h := newScoredHitHeap(k)
 		for i := 0; i < n; i++ {
 			e := &entries[i]
 			if e.child || e.dead {
@@ -188,7 +257,7 @@ func (s *defaultScorer) scoreTopKLiveUnfiltered(entries []indexEntry, pq turboqu
 		wg.Add(1)
 		go func(wi, lo, hi int) {
 			defer wg.Done()
-			var h scoredHitHeap
+			h := make(scoredHitHeap, 0, k)
 			skips := 0
 			for i := lo; i < hi; i++ {
 				e := &entries[i]
@@ -210,7 +279,7 @@ func (s *defaultScorer) scoreTopKLiveUnfiltered(entries []indexEntry, pq turboqu
 	}
 	wg.Wait()
 
-	merged := &scoredHitHeap{}
+	merged := newScoredHitHeap(k)
 	for wi := range results {
 		s.pruneSkips += results[wi].skips
 		for _, hit := range results[wi].hits {
@@ -240,7 +309,7 @@ func (s *defaultScorer) scoreTopKFilteredBitset(corpus rowCorpus, pq turboquant.
 			positions := matched.Positions()
 			return s.scoreTopKPositionsParallel(corpus, pq, k, positions, workers)
 		}
-		h := &scoredHitHeap{}
+		h := newScoredHitHeap(k)
 		matched.ForEach(func(pos int) bool {
 			if pos >= n {
 				return false
@@ -297,7 +366,7 @@ func (s *defaultScorer) scoreTopKRangeParallel(corpus rowCorpus, pq turboquant.P
 		wg.Add(1)
 		go func(wi, lo, hi int) {
 			defer wg.Done()
-			var h scoredHitHeap
+			h := make(scoredHitHeap, 0, k)
 			skips := 0
 			for i := lo; i < hi; i++ {
 				if mask != nil && !mask.Contains(i) {
@@ -319,7 +388,7 @@ func (s *defaultScorer) scoreTopKRangeParallel(corpus rowCorpus, pq turboquant.P
 	}
 	wg.Wait()
 
-	merged := &scoredHitHeap{}
+	merged := newScoredHitHeap(k)
 	for wi := range results {
 		s.pruneSkips += results[wi].skips
 		for _, hit := range results[wi].hits {
@@ -363,7 +432,7 @@ func (s *defaultScorer) scoreTopKPositionsParallel(corpus rowCorpus, pq turboqua
 		wg.Add(1)
 		go func(wi, lo, hi int) {
 			defer wg.Done()
-			var h scoredHitHeap
+			h := make(scoredHitHeap, 0, k)
 			skips := 0
 			for j := lo; j < hi; j++ {
 				pos := positions[j]
@@ -386,7 +455,7 @@ func (s *defaultScorer) scoreTopKPositionsParallel(corpus rowCorpus, pq turboqua
 	}
 	wg.Wait()
 
-	merged := &scoredHitHeap{}
+	merged := newScoredHitHeap(k)
 	for wi := range results {
 		s.pruneSkips += results[wi].skips
 		for _, hit := range results[wi].hits {
@@ -418,7 +487,6 @@ func (s *defaultScorer) scoreFastScanParallel(
 	if k <= 0 {
 		return nil, true
 	}
-	// Highly selective filters (< 20% live) are faster via sparse bitset iteration.
 	if filterBits != nil && totalLive > 0 && float64(filterBits.Count())/float64(totalLive) < 0.20 {
 		return nil, false
 	}
@@ -426,12 +494,17 @@ func (s *defaultScorer) scoreFastScanParallel(
 	if fs == nil || fs.Len() == 0 {
 		return nil, false
 	}
-
-	fq := idx.quantizer.PrepareFastScanQuery(query)
+	fqPtr := idx.prepareFastScanQueryPooled(query)
+	defer idx.releaseFastScanQuery(fqPtr)
+	fq := *fqPtr
 	n := fs.Len()
-	scores := idx.acquireScoreBuf(n)
-	defer idx.releaseScoreBuf(scores)
-
+	shortlistK := k * 4
+	if shortlistK < 64 {
+		shortlistK = 64
+	}
+	if shortlistK > n {
+		shortlistK = n
+	}
 	numBlocks := fs.NumBlocks()
 	workers := runtime.GOMAXPROCS(0)
 	if numBlocks >= 16 && workers > 1 {
@@ -442,6 +515,10 @@ func (s *defaultScorer) scoreFastScanParallel(
 			}
 		}
 		blocksPerWorker := (numBlocks + workers - 1) / workers
+		type tileRes struct {
+			heap scoredHitHeap
+		}
+		results := make([]tileRes, workers)
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
 			sb := w * blocksPerWorker
@@ -453,32 +530,44 @@ func (s *defaultScorer) scoreFastScanParallel(
 				eb = numBlocks
 			}
 			wg.Add(1)
-			go func(startB, endB int) {
+			go func(wi, startB, endB int) {
 				defer wg.Done()
 				startIdx := startB * turboquant.FastScanBlockSize
 				endIdx := endB * turboquant.FastScanBlockSize
 				if endIdx > n {
 					endIdx = n
 				}
-				fs.ScoreRangeTo(scores[startIdx:endIdx], fq, startB, endB)
-			}(sb, eb)
+				chunk := idx.acquireScoreBuf(endIdx - startIdx)
+				defer idx.releaseScoreBuf(chunk)
+				fs.ScoreRangeTo(chunk, fq, startB, endB)
+				h := make(scoredHitHeap, 0, shortlistK)
+				for row := startIdx; row < endIdx; row++ {
+					slot := rowToSlot[row]
+					if filterBits != nil && !filterBits.Contains(slot) {
+						continue
+					}
+					pushHit(&h, shortlistK, slot, chunk[row-startIdx])
+				}
+				results[wi] = tileRes{heap: h}
+			}(w, sb, eb)
 		}
 		wg.Wait()
-	} else {
-		fs.ScorePreparedTo(scores, fq)
+		exactHeap := newScoredHitHeap(k)
+		for wi := range results {
+			for _, cand := range results[wi].heap {
+				sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
+				pushHit(exactHeap, k, cand.Index, sc)
+			}
+		}
+		out := make([]ScoredHit, exactHeap.Len())
+		copy(out, *exactHeap)
+		sortScoredHits(out)
+		return out, true
 	}
-
-	// Shortlist top candidates from FastScan scores, then refine with exact
-	// InnerProductPreparedTrusted so returned scores match certified float32 IP.
-	shortlistK := k * 4
-	if shortlistK < 64 {
-		shortlistK = 64
-	}
-	if shortlistK > n {
-		shortlistK = n
-	}
-
-	shortHeap := &scoredHitHeap{}
+	scores := idx.acquireScoreBuf(n)
+	defer idx.releaseScoreBuf(scores)
+	fs.ScorePreparedTo(scores, fq)
+	shortHeap := newScoredHitHeap(shortlistK)
 	if filterBits != nil {
 		for row := 0; row < n; row++ {
 			slot := rowToSlot[row]
@@ -492,8 +581,7 @@ func (s *defaultScorer) scoreFastScanParallel(
 			pushHit(shortHeap, shortlistK, rowToSlot[row], scores[row])
 		}
 	}
-
-	exactHeap := &scoredHitHeap{}
+	exactHeap := newScoredHitHeap(k)
 	for _, cand := range *shortHeap {
 		sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
 		pushHit(exactHeap, k, cand.Index, sc)
@@ -513,19 +601,96 @@ func (s *defaultScorer) ScoreTopKMulti(pqs []turboquant.PreparedQuery, k int, ac
 	if k <= 0 || len(pqs) == 0 {
 		return make([][]ScoredHit, len(pqs))
 	}
+	n := len(s.corpus)
+	workers := runtime.GOMAXPROCS(0)
+	if accept == nil && n >= parallelScanThreshold && workers > 1 {
+		if workers > n/512 {
+			workers = n / 512
+			if workers < 1 {
+				workers = 1
+			}
+		}
+		type tile struct {
+			heaps []*scoredHitHeap
+			skips int
+		}
+		results := make([]tile, workers)
+		chunk := (n + workers - 1) / workers
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			lo := w * chunk
+			if lo >= n {
+				break
+			}
+			hi := lo + chunk
+			if hi > n {
+				hi = n
+			}
+			wg.Add(1)
+			go func(wi, lo, hi int) {
+				defer wg.Done()
+				heaps := make([]*scoredHitHeap, len(pqs))
+				for qi := range heaps {
+					heaps[qi] = newScoredHitHeap(k)
+				}
+				dst := make([]float32, len(pqs))
+				skips := 0
+				for i := lo; i < hi; i++ {
+					skipRow := true
+					for qi := range pqs {
+						if heaps[qi].Len() < k {
+							skipRow = false
+							break
+						}
+						b, prunable := pqs[qi].ScoreUpperBound(s.corpus[i].Norm, s.corpus[i].ResNorm)
+						if !prunable || b > (*heaps[qi])[0].Score {
+							skipRow = false
+							break
+						}
+					}
+					if skipRow {
+						skips++
+						continue
+					}
+					s.quantizer.InnerProductPreparedBatchTo(dst, s.corpus[i], pqs)
+					for qi := range pqs {
+						pushHit(heaps[qi], k, i, dst[qi])
+					}
+				}
+				results[wi] = tile{heaps: heaps, skips: skips}
+			}(w, lo, hi)
+		}
+		wg.Wait()
+		for wi := range results {
+			s.pruneSkips += results[wi].skips
+		}
+		out := make([][]ScoredHit, len(pqs))
+		for qi := range pqs {
+			merged := newScoredHitHeap(k)
+			for wi := range results {
+				if results[wi].heaps == nil {
+					continue
+				}
+				for _, hit := range *results[wi].heaps[qi] {
+					pushHit(merged, k, hit.Index, hit.Score)
+				}
+			}
+			res := make([]ScoredHit, merged.Len())
+			copy(res, *merged)
+			sortScoredHits(res)
+			out[qi] = res
+		}
+		return out
+	}
 	heaps := make([]*scoredHitHeap, len(pqs))
 	for qi := range heaps {
-		heaps[qi] = &scoredHitHeap{}
+		heaps[qi] = newScoredHitHeap(k)
 	}
-	dst := make([]float32, len(pqs)) // reused per row
+	dst := make([]float32, len(pqs))
 	for i := range s.corpus {
-		if accept != nil && !accept(i) { // §7.4 pushdown, once per row
+		if accept != nil && !accept(i) {
 			continue
 		}
-		// Row prune (D3): skip the whole row only when EVERY query's own bound says
-		// it cannot displace that query's k-th member. Any prunable==false query, or
-		// any not-yet-full heap, forces the row to be scored — preserving each
-		// query's exactness (a query is skipped on a row only when its OWN bound says so).
 		skipRow := true
 		for qi := range pqs {
 			if heaps[qi].Len() < k {
@@ -562,11 +727,29 @@ func (s *defaultScorer) Close() error { return nil }
 // autoGPUScorer lazily initializes a CUDA GPU scorer on first use and
 // transparently degrades (returning nil -> caller falls back to parallel CPU
 // scorer) when CUDA is unavailable or unsupported for the collection config.
+// generationCorpusSetter is the generation-aware corpus seam: SetCorpusIfChanged
+// only invokes build when gen differs from the last applied generation, so
+// callers can pass a cheap snapshot builder without paying for it per query.
+type generationCorpusSetter interface {
+	SetCorpusIfChanged(gen uint64, build func() ([]turboquant.IPQuantized, []int))
+}
+
 type autoGPUScorer struct {
 	mu          sync.Mutex
 	quantizer   *turboquant.IPQuantizer
 	inner       Scorer
-	unavailable bool
+	// unavailable mirrors unavailableAtomic for collection.go, which reads
+	// ag.unavailable (bool) under ag.mu in searchVectorLocal. The atomic is
+	// authoritative for lock-free checks; both are set together under mu.
+	unavailable       bool
+	unavailableAtomic atomic.Bool
+	lastGen           uint64
+	hasGen            bool
+}
+
+func (a *autoGPUScorer) setUnavailableLocked() {
+	a.unavailable = true
+	a.unavailableAtomic.Store(true)
 }
 
 func newAutoGPUScorer(q *turboquant.IPQuantizer) *autoGPUScorer {
@@ -576,13 +759,13 @@ func newAutoGPUScorer(q *turboquant.IPQuantizer) *autoGPUScorer {
 func (a *autoGPUScorer) SetCorpus(corpus []turboquant.IPQuantized) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.unavailable || len(corpus) == 0 {
+	if a.unavailableAtomic.Load() || len(corpus) == 0 {
 		return
 	}
 	if a.inner == nil {
 		sc, err := newGPUScorer(a.quantizer, corpus)
 		if err != nil {
-			a.unavailable = true
+			a.setUnavailableLocked()
 			return
 		}
 		a.inner = sc
@@ -591,6 +774,39 @@ func (a *autoGPUScorer) SetCorpus(corpus []turboquant.IPQuantized) {
 	if cs, ok := a.inner.(corpusSetter); ok {
 		cs.SetCorpus(corpus)
 	}
+}
+
+func (a *autoGPUScorer) SetCorpusIfChanged(gen uint64, build func() ([]turboquant.IPQuantized, []int)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unavailableAtomic.Load() {
+		return
+	}
+	if a.hasGen && a.lastGen == gen {
+		return
+	}
+	if a.inner != nil {
+		if gs, ok := a.inner.(generationCorpusSetter); ok {
+			gs.SetCorpusIfChanged(gen, build)
+			a.lastGen, a.hasGen = gen, true
+			return
+		}
+	}
+	corpus, _ := build()
+	if len(corpus) == 0 {
+		return
+	}
+	if a.inner == nil {
+		sc, err := newGPUScorer(a.quantizer, corpus)
+		if err != nil {
+			a.setUnavailableLocked()
+			return
+		}
+		a.inner = sc
+	} else if cs, ok := a.inner.(corpusSetter); ok {
+		cs.SetCorpus(corpus)
+	}
+	a.lastGen, a.hasGen = gen, true
 }
 
 func (a *autoGPUScorer) ScoreTopK(pq turboquant.PreparedQuery, k int, accept func(i int) bool) []ScoredHit {
@@ -634,13 +850,34 @@ type scoredHitHeap []ScoredHit
 func (h scoredHitHeap) Len() int           { return len(h) }
 func (h scoredHitHeap) Less(i, j int) bool { return h[i].Score < h[j].Score }
 func (h scoredHitHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *scoredHitHeap) Push(x any)        { *h = append(*h, x.(ScoredHit)) }
-func (h *scoredHitHeap) Pop() any {
-	old := *h
-	n := len(old)
-	x := old[n-1]
-	*h = old[:n-1]
-	return x
+
+func (h *scoredHitHeap) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if !h.Less(i, p) {
+			break
+		}
+		h.Swap(i, p)
+		i = p
+	}
+}
+
+func (h *scoredHitHeap) siftDown(i int) {
+	n := len(*h)
+	for {
+		smallest := i
+		if l := 2*i + 1; l < n && h.Less(l, smallest) {
+			smallest = l
+		}
+		if r := 2*i + 2; r < n && h.Less(r, smallest) {
+			smallest = r
+		}
+		if smallest == i {
+			break
+		}
+		h.Swap(i, smallest)
+		i = smallest
+	}
 }
 
 func sortScoredHits(hits []ScoredHit) {

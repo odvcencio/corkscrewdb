@@ -28,14 +28,60 @@ func (p *orderPool) readCues(b []byte) error {
 		codes[prev] = true
 	}
 	p.angle, p.cues = theta, codes
+	p.hasCueBits = true
+	for raw := range codes {
+		a, k := raw/8192, raw%8192
+		if a == 0 {
+			p.cueUni[k>>6] |= 1 << (uint(k) & 63)
+			continue
+		}
+		code := int32(raw)
+		slot := cueSlot(code)
+		for p.cueBigram[slot] != 0 {
+			slot = (slot + 1) & 127
+		}
+		p.cueBigram[slot] = code
+	}
 	return nil
+}
+
+func cueSlot(code int32) int {
+	return int((uint32(code) * 2654435761) >> 25)
+}
+
+func (p *orderPool) hasCue(id int) bool {
+	if p.hasCueBits {
+		if id < 0 || id >= 8192 {
+			return false
+		}
+		return p.cueUni[id>>6]>>(uint(id)&63)&1 == 1
+	}
+	return p.cues[id]
+}
+
+func (p *orderPool) hasBigram(prev, id int) bool {
+	code := prev*8192 + id
+	if p.hasCueBits {
+		slot := cueSlot(int32(code))
+		for {
+			v := p.cueBigram[slot]
+			if v == 0 {
+				return false
+			}
+			if v == int32(code) {
+				return true
+			}
+			slot = (slot + 1) & 127
+		}
+	}
+	return p.cues[code]
 }
 
 // Apply at most one orthogonal rotation. Two texts shifted by the same
 // angle retain their relative cosine, and repeated cues do not compound.
 func (p *orderPool) rotate(sum *[512]float64, ids []int) {
 	for i, id := range ids {
-		if !p.cues[id] && (i == 0 || !p.cues[ids[i-1]*8192+id]) {
+		if !p.hasCue(id) && (i == 0 || !p.hasBigram(ids[i-1], id)) {
 			continue
 		}
 		u := max(0., float64(len(ids)-20)/24)

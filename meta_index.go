@@ -4,7 +4,7 @@ import (
 	"math/bits"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -32,7 +32,16 @@ func newRoaringBitset() *roaringBitset {
 
 func (b *roaringBitset) ensureChunk(ci int) *bitChunk {
 	if ci >= len(b.chunks) {
-		grow := make([]*bitChunk, ci+1)
+		// Exponential growth: doubling amortizes repeated reslicing when
+		// slots are set in increasing order.
+		newCap := len(b.chunks) * 2
+		if newCap <= ci {
+			newCap = ci + 1
+		}
+		if newCap < 16 {
+			newCap = 16
+		}
+		grow := make([]*bitChunk, newCap)
 		copy(grow, b.chunks)
 		b.chunks = grow
 	}
@@ -256,12 +265,16 @@ func (b *roaringBitset) Positions() []int {
 	return out
 }
 
+type sortedValsCache struct {
+	vals []string
+	gen  uint64
+}
+
 type metaKeyIndex struct {
-	mu         sync.Mutex
 	present    *roaringBitset
 	eq         map[string]*roaringBitset
-	sortedVals []string
-	valsDirty  bool
+	sortedVals atomic.Pointer[sortedValsCache]
+	gen        atomic.Uint64
 }
 
 func newMetaKeyIndex() *metaKeyIndex {
@@ -272,10 +285,9 @@ func newMetaKeyIndex() *metaKeyIndex {
 }
 
 func (mk *metaKeyIndex) sortedValues() []string {
-	mk.mu.Lock()
-	defer mk.mu.Unlock()
-	if !mk.valsDirty {
-		return mk.sortedVals
+	gen := mk.gen.Load()
+	if c := mk.sortedVals.Load(); c != nil && c.gen == gen {
+		return c.vals
 	}
 	vals := make([]string, 0, len(mk.eq))
 	for v, bs := range mk.eq {
@@ -284,8 +296,7 @@ func (mk *metaKeyIndex) sortedValues() []string {
 		}
 	}
 	sort.Strings(vals)
-	mk.sortedVals = vals
-	mk.valsDirty = false
+	mk.sortedVals.Store(&sortedValsCache{vals: vals, gen: gen})
 	return vals
 }
 
@@ -324,9 +335,7 @@ func (m *metaIndex) SetSlot(pos int, meta map[string]string) {
 		if bs == nil {
 			bs = newRoaringBitset()
 			ki.eq[v] = bs
-			ki.mu.Lock()
-			ki.valsDirty = true
-			ki.mu.Unlock()
+			ki.gen.Add(1)
 		}
 		bs.Set(pos)
 	}
@@ -345,9 +354,7 @@ func (m *metaIndex) ClearSlot(pos int, oldMeta map[string]string) {
 			bs.Clear(pos)
 			if bs.Count() == 0 {
 				delete(ki.eq, v)
-				ki.mu.Lock()
-				ki.valsDirty = true
-				ki.mu.Unlock()
+				ki.gen.Add(1)
 			}
 		}
 		if ki.present.Count() == 0 {
@@ -365,6 +372,15 @@ func (m *metaIndex) LiveCount() int {
 
 // Match evaluates filters against the roaring metadata index, returning the
 // matching live slot bitset and the total live entry count.
+// Match evaluates filters against the roaring metadata index, returning the
+// matching live slot bitset and the total live entry count.
+//
+// Positive (non-Neq) filters are evaluated in ascending Count() (selectivity)
+// order; filterNeq filters are applied last. owned tracks whether cur is a
+// private bitset safe to mutate in place: borrowed index bitsets (single
+// filterEq / empty filterPrefix) are returned read-only directly without a
+// Clone, and union bitsets are never double-cloned (a freshly built owned
+// union becomes cur as-is).
 func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, totalLive int) {
 	if m == nil {
 		return nil, 0
@@ -373,18 +389,25 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 	if totalLive == 0 || len(filters) == 0 {
 		return m.live.Clone(), totalLive
 	}
-
-	var cur *roaringBitset
+	type stepInfo struct {
+		bs    *roaringBitset
+		owned bool
+	}
+	var positives []stepInfo
+	var neqs []FilterOption
 	for _, f := range filters {
+		if f.op == filterNeq {
+			neqs = append(neqs, f)
+			continue
+		}
 		var step *roaringBitset
+		var owned bool
 		switch f.op {
 		case filterEq:
 			ki := m.byKey[f.key]
 			if f.value == "" {
-				// Preserve existing matchesFilters(meta, Filter(k, "")) semantics:
-				// matches any live entry with non-nil meta where meta[k] == ""
-				// (either key absent or key explicitly "").
 				step = m.hasMeta.Clone()
+				owned = true
 				if ki != nil {
 					step.AndNotInPlace(ki.present)
 					if eqEmpty := ki.eq[""]; eqEmpty != nil {
@@ -393,42 +416,13 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 				}
 			} else if ki != nil {
 				if bs := ki.eq[f.value]; bs != nil {
-					step = bs
+					step = bs // borrowed, read-only
 				} else {
 					return newRoaringBitset(), totalLive
 				}
 			} else {
 				return newRoaringBitset(), totalLive
 			}
-
-		case filterNeq:
-			// Matches every live slot EXCEPT those where meta[key] == value
-			// (matching FilterNotEqual semantics: nil/missing key != non-empty value;
-			// if value == "", matches entries where key is present with non-empty val
-			// OR meta == nil).
-			if cur == nil {
-				cur = m.live.Clone()
-			}
-			if ki := m.byKey[f.key]; ki != nil {
-				if f.value == "" {
-					// Exclude entries where meta != nil and meta[key] == "".
-					excl := m.hasMeta.Clone()
-					excl.AndNotInPlace(ki.present)
-					if eqEmpty := ki.eq[""]; eqEmpty != nil {
-						excl.OrInPlace(eqEmpty)
-					}
-					cur.AndNotInPlace(excl)
-				} else if bs := ki.eq[f.value]; bs != nil {
-					cur.AndNotInPlace(bs)
-				}
-			} else if f.value == "" {
-				cur.AndNotInPlace(m.hasMeta)
-			}
-			if cur.Count() == 0 {
-				return cur, totalLive
-			}
-			continue
-
 		case filterIn:
 			ki := m.byKey[f.key]
 			if ki == nil || len(f.values) == 0 {
@@ -443,15 +437,14 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 			if union.Count() == 0 {
 				return union, totalLive
 			}
-			step = union
-
+			step, owned = union, true
 		case filterPrefix:
 			ki := m.byKey[f.key]
 			if ki == nil {
 				return newRoaringBitset(), totalLive
 			}
 			if f.value == "" {
-				step = ki.present
+				step = ki.present // borrowed, read-only
 			} else {
 				vals := ki.sortedValues()
 				start := sort.SearchStrings(vals, f.value)
@@ -465,9 +458,8 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 				if union.Count() == 0 {
 					return union, totalLive
 				}
-				step = union
+				step, owned = union, true
 			}
-
 		case filterRange:
 			ki := m.byKey[f.key]
 			if ki == nil {
@@ -488,19 +480,63 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 			if union.Count() == 0 {
 				return union, totalLive
 			}
-			step = union
+			step, owned = union, true
+		default:
+			step, owned = newRoaringBitset(), true
 		}
-
+		positives = append(positives, stepInfo{bs: step, owned: owned})
+	}
+	// Ascending Count() order: most selective first, so early exits are cheap.
+	sort.SliceStable(positives, func(i, j int) bool {
+		return positives[i].bs.Count() < positives[j].bs.Count()
+	})
+	var cur *roaringBitset
+	owned := false
+	for i, p := range positives {
 		if cur == nil {
-			cur = step.Clone()
+			needClone := !p.owned && (i+1 < len(positives) || len(neqs) > 0)
+			if needClone {
+				cur = p.bs.Clone()
+				owned = true
+			} else {
+				cur, owned = p.bs, p.owned
+			}
 		} else {
-			cur.AndInPlace(step)
+			cur.AndInPlace(p.bs)
 		}
 		if cur.Count() == 0 {
 			return cur, totalLive
 		}
 	}
-
+	// filterNeq last.
+	if len(neqs) > 0 {
+		if cur == nil {
+			cur = m.live.Clone()
+			owned = true
+		} else if !owned {
+			cur = cur.Clone()
+			owned = true
+		}
+		for _, f := range neqs {
+			if ki := m.byKey[f.key]; ki != nil {
+				if f.value == "" {
+					excl := m.hasMeta.Clone()
+					excl.AndNotInPlace(ki.present)
+					if eqEmpty := ki.eq[""]; eqEmpty != nil {
+						excl.OrInPlace(eqEmpty)
+					}
+					cur.AndNotInPlace(excl)
+				} else if bs := ki.eq[f.value]; bs != nil {
+					cur.AndNotInPlace(bs)
+				}
+			} else if f.value == "" {
+				cur.AndNotInPlace(m.hasMeta)
+			}
+			if cur.Count() == 0 {
+				return cur, totalLive
+			}
+		}
+	}
 	if cur == nil {
 		return m.live.Clone(), totalLive
 	}

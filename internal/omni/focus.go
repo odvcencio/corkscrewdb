@@ -2,8 +2,39 @@ package omni
 
 import (
 	"math"
+	"math/bits"
+	"sync"
 	"unicode/utf8"
 )
+
+// focusScratch holds zero per-call map allocations for poolOrdered on
+// ordered models (vocab is exactly 8192). freq/cos are only touched for
+// ids in uniq, so reset is O(U), not O(8192).
+type focusScratch struct {
+	freq  [8192]int
+	cos   [8192]float64
+	uniq  [8192]int
+	nuniq int
+}
+
+var focusScratchPool = sync.Pool{New: func() any { return new(focusScratch) }}
+
+func (s *focusScratch) reset() {
+	for _, id := range s.uniq[:s.nuniq] {
+		s.freq[id] = 0
+		s.cos[id] = 0
+	}
+	s.nuniq = 0
+}
+
+// invSqrtRep[c] == 1/math.Sqrt(float64(c))-1 for 1<=c<256, computed with the
+// identical expression as the inline path so values are bit-identical.
+var invSqrtRep = func() (t [256]float64) {
+	for c := 1; c < 256; c++ {
+		t[c] = 1/math.Sqrt(float64(c)) - 1
+	}
+	return
+}()
 
 // Match training's ASCII number and one-character punctuation flags.
 func wordKind(s string) (features [3]float64) {
@@ -88,7 +119,7 @@ func (m *Model) denseCoherence(freq map[int]int, cos map[int]float64) {
 		for pos, bits := range m.signs(id) {
 			chunk := total[pos*64:][:64]
 			for j := range chunk {
-				chunk[j] += w * sign(bits)
+				chunk[j] += [2]float64{-w, w}[bits&1]
 				bits >>= 1
 			}
 		}
@@ -100,7 +131,7 @@ func (m *Model) denseCoherence(freq map[int]int, cos map[int]float64) {
 			for _, value := range total[pos*64:][:64] {
 				// Multiply the residual by this row's sign. Its square
 				// is unchanged and the norm avoids subtracting large sums.
-				d := value*sign(bits) - w
+				d := value*[2]float64{-1, 1}[bits&1] - w
 				dot += d
 				size += d * d
 				bits >>= 1
@@ -108,6 +139,84 @@ func (m *Model) denseCoherence(freq map[int]int, cos map[int]float64) {
 		}
 		if size > 512*1e-6 {
 			cos[id] = min(1., max(-1., dot/math.Sqrt(size*512)))
+		}
+	}
+}
+
+func (m *Model) coherenceScratch(s *focusScratch) {
+	if s.nuniq < 2 {
+		return
+	}
+	if s.nuniq <= pairLimit && m.pairCoherenceScratch(s) {
+		return
+	}
+	m.denseCoherenceScratch(s)
+}
+
+func (m *Model) pairCoherenceScratch(s *focusScratch) bool {
+	var signs [pairLimit]signRow
+	var weights, dots [pairLimit]float64
+	var tokens [pairLimit]int
+	n := s.nuniq
+	mass := 0.
+	for i, id := range s.uniq[:n] {
+		w := float64(m.scales[id]) * float64(s.freq[id])
+		mass += w
+		if mass > 512 || math.Trunc(w*8192) != w*8192 {
+			return false
+		}
+		signs[i], tokens[i], weights[i] = m.signs(id), id, w
+	}
+	for i := 0; i < n; i++ {
+		for j := 0; j < i; j++ {
+			a, b := &signs[i], &signs[j]
+			d := bits.OnesCount64(a[0]^b[0]) + bits.OnesCount64(a[1]^b[1]) +
+				bits.OnesCount64(a[2]^b[2]) + bits.OnesCount64(a[3]^b[3]) +
+				bits.OnesCount64(a[4]^b[4]) + bits.OnesCount64(a[5]^b[5]) +
+				bits.OnesCount64(a[6]^b[6]) + bits.OnesCount64(a[7]^b[7])
+			dot := float64(512 - 2*d)
+			dots[i] += dot * weights[j]
+			dots[j] += dot * weights[i]
+		}
+	}
+	norm := 0.
+	for i, w := range weights[:n] {
+		norm += w * (dots[i] + 512*w)
+	}
+	for i, w := range weights[:n] {
+		residual := norm - w*(2*dots[i]+512*w)
+		if residual > 512e-6 {
+			s.cos[tokens[i]] = min(1., max(-1., dots[i]/math.Sqrt(residual*512)))
+		}
+	}
+	return true
+}
+
+func (m *Model) denseCoherenceScratch(s *focusScratch) {
+	var total [512]float64
+	for _, id := range s.uniq[:s.nuniq] {
+		w := float64(s.freq[id]) * float64(m.scales[id])
+		for pos, bits := range m.signs(id) {
+			chunk := total[pos*64:][:64]
+			for j := range chunk {
+				chunk[j] += [2]float64{-w, w}[bits&1]
+				bits >>= 1
+			}
+		}
+	}
+	for _, id := range s.uniq[:s.nuniq] {
+		w := float64(s.freq[id]) * float64(m.scales[id])
+		dot, size := 0., 0.
+		for pos, bits := range m.signs(id) {
+			for _, value := range total[pos*64:][:64] {
+				d := value*[2]float64{-1, 1}[bits&1] - w
+				dot += d
+				size += d * d
+				bits >>= 1
+			}
+		}
+		if size > 512*1e-6 {
+			s.cos[id] = min(1., max(-1., dot/math.Sqrt(size*512)))
 		}
 	}
 }

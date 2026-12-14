@@ -5,6 +5,7 @@ package corkscrewdb
 import (
 	"math"
 	"math/bits"
+	"sync/atomic"
 
 	"m31labs.dev/turboquant"
 )
@@ -20,6 +21,9 @@ type gpuScorer struct {
 	scorer         *turboquant.GPUPreparedScorer
 	corpusLen      int
 	corpusFingerprint uint64
+	unavailable       atomic.Bool
+	lastGen           uint64
+	hasGen            bool
 }
 
 // newGPUScorer uploads the corpus to the device. It returns the same
@@ -77,10 +81,11 @@ func gpuCorpusFingerprint(corpus []turboquant.IPQuantized) uint64 {
 func (g *gpuScorer) SetCorpus(corpus []turboquant.IPQuantized) {
 	fp := gpuCorpusFingerprint(corpus)
 	if fp == g.corpusFingerprint {
-		return // content unchanged; device scorer is still valid
+		return
 	}
 	sc, err := g.quantizer.NewGPUPreparedScorer(corpus)
 	if err != nil {
+		g.unavailable.Store(true)
 		return
 	}
 	if g.scorer != nil {
@@ -89,6 +94,19 @@ func (g *gpuScorer) SetCorpus(corpus []turboquant.IPQuantized) {
 	g.scorer = sc
 	g.corpusLen = len(corpus)
 	g.corpusFingerprint = fp
+	g.hasGen = false
+}
+
+func (g *gpuScorer) SetCorpusIfChanged(gen uint64, build func() ([]turboquant.IPQuantized, []int)) {
+	if g.hasGen && g.lastGen == gen {
+		return
+	}
+	corpus, _ := build()
+	if len(corpus) == 0 {
+		return
+	}
+	g.SetCorpus(corpus)
+	g.lastGen, g.hasGen = gen, true
 }
 
 func (g *gpuScorer) ScoreTopK(pq turboquant.PreparedQuery, k int, accept func(i int) bool) []ScoredHit {

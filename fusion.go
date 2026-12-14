@@ -29,45 +29,64 @@ type WeightedFusion struct {
 
 // fusedAccumulator collects per-id fused scores plus the first-seen
 // Text/Metadata/Version (first ranking, in argument order, that contained the
-// id).
+// id). One pre-sized idxByID map plus flat parallel slices: first[i] is the
+// first-seen result for the id at scores[i], and its ID is the insertion-order
+// key, so no separate order/score/first maps are needed.
 type fusedAccumulator struct {
-	order []string // insertion order for stable, deterministic materialization
-	score map[string]float64
-	first map[string]SearchResult
+	idxByID map[string]int
+	scores  []float64
+	first   []SearchResult
 }
 
 func newFusedAccumulator() *fusedAccumulator {
+	return newFusedAccumulatorSized(0)
+}
+
+func newFusedAccumulatorSized(capacityHint int) *fusedAccumulator {
+	if capacityHint < 0 {
+		capacityHint = 0
+	}
 	return &fusedAccumulator{
-		score: make(map[string]float64),
-		first: make(map[string]SearchResult),
+		idxByID: make(map[string]int, capacityHint),
+		scores:  make([]float64, 0, capacityHint),
+		first:   make([]SearchResult, 0, capacityHint),
 	}
 }
 
 func (a *fusedAccumulator) add(r SearchResult, contribution float64) {
-	if _, seen := a.score[r.ID]; !seen {
-		a.order = append(a.order, r.ID)
-		a.first[r.ID] = r
+	if idx, seen := a.idxByID[r.ID]; seen {
+		a.scores[idx] += contribution
+		return
 	}
-	a.score[r.ID] += contribution
+	a.idxByID[r.ID] = len(a.scores)
+	a.scores = append(a.scores, contribution)
+	a.first = append(a.first, r)
 }
 
 func (a *fusedAccumulator) materialize() []SearchResult {
-	if len(a.order) == 0 {
+	if len(a.scores) == 0 {
 		return nil
 	}
-	out := make([]SearchResult, 0, len(a.order))
-	for _, id := range a.order {
-		src := a.first[id]
-		out = append(out, SearchResult{
-			ID:       id,
-			Score:    float32(a.score[id]),
+	out := make([]SearchResult, len(a.scores))
+	for i, src := range a.first {
+		out[i] = SearchResult{
+			ID:       src.ID,
+			Score:    float32(a.scores[i]),
 			Text:     src.Text,
 			Metadata: src.Metadata,
 			Version:  src.Version,
-		})
+		}
 	}
 	sortSearchResults(out)
 	return out
+}
+
+func fusedCapacity(rankings [][]SearchResult) int {
+	total := 0
+	for _, r := range rankings {
+		total += len(r)
+	}
+	return total
 }
 
 func allEmpty(rankings [][]SearchResult) bool {
@@ -87,7 +106,7 @@ func (p RRFFusion) fuse(rankings ...[]SearchResult) []SearchResult {
 	if k <= 0 {
 		k = 60
 	}
-	acc := newFusedAccumulator()
+	acc := newFusedAccumulatorSized(fusedCapacity(rankings))
 	for _, ranking := range rankings {
 		for pos, r := range ranking {
 			acc.add(r, 1.0/float64(k+pos+1))
@@ -100,8 +119,8 @@ func (p WeightedFusion) fuse(rankings ...[]SearchResult) []SearchResult {
 	if allEmpty(rankings) {
 		return nil
 	}
-	weights := []float64{float64(p.Dense), float64(p.Sparse), float64(p.BM25)}
-	acc := newFusedAccumulator()
+	weights := [3]float64{float64(p.Dense), float64(p.Sparse), float64(p.BM25)}
+	acc := newFusedAccumulatorSized(fusedCapacity(rankings))
 	for slot, ranking := range rankings {
 		var w float64
 		if slot < len(weights) {

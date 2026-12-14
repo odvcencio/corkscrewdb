@@ -2,6 +2,7 @@ package corkscrewdb
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"m31labs.dev/turboquant"
@@ -42,24 +43,33 @@ type matryoshkaIndex struct {
 	quantizer       *turboquant.MatryoshkaIPQuantizer
 	corpus          *turboquant.MatryoshkaCorpus
 	rowToID         []string
+	rowToSlot       []int // corpus row -> flat entry slot, synced with flat.mutationGen (flatGen)
+	flatGen         uint64
 	deadRows        []bool
 	deadCount       int
 	idToRow         map[string]int
 	codesByID       map[string]turboquant.MatryoshkaIPQuantized
 	dirty           bool
+	pqPool          sync.Pool // *turboquant.MatryoshkaPreparedQuery
 }
 
 func newMatryoshkaIndex(spec turboquant.MatryoshkaSpec, seed int64, shortlistFactor int) *matryoshkaIndex {
 	if shortlistFactor <= 0 {
 		shortlistFactor = 6
 	}
-	return &matryoshkaIndex{
+	mi := &matryoshkaIndex{
 		spec:            spec,
 		shortlistFactor: shortlistFactor,
 		quantizer:       turboquant.NewMatryoshkaIPWithSeed(spec, seed),
 		idToRow:         make(map[string]int),
 		codesByID:       make(map[string]turboquant.MatryoshkaIPQuantized),
 	}
+	q := mi.quantizer
+	mi.pqPool.New = func() any {
+		mpq := q.AllocPreparedQuery()
+		return &mpq
+	}
+	return mi
 }
 
 func (m *matryoshkaIndex) markDirty() {
@@ -133,6 +143,7 @@ func (m *matryoshkaIndex) recordCode(id string, qx turboquant.MatryoshkaIPQuanti
 		newRow := m.corpus.Len()
 		m.corpus.Append(qx)
 		m.rowToID = append(m.rowToID, id)
+		m.rowToSlot = append(m.rowToSlot, -1) // unknown until next search syncs with flat
 		m.deadRows = append(m.deadRows, false)
 		m.idToRow[id] = newRow
 	}
@@ -180,6 +191,8 @@ func (m *matryoshkaIndex) loadCachedCodes(codes map[string]turboquant.Matryoshka
 	}
 	m.corpus = nil
 	m.rowToID = nil
+	m.rowToSlot = nil
+	m.flatGen = 0
 	m.deadRows = nil
 	m.deadCount = 0
 	m.idToRow = make(map[string]int, len(codes))
@@ -250,6 +263,8 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 	if liveCount == 0 {
 		m.corpus = nil
 		m.rowToID = nil
+		m.rowToSlot = nil
+		m.flatGen = flat.mutationGen
 		m.deadRows = nil
 		m.deadCount = 0
 		m.idToRow = make(map[string]int)
@@ -258,6 +273,7 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 	}
 	corpus := turboquant.NewMatryoshkaCorpusCap(m.quantizer, liveCount)
 	rowToID := make([]string, 0, liveCount)
+	rowToSlot := make([]int, 0, liveCount)
 	deadRows := make([]bool, 0, liveCount)
 	idToRow := make(map[string]int, liveCount)
 	for i := range flat.entries {
@@ -280,15 +296,41 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 		row := corpus.Len()
 		corpus.Append(qx)
 		rowToID = append(rowToID, e.id)
+		rowToSlot = append(rowToSlot, i)
 		deadRows = append(deadRows, false)
 		idToRow[e.id] = row
 	}
 	m.corpus = corpus
 	m.rowToID = rowToID
+	m.rowToSlot = rowToSlot
+	m.flatGen = flat.mutationGen
 	m.deadRows = deadRows
 	m.deadCount = 0
 	m.idToRow = idToRow
 	m.dirty = false
+}
+
+// search executes the two-stage Matryoshka prefix funnel (Stage 1: L1-resident
+// SIMD FastScan over B0 -> Stage 2: exact expansion across B1..Bm). Supports
+// full-dim queries as well as any valid prefix dimension in spec.PrefixDims().
+// Caller holds flat.mu.RLock().
+// ensureRowToSlotLocked syncs rowToSlot with flat.mutationGen. Caller holds
+// m.mu (write) and flat.mu.RLock(). After this, row->slot is O(1) indexing
+// instead of a flat.idIndex string-map lookup per row.
+func (m *matryoshkaIndex) ensureRowToSlotLocked(flat *index) {
+	if len(m.rowToSlot) == len(m.rowToID) && m.flatGen == flat.mutationGen {
+		return
+	}
+	slotOf := make([]int, len(m.rowToID))
+	for row, id := range m.rowToID {
+		if slot, ok := flat.idIndex[id]; ok {
+			slotOf[row] = slot
+		} else {
+			slotOf[row] = -1
+		}
+	}
+	m.rowToSlot = slotOf
+	m.flatGen = flat.mutationGen
 }
 
 // search executes the two-stage Matryoshka prefix funnel (Stage 1: L1-resident
@@ -319,8 +361,32 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 	if corpus == nil || corpus.Len() == 0 {
 		return nil, nil
 	}
+	// Sync rowToSlot under write lock if flat mutated since last search.
+	// Upgrade only when stale to keep the common path on RLock.
+	if len(m.rowToSlot) != len(m.rowToID) || m.flatGen != flat.mutationGen {
+		m.mu.RUnlock()
+		m.mu.Lock()
+		m.ensureRowToSlotLocked(flat)
+		m.mu.Unlock()
+		m.mu.RLock()
+		corpus = m.corpus
+		if corpus == nil || corpus.Len() == 0 {
+			return nil, nil
+		}
+	}
 
-	mpq := m.quantizer.PrepareQuery(query)
+	// Pool the MatryoshkaPreparedQuery (AllocPreparedQuery + PrepareQueryTo).
+	var mpqPtr *turboquant.MatryoshkaPreparedQuery
+	if pooled := m.pqPool.Get(); pooled != nil {
+		mpqPtr = pooled.(*turboquant.MatryoshkaPreparedQuery)
+	} else {
+		fresh := m.quantizer.AllocPreparedQuery()
+		mpqPtr = &fresh
+	}
+	m.quantizer.PrepareQueryTo(mpqPtr, query)
+	mpq := *mpqPtr
+	defer m.pqPool.Put(mpqPtr)
+
 	shortlistK := k * m.shortlistFactor
 	if shortlistK < 64 {
 		shortlistK = 64
@@ -328,26 +394,90 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 	if shortlistK > corpus.Len() {
 		shortlistK = corpus.Len()
 	}
+	stage1K := shortlistK
+	if numBands == 1 {
+		stage1K = k
+	}
+
+	acceptRow := func(row int) bool {
+		if row < 0 || row >= len(m.deadRows) || m.deadRows[row] {
+			return false
+		}
+		if row >= len(m.rowToSlot) {
+			return false
+		}
+		slot := m.rowToSlot[row]
+		if slot < 0 || slot >= len(flat.entries) {
+			return false
+		}
+		e := &flat.entries[slot]
+		if e.child || e.dead {
+			return false
+		}
+		if filterBits != nil && !filterBits.Contains(slot) {
+			return false
+		}
+		return true
+	}
 
 	var hits []turboquant.FastScanHit
-	if filterBits != nil || m.deadCount > 0 {
-		acceptRow := func(row int) bool {
-			if row < 0 || row >= len(m.deadRows) || m.deadRows[row] {
-				return false
+	// Parallel Stage-1 B0 via BandFastScan(0).ScoreRangeTo across workers.
+	if fs := corpus.BandFastScan(0); fs != nil && len(mpq.BandFast) > 0 && fs.Len() == corpus.Len() {
+		n := corpus.Len()
+		scores := make([]float32, n)
+		fq := mpq.BandFast[0]
+		numBlocks := fs.NumBlocks()
+		workers := runtime.GOMAXPROCS(0)
+		if numBlocks >= 16 && workers > 1 {
+			if workers > numBlocks/4 {
+				workers = numBlocks / 4
+				if workers < 1 {
+					workers = 1
+				}
 			}
-			slot, exists := flat.idIndex[m.rowToID[row]]
-			if !exists || slot < 0 || slot >= len(flat.entries) {
-				return false
+			blocksPerWorker := (numBlocks + workers - 1) / workers
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				sb := w * blocksPerWorker
+				if sb >= numBlocks {
+					break
+				}
+				eb := sb + blocksPerWorker
+				if eb > numBlocks {
+					eb = numBlocks
+				}
+				wg.Add(1)
+				go func(startB, endB int) {
+					defer wg.Done()
+					startIdx := startB * turboquant.FastScanBlockSize
+					endIdx := endB * turboquant.FastScanBlockSize
+					if endIdx > n {
+						endIdx = n
+					}
+					fs.ScoreRangeTo(scores[startIdx:endIdx], fq, startB, endB)
+				}(sb, eb)
 			}
-			e := &flat.entries[slot]
-			if e.child || e.dead {
-				return false
-			}
-			if filterBits != nil && !filterBits.Contains(slot) {
-				return false
-			}
-			return true
+			wg.Wait()
+		} else if numBlocks > 0 {
+			fs.ScoreRangeTo(scores, fq, 0, numBlocks)
 		}
+		heap := &scoredHitHeap{}
+		for row := 0; row < n; row++ {
+			if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
+				continue
+			}
+			pushHit(heap, stage1K, row, scores[row])
+		}
+		cands := make([]turboquant.FastScanHit, heap.Len())
+		for i, hh := range *heap {
+			cands[i] = turboquant.FastScanHit{Index: hh.Index, Score: hh.Score}
+		}
+		if numBands == 1 {
+			hits = cands
+		} else {
+			hits = corpus.ExpandTopK(cands, mpq, k)
+		}
+	} else if filterBits != nil || m.deadCount > 0 {
 		if numBands == 1 {
 			hits = corpus.ShortlistPrefixFiltered(mpq, 1, k, acceptRow)
 		} else {
@@ -364,11 +494,11 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 
 	out := make([]ScoredHit, 0, len(hits))
 	for _, h := range hits {
-		if h.Index < 0 || h.Index >= len(m.rowToID) {
+		if h.Index < 0 || h.Index >= len(m.rowToSlot) {
 			continue
 		}
-		slot, exists := flat.idIndex[m.rowToID[h.Index]]
-		if !exists || slot < 0 || slot >= len(flat.entries) {
+		slot := m.rowToSlot[h.Index]
+		if slot < 0 || slot >= len(flat.entries) {
 			continue
 		}
 		e := &flat.entries[slot]

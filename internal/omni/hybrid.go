@@ -171,6 +171,26 @@ func validHybrid(row []byte) bool {
 	return true
 }
 
+// score3f is score3 with the query pre-converted to float64 once outside
+// the row loop. float64(float32) conversion is exact, so results match.
+func score3f(q []float64, row []byte) float64 {
+	dot, norm := 0., 0
+	for i := 0; i < vectorBytes; i += 3 {
+		v := uint32(row[i]) | uint32(row[i+1])<<8 | uint32(row[i+2])<<16
+		a, b, c, d := &threeBitPairs[v&63], &threeBitPairs[(v>>6)&63], &threeBitPairs[(v>>12)&63], &threeBitPairs[v>>18]
+		dot += q[0]*a.a + q[1]*a.b
+		dot += q[2]*b.a + q[3]*b.b
+		dot += q[4]*c.a + q[5]*c.b
+		dot += q[6]*d.a + q[7]*d.b
+		norm += a.norm + b.norm + c.norm + d.norm
+		q = q[8:]
+	}
+	if norm == 0 {
+		return 0
+	}
+	return max(-1, min(1, dot/math.Sqrt(float64(norm))))
+}
+
 func score3(q []float32, row []byte) float64 {
 	dot, norm := 0., 0
 	for i := 0; i < vectorBytes; i += 3 {
