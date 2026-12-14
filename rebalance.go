@@ -2,12 +2,33 @@ package corkscrewdb
 
 import (
 	"errors"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	walpkg "m31labs.dev/corkscrewdb/wal"
 )
+
+// runTargetsParallel invokes fn for every target concurrently (one
+// goroutine per target — rebalance fan-out is cluster-sized) and returns
+// per-target errors in target order. Callers join on all results before
+// inspecting errors, which preserves the 2PC phase barriers: no Pull runs
+// until every Freeze has settled, no Prune until every Commit has settled.
+func runTargetsParallel(targets []string, fn func(target string) error) []error {
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(i int, target string) {
+			defer wg.Done()
+			errs[i] = fn(target)
+		}(i, target)
+	}
+	wg.Wait()
+	return errs
+}
 
 // RebalanceShards applies a new explicit shard layout to the local node.
 // The gaining node should run this before the losing node so snapshot+WAL
@@ -82,15 +103,28 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 	losers, gainers := db.rebalanceRoles(l0, l1)
 
 	// --- Freeze sub-phase: every loser installs the range freeze and ACKs. ---
+	// Freezes run concurrently; runTargetsParallel joins all of them, so the
+	// barrier hook below still fires only after every ACK is in (strict
+	// barrier before any Pull).
+	freezeErrs := runTargetsParallel(losers, func(target string) error {
+		return db.freezeTarget(target, epoch, l1, coord)
+	})
 	frozen := make([]string, 0, len(losers))
-	for _, target := range losers {
-		if err := db.freezeTarget(target, epoch, l1, coord); err != nil {
-			// Roll back every loser that already froze (including the coordinator
-			// if it froze locally), then surface the error.
-			db.abortAll(frozen, epoch)
-			return err
+	var freezeErr error
+	for i, target := range losers {
+		if freezeErrs[i] != nil {
+			if freezeErr == nil {
+				freezeErr = freezeErrs[i]
+			}
+			continue
 		}
 		frozen = append(frozen, target)
+	}
+	if freezeErr != nil {
+		// Roll back every loser that froze (including the coordinator if it
+		// froze locally), then surface the error.
+		db.abortAll(frozen, epoch)
+		return freezeErr
 	}
 
 	// --- Barrier: every freeze ACK is in before any gainer pulls (§5.2.1). ---
@@ -99,18 +133,42 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 	}
 
 	// --- Pull sub-phase: every gainer pulls moving data from the frozen losers. ---
+	// Pulls run concurrently in production. When test hooks are installed the
+	// pulls stay sequential so beforePull interleavings remain deterministic.
 	prepared := make([]string, 0, len(gainers))
-	for _, target := range gainers {
-		if db.rebalanceHooks != nil && db.rebalanceHooks.beforePull != nil {
-			db.rebalanceHooks.beforePull(target)
+	if db.rebalanceHooks != nil {
+		for _, target := range gainers {
+			if db.rebalanceHooks.beforePull != nil {
+				db.rebalanceHooks.beforePull(target)
+			}
+			if err := db.pullTarget(target, epoch, l1, coord); err != nil {
+				// Abort every FROZEN loser AND every PREPARED gainer (the frozen
+				// loser MUST be unfrozen, §5.4 row 2).
+				db.abortAll(unionTargets(frozen, prepared), epoch)
+				return err
+			}
+			prepared = append(prepared, target)
 		}
-		if err := db.pullTarget(target, epoch, l1, coord); err != nil {
+	} else {
+		pullErrs := runTargetsParallel(gainers, func(target string) error {
+			return db.pullTarget(target, epoch, l1, coord)
+		})
+		var pullErr error
+		for i, target := range gainers {
+			if pullErrs[i] != nil {
+				if pullErr == nil {
+					pullErr = pullErrs[i]
+				}
+				continue
+			}
+			prepared = append(prepared, target)
+		}
+		if pullErr != nil {
 			// Abort every FROZEN loser AND every PREPARED gainer (the frozen loser
 			// MUST be unfrozen, §5.4 row 2).
 			db.abortAll(unionTargets(frozen, prepared), epoch)
-			return err
+			return pullErr
 		}
-		prepared = append(prepared, target)
 	}
 
 	// --- Durable decide: write the commit record BEFORE applying L1 to self. ---
@@ -223,30 +281,42 @@ func (db *DB) pullTarget(target string, epoch uint64, l1 []ShardAssignment, coor
 // idempotent and retried; a committed participant is never rolled back. A
 // stale-epoch rejection means a force-abort superseded this rebalance — the
 // coordinator treats the whole rebalance as aborted (§5.6).
+// commitAll sends Commit to every target concurrently, applying L1 +
+// unfreezing. Commit is idempotent and retried; a committed participant is
+// never rolled back. A stale-epoch rejection from any participant means a
+// force-abort superseded this rebalance — the coordinator treats the whole
+// rebalance as aborted (§5.6): it clears its in-flight state and surfaces
+// the stale error (and does NOT proceed to Prune; OrchestrateRebalance
+// returns the error). Other failures surface the first error in target
+// order; the durable decide already linearized the commit, so attempting
+// every participant is safe (retry converges the rest).
 func (db *DB) commitAll(targets []string, epoch uint64, l1 []ShardAssignment) error {
-	for _, target := range targets {
-		if target == db.localMemberID() {
-			if err := db.applyShardLayout(l1, epoch); err != nil {
-				return err
-			}
-			continue
+	local := db.localMemberID()
+	errs := runTargetsParallel(targets, func(target string) error {
+		if target == local {
+			return db.applyShardLayout(l1, epoch)
 		}
 		client, err := db.peerClient(target)
 		if err != nil {
 			return err
 		}
-		if err := client.CommitRebalance(l1, epoch); err != nil {
-			if errors.Is(err, ErrStaleEpoch) {
-				// A higher epoch (force-abort) won on this participant. Per the
-				// monotonic-epoch invariant, force-abort wins: the coordinator
-				// stops orchestrating, returns to IDLE (clearing the in-flight
-				// COMMITTING state), and surfaces the error. It does NOT proceed
-				// to Prune. Recovery — not this in-flight loop — is the authority
-				// on the final layout, deferring to whichever epoch is highest in
-				// the durable floor (§5.6).
-				db.clearRebalance()
-				return err
-			}
+		return client.CommitRebalance(l1, epoch)
+	})
+	for _, err := range errs {
+		if errors.Is(err, ErrStaleEpoch) {
+			// A higher epoch (force-abort) won on this participant. Per the
+			// monotonic-epoch invariant, force-abort wins: the coordinator
+			// stops orchestrating, returns to IDLE (clearing the in-flight
+			// COMMITTING state), and surfaces the error. Recovery — not this
+			// in-flight loop — is the authority on the final layout,
+			// deferring to whichever epoch is highest in the durable floor
+			// (§5.6).
+			db.clearRebalance()
+			return err
+		}
+	}
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}
@@ -255,43 +325,47 @@ func (db *DB) commitAll(targets []string, epoch uint64, l1 []ShardAssignment) er
 
 // pruneAll sends Prune to every target (idempotent; failures are logged via the
 // returned best-effort and do not fail the committed rebalance).
+// pruneAll sends Prune to every target concurrently (idempotent; failures
+// are best-effort and do not fail the committed rebalance).
 func (db *DB) pruneAll(targets []string, epoch uint64, l1 []ShardAssignment) {
-	for _, target := range targets {
-		if target == db.localMemberID() {
-			_ = db.pruneUnownedData(l1)
-			continue
+	local := db.localMemberID()
+	_ = runTargetsParallel(targets, func(target string) error {
+		if target == local {
+			return db.pruneUnownedData(l1)
 		}
 		client, err := db.peerClient(target)
 		if err != nil {
-			continue
+			return err
 		}
-		_ = client.PruneRebalance(l1, epoch)
-	}
+		return client.PruneRebalance(l1, epoch)
+	})
 }
 
 // abortAll broadcasts Abort to the given targets (FROZEN/PREPARED participants),
 // reverting them to L0. A frozen loser MUST be reached so it unfreezes (§5.4).
 // The coordinator's own in-flight state is ALWAYS reverted, even if it never
 // appeared in the targets list (it installs coordinator state up front).
+// abortAll broadcasts Abort concurrently to the given remote targets
+// (FROZEN/PREPARED participants), reverting them to L0. A frozen loser MUST
+// be reached so it unfreezes (§5.4). The coordinator's own in-flight state
+// is ALWAYS reverted locally exactly once, even if it never appeared in the
+// targets list (it installs coordinator state up front).
 func (db *DB) abortAll(targets []string, epoch uint64) {
 	local := db.localMemberID()
-	sawLocal := false
+	var remotes []string
 	for _, target := range targets {
-		if target == local {
-			sawLocal = true
-			_ = db.abortRebalanceLocal(epoch)
-			continue
+		if target != local {
+			remotes = append(remotes, target)
 		}
+	}
+	_ = runTargetsParallel(remotes, func(target string) error {
 		client, err := db.peerClient(target)
 		if err != nil {
-			continue
+			return err
 		}
-		_ = client.AbortRebalance(epoch)
-	}
-	if !sawLocal {
-		// Always revert the coordinator's own installed state on abort.
-		_ = db.abortRebalanceLocal(epoch)
-	}
+		return client.AbortRebalance(epoch)
+	})
+	_ = db.abortRebalanceLocal(epoch)
 }
 
 // ForceAbortRebalance is the operator escape hatch (§5.6): it allocates a
@@ -326,17 +400,21 @@ func (db *DB) ForceAbortRebalance(epoch uint64) error {
 	}
 	// Locally revert any in-flight pending rebalance.
 	db.abortRebalanceLocal(epoch)
-	// Broadcast Abort to all known participants for the stuck epoch.
+	// Broadcast Abort concurrently to all known participants for the stuck epoch.
+	local := db.localMemberID()
+	var remotes []string
 	for _, target := range db.rebalanceTargets(db.shardAssignments()) {
-		if target == db.localMemberID() {
-			continue
+		if target != local {
+			remotes = append(remotes, target)
 		}
+	}
+	_ = runTargetsParallel(remotes, func(target string) error {
 		client, err := db.peerClient(target)
 		if err != nil {
-			continue
+			return err
 		}
-		_ = client.AbortRebalance(epoch)
-	}
+		return client.AbortRebalance(epoch)
+	})
 	return nil
 }
 
@@ -503,14 +581,19 @@ func (db *DB) recoverPendingRebalance() error {
 		// Case 3: coordinator with no commit record => the decision was never
 		// durable, so abort. Broadcast Abort so any FROZEN/PREPARED participant
 		// unfreezes, then revert locally.
+		var remotes []string
 		for _, target := range db.rebalanceTargets(db.shardAssignments()) {
-			if target == local {
-				continue
-			}
-			if client, err := db.peerClient(target); err == nil {
-				_ = client.AbortRebalance(epoch)
+			if target != local {
+				remotes = append(remotes, target)
 			}
 		}
+		_ = runTargetsParallel(remotes, func(target string) error {
+			client, err := db.peerClient(target)
+			if err != nil {
+				return err
+			}
+			return client.AbortRebalance(epoch)
+		})
 		db.clearRebalance()
 		return nil
 	}
@@ -629,7 +712,7 @@ func (db *DB) rebalanceTargets(newShards []ShardAssignment) []string {
 		out = append(out, target)
 	}
 	add(db.localMemberID())
-	for _, peer := range db.peers {
+	for _, peer := range db.routeSnapshot().peers {
 		add(peer)
 	}
 	for _, shard := range db.shardAssignments() {
@@ -645,7 +728,7 @@ func (db *DB) rebalanceTargets(newShards []ShardAssignment) []string {
 func (db *DB) rebalanceSources(oldShards, newShards []ShardAssignment) []string {
 	local := db.localMemberID()
 	if len(oldShards) == 0 {
-		return sanitizePeers(append(append([]string(nil), db.peers...), peersFromShardAssignments(newShards)...))
+		return sanitizePeers(append(append([]string(nil), db.routeSnapshot().peers...), peersFromShardAssignments(newShards)...))
 	}
 
 	var localRanges []ShardAssignment
@@ -703,7 +786,7 @@ func (db *DB) pullMigratedDataFromPeer(peer string, oldShards []ShardAssignment,
 		if err != nil {
 			return err
 		}
-		if err := db.importOwnedSnapshot(peer, collInfo, snapshot, oldShards, oldMembers, newShards); err != nil {
+		if err := db.importOwnedSnapshotFrom(peer, collInfo, snapshot, oldShards, oldMembers, newShards, client); err != nil {
 			return err
 		}
 		var since uint64 = snapshot.MaxLamport
@@ -716,7 +799,7 @@ func (db *DB) pullMigratedDataFromPeer(peer string, oldShards []ShardAssignment,
 			if err != nil {
 				return err
 			}
-			if err := db.importOwnedEntries(peer, collInfo, resp.Entries, oldShards, oldMembers, newShards); err != nil {
+			if err := db.importOwnedEntriesFrom(peer, collInfo, resp.Entries, oldShards, oldMembers, newShards, client); err != nil {
 				return err
 			}
 			if len(resp.Entries) > 0 {
@@ -731,6 +814,13 @@ func (db *DB) pullMigratedDataFromPeer(peer string, oldShards []ShardAssignment,
 }
 
 func (db *DB) importOwnedSnapshot(peer string, info RPCCollectionInfo, snapshot RPCPullSnapshotResponse, oldShards []ShardAssignment, oldMembers []string, newShards []ShardAssignment) error {
+	return db.importOwnedSnapshotFrom(peer, info, snapshot, oldShards, oldMembers, newShards, nil)
+}
+
+// importOwnedSnapshotFrom imports the snapshot rows moving peer -> local,
+// fetching missing raw blobs from the known source client first (bounded-
+// concurrency prefetch) so raw-before-WAL durability is preserved.
+func (db *DB) importOwnedSnapshotFrom(peer string, info RPCCollectionInfo, snapshot RPCPullSnapshotResponse, oldShards []ShardAssignment, oldMembers []string, newShards []ShardAssignment, source remoteClient) error {
 	opts := []CollectionOption{WithBitWidth(snapshot.BitWidth)}
 	if !snapshot.RawStore {
 		opts = append(opts, WithoutRawStore())
@@ -745,6 +835,7 @@ func (db *DB) importOwnedSnapshot(peer string, info RPCCollectionInfo, snapshot 
 	if snapshot.Seed != 0 {
 		coll.pinQuantizerSeed(snapshot.Seed)
 	}
+	var tasks []importTask
 	for _, record := range snapshot.Records {
 		if db.ownerForLayout(info.Name, record.ID, oldShards, oldMembers) != peer {
 			continue
@@ -753,7 +844,7 @@ func (db *DB) importOwnedSnapshot(peer string, info RPCCollectionInfo, snapshot 
 			continue
 		}
 		for _, version := range record.Versions {
-			if err := db.importVersion(coll, record.ID, snapshot.RawStore, importedVersion{
+			tasks = append(tasks, importTask{id: record.ID, v: importedVersion{
 				Quantized:    version.Quantized,
 				Dim:          version.Dim,
 				RawHash:      version.RawHash,
@@ -765,15 +856,29 @@ func (db *DB) importOwnedSnapshot(peer string, info RPCCollectionInfo, snapshot 
 				ActorID:      version.ActorID,
 				WallClock:    version.WallClock,
 				Tombstone:    version.Tombstone,
-			}); err != nil {
-				return err
-			}
+			}})
+		}
+	}
+	rawErrs := db.prefetchImportRaws(info.Name, snapshot.RawStore, tasks, source)
+	for _, task := range tasks {
+		if err := rawErrFor(task.v, snapshot.RawStore, rawErrs); err != nil {
+			return err
+		}
+		if err := db.importVersionFrom(coll, task.id, snapshot.RawStore, task.v, source); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
 func (db *DB) importOwnedEntries(peer string, info RPCCollectionInfo, entries []RPCReplicaEntry, oldShards []ShardAssignment, oldMembers []string, newShards []ShardAssignment) error {
+	return db.importOwnedEntriesFrom(peer, info, entries, oldShards, oldMembers, newShards, nil)
+}
+
+// importOwnedEntriesFrom imports the entry-stream rows moving peer -> local,
+// fetching missing raw blobs from the known source client first (bounded-
+// concurrency prefetch) so raw-before-WAL durability is preserved.
+func (db *DB) importOwnedEntriesFrom(peer string, info RPCCollectionInfo, entries []RPCReplicaEntry, oldShards []ShardAssignment, oldMembers []string, newShards []ShardAssignment, source remoteClient) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -782,6 +887,7 @@ func (db *DB) importOwnedEntries(peer string, info RPCCollectionInfo, entries []
 		return coll.err
 	}
 	rawStore := coll.rawStoreEnabled
+	var tasks []importTask
 	for _, entry := range entries {
 		if db.ownerForLayout(info.Name, entry.VectorID, oldShards, oldMembers) != peer {
 			continue
@@ -789,7 +895,7 @@ func (db *DB) importOwnedEntries(peer string, info RPCCollectionInfo, entries []
 		if db.ownerForLayout(info.Name, entry.VectorID, newShards, nil) != db.localMemberID() {
 			continue
 		}
-		if err := db.importVersion(coll, entry.VectorID, rawStore, importedVersion{
+		tasks = append(tasks, importTask{id: entry.VectorID, v: importedVersion{
 			Quantized:    entry.Quantized,
 			Dim:          entry.Dim,
 			RawHash:      entry.RawHash,
@@ -801,7 +907,14 @@ func (db *DB) importOwnedEntries(peer string, info RPCCollectionInfo, entries []
 			ActorID:      entry.ActorID,
 			WallClock:    entry.WallClock,
 			Tombstone:    entry.Kind == walpkg.EntryTombstone,
-		}); err != nil {
+		}})
+	}
+	rawErrs := db.prefetchImportRaws(info.Name, rawStore, tasks, source)
+	for _, task := range tasks {
+		if err := rawErrFor(task.v, rawStore, rawErrs); err != nil {
+			return err
+		}
+		if err := db.importVersionFrom(coll, task.id, rawStore, task.v, source); err != nil {
 			return err
 		}
 	}
@@ -836,8 +949,97 @@ type importedVersion struct {
 // the collection dirty so the gained rows are recoverable from the gainer's own
 // WAL+snapshot — they must NOT depend on the (now-pruned) source.
 func (db *DB) importVersion(coll *Collection, id string, rawStore bool, v importedVersion) error {
+	return db.importVersionFrom(coll, id, rawStore, v, nil)
+}
+
+// importTask is one version pending import in a snapshot/entry batch. The
+// batch is collected (ownership-filtered) first so raw blobs can be
+// prefetched with bounded concurrency, then imported sequentially in order.
+type importTask struct {
+	id string
+	v  importedVersion
+}
+
+// rawErrFor returns the prefetch failure (if any) for a task's raw blob.
+func rawErrFor(v importedVersion, rawStore bool, rawErrs map[string]error) error {
+	if !rawStore || v.Tombstone || len(v.RawHash) != 32 {
+		return nil
+	}
+	return rawErrs[string(v.RawHash)]
+}
+
+// prefetchImportRaws fetches every distinct raw blob the batch needs,
+// verifying (blake3) and storing each before any WAL append happens — the
+// raw-before-WAL durability invariant. Fetches run with bounded concurrency
+// (GOMAXPROCS workers) against the known source client when one is given.
+// Failures are returned keyed by raw hash; the sequential import loop
+// surfaces the first failing task's error in batch order, exactly as the
+// old fully-sequential fetch-then-import loop did.
+func (db *DB) prefetchImportRaws(collName string, rawStore bool, tasks []importTask, source remoteClient) map[string]error {
+	if !rawStore {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var hashes [][]byte
+	for _, task := range tasks {
+		v := task.v
+		if v.Tombstone || len(v.RawHash) != 32 {
+			continue
+		}
+		key := string(v.RawHash)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		hashes = append(hashes, v.RawHash)
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	errs := make(map[string]error)
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(hashes) {
+		workers = len(hashes)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan []byte)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for hash := range jobs {
+				if _, err := db.fetchRawByHashFrom(collName, hash, source); err != nil {
+					mu.Lock()
+					errs[string(hash)] = err
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, hash := range hashes {
+		jobs <- hash
+	}
+	close(jobs)
+	wg.Wait()
+	if len(errs) == 0 {
+		return nil
+	}
+	return errs
+}
+
+// importVersionFrom reconstructs a Version from transmitted codes and loads
+// it DURABLY. For raw_store collections it fetches the raw blob by hash —
+// preferring the known source client when given — and persists it before
+// indexing (raw-before-WAL, §7.3); blake3 verification happens inside the
+// fetch. Unlike the snapshot-less sequential path, a prefetched blob is
+// already local, so the fetch here is a local-store hit.
+func (db *DB) importVersionFrom(coll *Collection, id string, rawStore bool, v importedVersion, source remoteClient) error {
 	if rawStore && !v.Tombstone && len(v.RawHash) == 32 {
-		if _, err := db.fetchRawByHash(coll.name, v.RawHash); err != nil {
+		if _, err := db.fetchRawByHashFrom(coll.name, v.RawHash, source); err != nil {
 			return err
 		}
 	}
@@ -931,6 +1133,7 @@ func (db *DB) applyShardLayout(shards []ShardAssignment, epoch uint64) error {
 		db.manifest.PendingShards = nil
 		db.manifest.RebalanceInFlightEpoch = 0
 	}
+	db.refreshRoutingLocked()
 	return db.saveManifestLocked()
 }
 

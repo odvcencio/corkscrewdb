@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"sync"
 
 	"m31labs.dev/corkscrewdb/rawstore"
 	"m31labs.dev/turboquant"
@@ -165,10 +166,10 @@ type liveRerankCtx struct {
 	quantizer   *turboquant.IPQuantizer
 }
 
-func (l *liveRerankCtx) rerankColdTier() coldTierMode            { return l.coldTier }
-func (l *liveRerankCtx) rerankDim() int                          { return l.dim }
-func (l *liveRerankCtx) rerankBitWidth() int                     { return l.bitWidth }
-func (l *liveRerankCtx) rerankSeed() int64                       { return l.seed }
+func (l *liveRerankCtx) rerankColdTier() coldTierMode             { return l.coldTier }
+func (l *liveRerankCtx) rerankDim() int                           { return l.dim }
+func (l *liveRerankCtx) rerankBitWidth() int                      { return l.bitWidth }
+func (l *liveRerankCtx) rerankSeed() int64                        { return l.seed }
 func (l *liveRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return l.quantizer }
 func (l *liveRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 	return coldFloatsCollection(l.c, cands)
@@ -191,10 +192,10 @@ type viewRerankCtx struct {
 	rawStoreEnabled bool
 }
 
-func (v *viewRerankCtx) rerankColdTier() coldTierMode            { return v.coldTier }
-func (v *viewRerankCtx) rerankDim() int                          { return v.dim }
-func (v *viewRerankCtx) rerankBitWidth() int                     { return v.bitWidth }
-func (v *viewRerankCtx) rerankSeed() int64                       { return v.seed }
+func (v *viewRerankCtx) rerankColdTier() coldTierMode             { return v.coldTier }
+func (v *viewRerankCtx) rerankDim() int                           { return v.dim }
+func (v *viewRerankCtx) rerankBitWidth() int                      { return v.bitWidth }
+func (v *viewRerankCtx) rerankSeed() int64                        { return v.seed }
 func (v *viewRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return v.quantizer }
 
 func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
@@ -226,7 +227,9 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 	hashes := make([][]byte, len(cands))
 	for i, cand := range cands {
 		versions := history[cand.id]
-		for _, v := range versions {
+		// Check the latest version first: candidates are almost always the newest.
+		for j := len(versions) - 1; j >= 0; j-- {
+			v := versions[j]
 			if v.Tombstone {
 				continue
 			}
@@ -237,19 +240,37 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 		}
 	}
 	out := make([][]float32, len(cands))
+	fetch := func(i int, hash []byte) {
+		raw, err := store.Get(hash)
+		if err != nil {
+			return
+		}
+		vec, err := decodeRawFloat32(raw)
+		if err != nil {
+			return
+		}
+		out[i] = vec
+	}
+	if len(cands) >= 16 {
+		var wg sync.WaitGroup
+		for i, hash := range hashes {
+			if len(hash) == 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(i int, hash []byte) {
+				defer wg.Done()
+				fetch(i, hash)
+			}(i, hash)
+		}
+		wg.Wait()
+		return out, nil
+	}
 	for i, hash := range hashes {
 		if len(hash) == 0 {
 			continue
 		}
-		raw, err := store.Get(hash)
-		if err != nil {
-			continue
-		}
-		vec, err := decodeRawFloat32(raw)
-		if err != nil {
-			continue
-		}
-		out[i] = vec
+		fetch(i, hash)
 	}
 	return out, nil
 }
@@ -333,6 +354,15 @@ func coldFloatsCollection(c *Collection, cands []candidate) ([][]float32, error)
 
 // decodeRawFloat32 decodes a little-endian byte slice back to a float32 slice.
 // Inverse of rawFloat32Bytes in vector_storage.go.
+// l2Norm returns the Euclidean norm of v, used as a cheap drift pre-check.
+func l2Norm(v []float32) float32 {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	return float32(math.Sqrt(sum))
+}
+
 func decodeRawFloat32(raw []byte) ([]float32, error) {
 	if len(raw)%4 != 0 {
 		return nil, errors.New("corkscrewdb: raw blob length is not a multiple of 4")
@@ -426,8 +456,14 @@ func rerankExact(ctx rerankContext, cands []candidate, qvec []float32, k int) []
 		// Drift-check: requantize the recomputed raw and compare byte-for-byte.
 		// Guard: an empty storedCode (zero MSE/Signs) means no stored code is
 		// available — treat as MISMATCH / fallback, not a spurious MATCH.
+		// Cheap pre-check: the stored Norm must equal the raw vector's L2 norm
+		// bit-for-bit before paying for a full requantization.
+		if len(cand.storedCode.MSE) == 0 || math.Float32bits(l2Norm(raw)) != math.Float32bits(cand.storedCode.Norm) {
+			scores[i] = cand.quantizedScore
+			continue
+		}
 		recomputed := q.Quantize(raw)
-		if len(cand.storedCode.MSE) == 0 || !byteEqualQuantized(&recomputed, &cand.storedCode) {
+		if !byteEqualQuantized(&recomputed, &cand.storedCode) {
 			// MISMATCH — fallback.
 			scores[i] = cand.quantizedScore
 			continue

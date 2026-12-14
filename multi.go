@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // multiOverfetch is the per-channel candidate depth used before fusion. It is a
@@ -135,41 +136,58 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 		}
 		fuseK = candDepth
 	}
+	// Per-channel overfetch is bounded relative to the fused depth (fuseK), not a
+	// fixed multiOverfetch*rerankDepth, so exact-rerank cost tracks what fusion keeps.
 	depth := fuseK
 	if depth < multiOverfetch {
 		depth = multiOverfetch
 	}
-
-	// 1. Dense channel (with exact rerank when coldRecompute or coldRaw+rawStore and rerankDepth > 1).
-	var denseRanking []SearchResult
-	if densePresent && idx != nil {
-		if snapRerankDepth > 1 && (snapColdTier == coldRecompute || (snapColdTier == coldRaw && snapRawStoreEnabled)) {
-			var err error
-			denseRanking, err = c.SearchVector(dense, depth, q.Filters...)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			var err error
-			denseRanking, err = c.searchVectorLocal(dense, depth, q.Filters)
-			if err != nil {
-				return nil, err
-			}
-		}
+	if depth > 2*fuseK {
+		depth = 2 * fuseK
 	}
 
+	// Run the Dense, Sparse and BM25F channels concurrently. Each channel is
+	// independent until fusion, so the wall-clock cost is the slowest channel.
+	var (
+		denseRanking  []SearchResult
+		sparseRanking []SearchResult
+		bm25Ranking   []SearchResult
+		denseErr      error
+		wg            sync.WaitGroup
+	)
+	// 1. Dense channel (with exact rerank when coldRecompute or coldRaw+rawStore and rerankDepth > 1).
+	if densePresent && idx != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if snapRerankDepth > 1 && (snapColdTier == coldRecompute || (snapColdTier == coldRaw && snapRawStoreEnabled)) {
+				denseRanking, denseErr = c.SearchVector(dense, depth, q.Filters...)
+			} else {
+				denseRanking, denseErr = c.searchVectorLocal(dense, depth, q.Filters)
+			}
+		}()
+	}
 	// 2. Sparse channel: score directly under RLock without O(N) map or metadata
 	// cloning; only the surviving <= depth winners are hydrated.
-	var sparseRanking []SearchResult
 	if sparsePresent {
-		sparseRanking = c.sparseSearchLocked(q.Sparse, depth, q.Filters)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sparseRanking = c.sparseSearchLocked(q.Sparse, depth, q.Filters)
+		}()
 	}
-
 	// 3. Native code-aware BM25F inverted index channel: O(sum of query posting
 	// list lengths), zero O(N) map copy; only the top <= depth hits are hydrated.
-	var bm25Ranking []SearchResult
 	if bm25Present {
-		bm25Ranking = c.bm25SearchAndHydrate(bm25, q.Text, depth, q.Filters)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bm25Ranking = c.bm25SearchAndHydrate(bm25, q.Text, depth, q.Filters)
+		}()
+	}
+	wg.Wait()
+	if denseErr != nil {
+		return nil, denseErr
 	}
 
 	fused := fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, fuseK)
@@ -181,9 +199,19 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 		if len(reranked) > k {
 			reranked = reranked[:k]
 		}
-		return reranked, nil
+		return cloneFusedMetadata(reranked), nil
 	}
-	return fused, nil
+	return cloneFusedMetadata(fused), nil
+}
+
+// cloneFusedMetadata deep-clones metadata for the fused winners that escape to
+// the caller. Channels hydrate metadata by reference, so the per-candidate clone
+// cost is paid only for the (<= fuseK) survivors instead of every candidate.
+func cloneFusedMetadata(rs []SearchResult) []SearchResult {
+	for i := range rs {
+		rs[i].Metadata = cloneMetadata(rs[i].Metadata)
+	}
+	return rs
 }
 
 func searchMultiRemote(remote remoteClient, collection string, q MultiQuery, k int, useAt bool, atClock uint64) ([]SearchResult, error) {
@@ -251,13 +279,15 @@ func (c *Collection) sparseSearchLocked(query *SparseVector, depth int, filters 
 		}
 		return matchesFilters(latest.Metadata, filters)
 	}
+	// Metadata is NOT cloned here: hydration is deferred until fusion has chosen
+	// the surviving winners (see hydrateFusedMetadata), so only fuseK clones occur.
 	hydrate := func(id string) (string, map[string]string, uint64) {
 		versions := c.history[id]
 		if len(versions) == 0 {
 			return "", nil, 0
 		}
 		latest := versions[len(versions)-1]
-		return latest.Text, cloneMetadata(latest.Metadata), latest.LamportClock
+		return latest.Text, latest.Metadata, latest.LamportClock
 	}
 	return sparseSearch(c.sparseSet, query, depth, accept, hydrate)
 }
@@ -506,9 +536,14 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 		}
 		fuseK = candDepth
 	}
+	// Per-channel overfetch is bounded relative to the fused depth (fuseK), not a
+	// fixed multiOverfetch*rerankDepth, so exact-rerank cost tracks what fusion keeps.
 	depth := fuseK
 	if depth < multiOverfetch {
 		depth = multiOverfetch
+	}
+	if depth > 2*fuseK {
+		depth = 2 * fuseK
 	}
 
 	var denseRanking []SearchResult
@@ -543,9 +578,12 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 				return "", nil, 0
 			}
 			latest := versions[len(versions)-1]
-			return latest.Text, cloneMetadata(latest.Metadata), latest.LamportClock
+			return latest.Text, latest.Metadata, latest.LamportClock
 		}
-		sparseRanking = sparseSearch(v.sparseSet, q.Sparse, depth, accept, hydrate)
+		if v.sparseIdx == nil {
+			v.sparseIdx = newSparseInvertedIndex(v.sparseSet)
+		}
+		sparseRanking = v.sparseIdx.search(q.Sparse, depth, accept, hydrate)
 	}
 
 	var bm25Ranking []SearchResult
@@ -577,7 +615,7 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 		if len(reranked) > k {
 			reranked = reranked[:k]
 		}
-		return reranked, nil
+		return cloneFusedMetadata(reranked), nil
 	}
-	return fused, nil
+	return cloneFusedMetadata(fused), nil
 }

@@ -183,6 +183,10 @@ func (db *DB) clearRebalance() {
 
 // persistRebalanceLocked mirrors db.rebalance into the manifest and persists it
 // (fsync). Caller holds db.mu.
+// persistRebalanceLocked mirrors db.rebalance into the manifest and persists it
+// (fsync). Caller holds db.mu. Every rebalance mutator funnels through here,
+// so the routing snapshot is refreshed here as well: the freeze phase and
+// pending layout it carries are exactly what isFrozenKey serves lock-free.
 func (db *DB) persistRebalanceLocked() {
 	db.manifest.RebalancePhase = db.rebalance.phase.String()
 	db.manifest.RebalanceCoordinator = db.rebalance.coordinator
@@ -195,6 +199,7 @@ func (db *DB) persistRebalanceLocked() {
 		db.manifest.PendingShards = cloneShardAssignments(db.rebalance.pending)
 		db.manifest.RebalanceInFlightEpoch = db.rebalance.epoch
 	}
+	db.refreshRoutingLocked()
 	// Best-effort persist: a save failure leaves the in-memory state intact;
 	// recovery falls back to the committed floor.
 	_ = db.saveManifestLocked()
@@ -217,14 +222,16 @@ func (db *DB) rebalanceSnapshot() rebalanceState {
 // phase is FROZEN/PREPARED/COMMITTING AND the key's owner differs between the
 // current layout (L0) and the pending layout (L1). Writes to such keys are
 // rejected with ErrRebalanceInProgress until commit/abort.
+// isFrozenKey reports whether id is a moving key under an active freeze: the
+// phase is FROZEN/PREPARED/COMMITTING AND the key's owner differs between the
+// current layout (L0) and the pending layout (L1). Writes to such keys are
+// rejected with ErrRebalanceInProgress until commit/abort. Served lock-free
+// from the routing snapshot (kept current by persistRebalanceLocked).
 func (db *DB) isFrozenKey(collection, id string) bool {
-	st := db.rebalanceSnapshot()
-	if st.phase == phaseIdle || len(st.pending) == 0 {
+	snap := db.routeSnapshot()
+	if snap.rebalancePhase == phaseIdle || len(snap.rebalancePending) == 0 {
 		return false
 	}
-	l0 := db.shardAssignments()
-	members := db.legacyShardMembers()
-	o0 := db.ownerForLayout(collection, id, l0, members)
-	o1 := db.ownerForLayout(collection, id, st.pending, members)
-	return o0 != o1
+	key := shardKey(collection, id)
+	return snap.ownerForLayoutKey(key, snap.shards) != snap.ownerForLayoutKey(key, snap.rebalancePending)
 }

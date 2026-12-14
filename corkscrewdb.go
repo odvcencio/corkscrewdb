@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"m31labs.dev/corkscrewdb/rawstore"
@@ -150,6 +152,18 @@ type DB struct {
 	closed      bool
 	readOnly    bool
 
+	// route is the immutable routing snapshot (local id, peers, shard layout,
+	// remote targets, rebalance freeze) served lock-free to the hot federation
+	// paths. It is rebuilt and atomically swapped under mu whenever serveAddr,
+	// peers, manifest.Shards, or the rebalance state mutates; see federation.go.
+	route atomic.Pointer[routingSnapshot]
+
+	// peerDial deduplicates concurrent cold peer dials per address
+	// (singleflight). Guarded by peerDialMu, not db.mu, so the dial itself
+	// never runs under db.mu.
+	peerDialMu sync.Mutex
+	peerDial   map[string]*peerDialCall
+
 	// rebalance holds the in-memory 2PC rebalance state (epoch / phase /
 	// coordinator / pending layout), guarded by db.mu and mirrored to the
 	// manifest on FROZEN/PREPARED transitions for crash recovery.
@@ -279,13 +293,15 @@ func Open(path string, opts ...Option) (*DB, error) {
 			_ = dirLock.Close()
 		}
 	}()
-	manifestData, err := loadOrCreateManifest(cleanPath, cfg.defaultBits)
+	manifestData, created, err := loadOrCreateManifestState(cleanPath, cfg.defaultBits)
 	if err != nil {
 		return nil, err
 	}
+	beforeRuntime := manifestData
 	if err := applyRuntimeConfig(&manifestData, cfg.provider, cfg.peers, cfg.shards); err != nil {
 		return nil, err
 	}
+	manifestChanged := !reflect.DeepEqual(beforeRuntime, manifestData)
 
 	db := &DB{
 		path:           cleanPath,
@@ -306,16 +322,20 @@ func Open(path string, opts ...Option) (*DB, error) {
 	}
 	db.rebalance = rebalanceStateFromManifest(manifestData)
 	openDB = db
-	if err := db.saveManifest(); err != nil {
-		return nil, err
-	}
-
-	for name, meta := range manifestData.Collections {
-		coll, err := db.loadCollection(name, meta)
-		if err != nil {
+	// DB not yet published: build the initial routing snapshot from the final
+	// manifest/peers/rebalance state before any concurrent reader can exist.
+	db.route.Store(db.buildRoutingSnapshotLocked())
+	// Persist the manifest once when it was just created or applyRuntimeConfig
+	// actually changed it. The previous unconditional save re-fsynced a
+	// no-op manifest on every Open (and twice on first creation).
+	if created || manifestChanged {
+		if err := db.saveManifest(); err != nil {
 			return nil, err
 		}
-		db.collections[name] = coll
+	}
+
+	if err := db.loadAllCollections(manifestData.Collections); err != nil {
+		return nil, err
 	}
 
 	// Recover a non-IDLE pending rebalance left behind by a crash (§5.3). Remote
@@ -415,19 +435,16 @@ func OpenReadOnly(path string, opts ...Option) (*DB, error) {
 		manifest:       manifestCopy,
 		collections:    make(map[string]*Collection),
 		peerClients:    make(map[string]remoteClient),
-		streamer:       replica.NewStreamer(),
-		readOnly:       true,
+		// streamer deliberately nil: a read-only DB never records replication
+		// entries, and loadCollection skips streamer seeding when it is nil.
+		readOnly: true,
 	}
 	db.rebalance = rebalanceStateFromManifest(manifestCopy)
 	openDB = db
+	db.route.Store(db.buildRoutingSnapshotLocked())
 	// Deliberately no saveManifest(), ensureDBDir(), or recoverPendingRebalance().
-	for name, meta := range manifestCopy.Collections {
-		coll, err := db.loadCollection(name, meta)
-		if err != nil {
-			return nil, err
-		}
-		coll.readOnly = true
-		db.collections[name] = coll
+	if err := db.loadAllCollections(manifestCopy.Collections); err != nil {
+		return nil, err
 	}
 	closeOnErr = false
 	releaseLockOnErr = false
@@ -447,6 +464,30 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 	}
 	if db.remote != nil {
 		return db.remoteCollection(name, opts...)
+	}
+
+	// Fast path: with no options there is nothing to validate or re-apply, so
+	// an existing collection can be served under a read lock. db.mu is
+	// released before existing.mu is taken, preserving the global
+	// c.mu -> db.mu lock order (never db.mu -> c.mu). A miss falls through to
+	// the full create path below, which re-checks under the write lock.
+	if len(opts) == 0 {
+		db.mu.RLock()
+		if db.closed {
+			db.mu.RUnlock()
+			return &Collection{err: errors.New("corkscrewdb: database is closed"), db: db, encoder: db.encoder}
+		}
+		existing, ok := db.collections[name]
+		db.mu.RUnlock()
+		if ok {
+			existing.mu.Lock()
+			closed := existing.closed
+			existing.mu.Unlock()
+			if closed {
+				return &Collection{db: db, name: name, encoder: db.encoder, err: fmt.Errorf("corkscrewdb: collection %q is closed", name)}
+			}
+			return existing
+		}
 	}
 
 	var optCfg collectionConfig
@@ -781,11 +822,7 @@ func (db *DB) Close() error {
 		}
 		return errors.Join(errs...)
 	}
-	for _, coll := range collections {
-		if err := coll.close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	errs = append(errs, closeCollectionsParallel(collections)...)
 	if err := db.closePeerClients(); err != nil {
 		errs = append(errs, err)
 	}
@@ -798,6 +835,100 @@ func (db *DB) Close() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// closeCollectionsParallel closes collections concurrently, bounded by
+// GOMAXPROCS, and returns their errors in slice order. Collections own
+// independent WAL/raw-store state, so closing them in parallel is safe.
+func closeCollectionsParallel(collections []*Collection) []error {
+	if len(collections) == 0 {
+		return nil
+	}
+	errs := make([]error, len(collections))
+	if len(collections) == 1 {
+		errs[0] = collections[0].close()
+	} else {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > len(collections) {
+			workers = len(collections)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, coll := range collections {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, coll *Collection) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				errs[i] = coll.close()
+			}(i, coll)
+		}
+		wg.Wait()
+	}
+	out := errs[:0]
+	for _, err := range errs {
+		if err != nil {
+			out = append(out, err)
+		}
+	}
+	return out
+}
+
+// loadAllCollections loads every persisted collection concurrently, bounded
+// by GOMAXPROCS, and registers the results in db.collections. Names are
+// processed in sorted order so the returned error is deterministic. On
+// failure the successfully loaded collections stay registered so the
+// caller's error-path cleanup closes them.
+func (db *DB) loadAllCollections(metas map[string]collectionMeta) error {
+	if len(metas) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(metas))
+	for name := range metas {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	type loadResult struct {
+		coll *Collection
+		err  error
+	}
+	results := make([]loadResult, len(names))
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(names) {
+		workers = len(names)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			coll, err := db.loadCollection(name, metas[name])
+			results[i] = loadResult{coll: coll, err: err}
+		}(i, name)
+	}
+	wg.Wait()
+
+	for i, name := range names {
+		if results[i].coll != nil {
+			db.collections[name] = results[i].coll
+		}
+	}
+	for i := range names {
+		if results[i].err != nil {
+			return results[i].err
+		}
+	}
+	return nil
 }
 
 // Reranker returns the default second-stage Reranker configured via WithReranker, if any.
@@ -965,11 +1096,28 @@ func ensureDBDir(path string) error {
 }
 
 func loadOrCreateManifest(path string, defaultBits int) (manifest, error) {
+	m, created, err := loadOrCreateManifestState(path, defaultBits)
+	if err != nil {
+		return manifest{}, err
+	}
+	if created {
+		if err := writeManifest(filepath.Join(path, "manifest.json"), m); err != nil {
+			return manifest{}, err
+		}
+	}
+	return m, nil
+}
+
+// loadOrCreateManifestState loads the manifest at path, or fabricates a fresh
+// one (created=true) WITHOUT writing it. Open applies runtime config to the
+// fabricated manifest and persists it exactly once, instead of writing the
+// bare skeleton here and then fsyncing again after the config is applied.
+func loadOrCreateManifestState(path string, defaultBits int) (manifest, bool, error) {
 	manifestPath := filepath.Join(path, "manifest.json")
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return manifest{}, err
+			return manifest{}, false, err
 		}
 		now := time.Now().UTC()
 		m := manifest{
@@ -982,17 +1130,14 @@ func loadOrCreateManifest(path string, defaultBits int) (manifest, error) {
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
-		if err := writeManifest(manifestPath, m); err != nil {
-			return manifest{}, err
-		}
-		return m, nil
+		return m, true, nil
 	}
 	var m manifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return manifest{}, err
+		return manifest{}, false, err
 	}
 	if m.FormatVersion < 2 {
-		return manifest{}, fmt.Errorf("%w: manifest format version %d", ErrFormatTooOld, m.FormatVersion)
+		return manifest{}, false, fmt.Errorf("%w: manifest format version %d", ErrFormatTooOld, m.FormatVersion)
 	}
 	if m.Collections == nil {
 		m.Collections = make(map[string]collectionMeta)
@@ -1000,7 +1145,7 @@ func loadOrCreateManifest(path string, defaultBits int) (manifest, error) {
 	if m.DefaultBitWidth == 0 {
 		m.DefaultBitWidth = defaultBits
 	}
-	return m, nil
+	return m, false, nil
 }
 
 // loadManifestOnly loads an existing manifest.json without ever creating or
@@ -1148,6 +1293,10 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 		return nil, err
 	}
 	var snapshotMax uint64
+	// streamerBatch accumulates the snapshot seed plus the WAL tail; it is
+	// recorded with one RecordBatch call per collection after replay instead
+	// of a lock + sorted insert per entry.
+	var streamerBatch []replica.Entry
 	if snapshotPath != "" {
 		data, err := snap.LoadFile(snapshotPath)
 		if err != nil {
@@ -1164,7 +1313,6 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 			if data.Dim != 0 {
 				coll.dim = data.Dim
 			}
-			var seedEntries []walpkg.Entry
 			for _, record := range data.Records {
 				for _, version := range record.Versions {
 					if err := coll.loadVersion(record.ID, Version{
@@ -1187,20 +1335,18 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 					// WAL segments, so the WAL tail alone cannot reconstruct this
 					// history; the snapshot seed is required (§4.2).
 					if db.streamer != nil {
-						seedEntries = append(seedEntries, synthWALEntry(name, record.ID, data.Dim, version))
+						streamerBatch = append(streamerBatch, replica.Entry{Entry: synthWALEntry(name, record.ID, data.Dim, version)})
 					}
 				}
 			}
 			// Streamer.Record assumes append order is clock order (pullLocked
 			// binary-searches ascending), but snapshot history is emitted in
-			// (id, clock) order. Sort the seed batch by LamportClock before
-			// recording.
-			sort.SliceStable(seedEntries, func(i, j int) bool {
-				return seedEntries[i].LamportClock < seedEntries[j].LamportClock
+			// (id, clock) order. Sort the seed batch by LamportClock; the WAL
+			// tail appended below carries strictly greater clocks, so the
+			// combined batch stays non-decreasing.
+			sort.SliceStable(streamerBatch, func(i, j int) bool {
+				return streamerBatch[i].LamportClock < streamerBatch[j].LamportClock
 			})
-			for _, e := range seedEntries {
-				db.streamer.Record(name, e)
-			}
 			snapshotMax = data.MaxLamport
 		}
 	}
@@ -1245,7 +1391,7 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 			// seed above. When there is no snapshot, snapshotMax == 0 so every
 			// replayed entry seeds the streamer.
 			if db.streamer != nil {
-				db.streamer.Record(name, entry)
+				streamerBatch = append(streamerBatch, replica.Entry{Entry: entry})
 			}
 		}
 		if err := reader.Err(); err != nil {
@@ -1256,6 +1402,11 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 			return nil, err
 		}
 	}
+	// Seed the replication streamer once per collection from the combined
+	// snapshot + WAL-tail batch (sorted, strictly-greater tail clocks).
+	if db.streamer != nil && len(streamerBatch) > 0 {
+		db.streamer.RecordBatch(name, streamerBatch)
+	}
 	// HNSW cache adoption / incremental WAL catch-up / build (D6).
 	if coll.indexType == IndexHNSW {
 		coll.deferHNSWBuild = false
@@ -1265,7 +1416,7 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 	}
 	if coll.matryoshka != nil {
 		matPath := db.collectionMatryoshkaPath(name)
-		if codes, matLamport, loadErr := loadMatryoshkaFile(matPath, coll.matryoshka.spec, coll.seed); loadErr == nil && matLamport == snapshotMax {
+		if codes, matLamport, loadErr := loadMatryoshkaFileWithQuantizer(matPath, coll.matryoshka.spec, coll.seed, coll.matryoshka.quantizer, snapshotMax); loadErr == nil && matLamport == snapshotMax {
 			coll.matryoshka.loadCachedCodes(codes)
 			if walBeyondSnapshot {
 				for _, tid := range walTailIDs {
@@ -1349,7 +1500,7 @@ func (db *DB) tryAdoptFreshHNSW(coll *Collection, flat *index, snapshotMax uint6
 	if _, err := os.Stat(hnswPath); err != nil {
 		return nil // no graph cache
 	}
-	cachedFlat, idxLamport, err := db.tryLoadCollectionIndex(coll.name)
+	cachedFlat, idxLamport, err := db.tryLoadCollectionIndex(coll.name, coll.quantizer, snapshotMax)
 	if err != nil || cachedFlat == nil {
 		return nil // no/corrupt .tqi -> graph cache is not fresh (option (i))
 	}
@@ -1377,7 +1528,7 @@ func (db *DB) tryAdoptIncrementalHNSWLocked(coll *Collection, flat *index, snaps
 	if _, err := os.Stat(hnswPath); err != nil {
 		return nil
 	}
-	cachedFlat, idxLamport, err := db.tryLoadCollectionIndex(coll.name)
+	cachedFlat, idxLamport, err := db.tryLoadCollectionIndex(coll.name, coll.quantizer, snapshotMax)
 	if err != nil || cachedFlat == nil || idxLamport != snapshotMax {
 		return nil
 	}
@@ -1772,7 +1923,8 @@ func sanitizePeers(peers []string) []string {
 }
 
 // reserve-only: wired in the Performance phase
-func (db *DB) tryLoadCollectionIndex(name string) (*index, uint64, error) {
+// tryLoadCollectionIndex loads the cached flat index, reusing the\n// collection's already-built quantizer (skipping a duplicate O(dim^2) build)\n// and bailing early when the cache lamport is older than snapshotMax. The\n// caller (finishHNSWLoad) holds coll.mu, so reading coll.quantizer is safe.
+func (db *DB) tryLoadCollectionIndex(name string, q *turboquant.IPQuantizer, snapshotMax uint64) (*index, uint64, error) {
 	path := db.collectionIndexPath(name)
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
@@ -1780,5 +1932,6 @@ func (db *DB) tryLoadCollectionIndex(name string) (*index, uint64, error) {
 		}
 		return nil, 0, err
 	}
-	return loadIndexFile(path)
+	idx, maxLamport, _, _, err := loadIndexFileV3WithQuantizer(path, q, snapshotMax)
+	return idx, maxLamport, err
 }
