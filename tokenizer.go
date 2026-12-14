@@ -11,9 +11,10 @@ import (
 
 // Tokenizer encodes and decodes text using Byte-Pair Encoding.
 type Tokenizer struct {
-	vocab    map[string]int
-	inverse  []string
-	merges   []mergePair
+	vocab     map[string]int
+	inverse   []string
+	merges    []mergePair
+	mergeRank map[bpePair]int
 	special  specialTokens
 	hasSpec  bool
 	useGlyph bool
@@ -22,6 +23,25 @@ type Tokenizer struct {
 type mergePair struct {
 	a, b string
 	rank int
+}
+
+// bpePair is the comparable map key for a candidate symbol pair; using the
+// struct (instead of a concatenated "a b" string) avoids an allocation on
+// every lookup in the merge loop.
+type bpePair struct {
+	a, b string
+}
+
+// buildMergeRank precomputes the pair -> rank table once at construction,
+// instead of rebuilding it for every word in encodeWord. Ranks are slice
+// indices (matching the previous per-word build, including last-wins on
+// duplicate pairs), so their relative order is unchanged.
+func buildMergeRank(merges []mergePair) map[bpePair]int {
+	rank := make(map[bpePair]int, len(merges))
+	for i, m := range merges {
+		rank[bpePair{a: m.a, b: m.b}] = i
+	}
+	return rank
 }
 
 type specialTokens struct {
@@ -90,8 +110,9 @@ func newTokenizer(vocab map[string]int, merges []string) *Tokenizer {
 	return &Tokenizer{
 		vocab:    vocab,
 		inverse:  inverse,
-		merges:   parsed,
-		special:  spec,
+		merges:    parsed,
+		mergeRank: buildMergeRank(parsed),
+		special:   spec,
 		hasSpec:  hasSpec,
 		useGlyph: useGlyph,
 	}
@@ -135,8 +156,9 @@ func loadTokenizer(files tokenizerFiles) (*Tokenizer, error) {
 	return &Tokenizer{
 		vocab:    vocab,
 		inverse:  inverse,
-		merges:   merges,
-		special:  special,
+		merges:    merges,
+		mergeRank: buildMergeRank(merges),
+		special:   special,
 		hasSpec:  true,
 		useGlyph: useGlyph,
 	}, nil
@@ -206,30 +228,37 @@ func (t *Tokenizer) encodeWord(word string) []int {
 		symbols = append(symbols, string(r))
 	}
 
-	mergeRank := make(map[string]int, len(t.merges))
-	for i, merge := range t.merges {
-		mergeRank[merge.a+" "+merge.b] = i
+	mergeRank := t.mergeRank
+	if mergeRank == nil && len(t.merges) > 0 {
+		// Fallback for a Tokenizer literal not built via newTokenizer /
+		// loadTokenizer, which precompute mergeRank once.
+		mergeRank = buildMergeRank(t.merges)
 	}
+	// Ranks are slice indices (< len(t.merges)) for constructor-built
+	// tokenizers; a max-int sentinel keeps this correct regardless.
+	bestRankSentinel := int(^uint(0) >> 1)
 
 	for len(symbols) > 1 {
-		bestRank := len(t.merges)
+		bestRank := bestRankSentinel
 		bestIdx := -1
 		for i := 0; i < len(symbols)-1; i++ {
-			key := symbols[i] + " " + symbols[i+1]
-			if rank, ok := mergeRank[key]; ok && rank < bestRank {
+			if rank, ok := mergeRank[bpePair{a: symbols[i], b: symbols[i+1]}]; ok && rank < bestRank {
 				bestRank = rank
 				bestIdx = i
+				if bestRank == 0 {
+					break
+				}
 			}
 		}
 		if bestIdx < 0 {
 			break
 		}
-		merged := symbols[bestIdx] + symbols[bestIdx+1]
-		next := make([]string, 0, len(symbols)-1)
-		next = append(next, symbols[:bestIdx]...)
-		next = append(next, merged)
-		next = append(next, symbols[bestIdx+2:]...)
-		symbols = next
+		// Mutate symbols in place instead of allocating a fresh slice per
+		// merge: overwrite bestIdx with the merged symbol and shift the
+		// tail left by one.
+		symbols[bestIdx] = symbols[bestIdx] + symbols[bestIdx+1]
+		copy(symbols[bestIdx+1:], symbols[bestIdx+2:])
+		symbols = symbols[:len(symbols)-1]
 	}
 
 	ids := make([]int, len(symbols))
