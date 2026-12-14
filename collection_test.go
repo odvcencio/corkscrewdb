@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1287,5 +1288,109 @@ func TestAtCacheInvalidation(t *testing.T) {
 	coll.mu.RUnlock()
 	if hitsAfter == hitsBefore {
 		t.Fatalf("historical view At(%d) should have been a cache hit after the write", histClock)
+	}
+}
+
+func TestCollectionNewAPIs(t *testing.T) {
+	db, err := Open(t.TempDir(), WithProvider(&mockProvider{dim: 8}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coll := db.Collection("api", WithBitWidth(2))
+	for i, id := range []string{"a", "b", "c"} {
+		if err := coll.PutVector(id, []float32{float32(i + 1), 1, 0, 0, 0, 0, 0, 0}, WithMetadata(map[string]string{"grp": map[bool]string{true: "x", false: "y"}[i%2 == 0]})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, ok, err := coll.Get("a")
+	if err != nil || !ok || v == nil {
+		t.Fatalf("Get a: ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := coll.Get("missing"); ok {
+		t.Fatal("Get missing should be absent")
+	}
+	batch, err := coll.GetBatch([]string{"a", "c", "nope"})
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("GetBatch len=%d err=%v", len(batch), err)
+	}
+	n, err := coll.Count(Filter("grp", "x"))
+	if err != nil || n != 2 {
+		t.Fatalf("Count grp=x = %d err=%v, want 2", n, err)
+	}
+	if n, _ := coll.Count(); n != 3 {
+		t.Fatalf("Count all = %d, want 3", n)
+	}
+	res, err := coll.SearchVectorBatch([][]float32{{1, 1, 0, 0, 0, 0, 0, 0}, {2, 1, 0, 0, 0, 0, 0, 0}}, 2)
+	if err != nil || len(res) != 2 || len(res[0]) == 0 {
+		t.Fatalf("SearchVectorBatch res=%v err=%v", res, err)
+	}
+	if _, err := coll.SearchBatch([]string{"a", "b"}, 1); err != nil {
+		t.Fatal(err)
+	}
+	opts := SearchOptions{Filters: []FilterOption{Filter("grp", "y")}, OmitText: true, OmitMetadata: true}
+	res2, err := coll.SearchVectorWithOptions([]float32{1, 1, 0, 0, 0, 0, 0, 0}, 5, opts)
+	if err != nil || len(res2) != 1 || res2[0].ID != "b" || res2[0].Metadata != nil {
+		t.Fatalf("SearchVectorWithOptions filtered = %v err=%v", res2, err)
+	}
+	if _, err := coll.SearchWithOptions("a", 1, SearchOptions{Offset: 1, HasMinScore: true, MinScore: -1e9}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coll.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := coll.DeleteByFilter(Filter("grp", "y"))
+	if err != nil || removed != 1 {
+		t.Fatalf("DeleteByFilter removed=%d err=%v, want 1", removed, err)
+	}
+	if err := coll.DeleteBatch([]string{"c"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := coll.Count(); n != 1 {
+		t.Fatalf("Count after deletes = %d, want 1", n)
+	}
+	if _, err := coll.CompactHistory(1, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectionConcurrentPutsGroupCommit(t *testing.T) {
+	db, err := Open(t.TempDir(), WithProvider(&mockProvider{dim: 8}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coll := db.Collection("conc", WithBitWidth(2))
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs <- coll.PutVector("id-"+strconv.Itoa(i), []float32{float32(i + 1), 1, 0, 0, 0, 0, 0, 0})
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, _ := coll.Count(); n != 32 {
+		t.Fatalf("Count = %d, want 32", n)
+	}
+}
+
+func TestFactoryTruncateRunesUTF8Safe(t *testing.T) {
+	s := strings.Repeat("é", 10)
+	if got := truncateRunesPrefix(s, 3); got != "ééé" {
+		t.Fatalf("prefix = %q", got)
+	}
+	if got := truncateRunesSuffix(s, 3); got != "ééé" {
+		t.Fatalf("suffix = %q", got)
+	}
+	if got := truncateRunesPrefix("ab", 10); got != "ab" {
+		t.Fatalf("short prefix = %q", got)
 	}
 }

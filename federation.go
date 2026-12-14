@@ -2,6 +2,8 @@ package corkscrewdb
 
 import (
 	"errors"
+	"io"
+	"net"
 	"sort"
 	"strings"
 )
@@ -246,13 +248,13 @@ func (db *DB) explicitOwnerForKeyFromAssignments(key uint64, shards []ShardAssig
 	if len(shards) == 0 {
 		return "", false
 	}
-	for _, shard := range shards {
-		if key < shard.Start || key > shard.End {
-			continue
-		}
-		return db.resolveShardOwner(shard.Owner), true
+	// Layouts are sorted by Start (normalizeShardAssignments / resolveShardLayout),
+	// so binary-search the owning range instead of scanning linearly.
+	owner, ok := explicitOwner(shards, key)
+	if !ok {
+		return "", false
 	}
-	return "", false
+	return db.resolveShardOwner(owner), true
 }
 
 func (db *DB) isLocalOwner(collection, id string) bool {
@@ -348,6 +350,40 @@ func (db *DB) dialPeer(addr, token string, localEmbedding embeddingConfig) (remo
 	}
 	db.peerClients[addr] = client
 	return client, nil
+}
+
+// evictPeerClient drops addr's cached client after a transport failure that
+// indicates the connection is closed or unhealthy, so the next peerClient call
+// re-dials instead of reusing a dead client. The evicted client is closed.
+// Errors that are not connection-level (e.g. application errors) are ignored.
+func (db *DB) evictPeerClient(addr string, err error) {
+	if err == nil || addr == "" || !isUnhealthyPeerErr(err) {
+		return
+	}
+	db.mu.Lock()
+	client := db.peerClients[addr]
+	delete(db.peerClients, addr)
+	db.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+// isUnhealthyPeerErr reports whether err means the peer connection itself is
+// unusable (closed, reset, unavailable) rather than a rejected request.
+func isUnhealthyPeerErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "transport is closing") ||
+		strings.Contains(msg, "client connection is closing")
 }
 
 func (db *DB) closePeerClients() error {

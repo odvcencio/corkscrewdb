@@ -163,7 +163,8 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 			if snapRerankDepth > 1 && (snapColdTier == coldRecompute || (snapColdTier == coldRaw && snapRawStoreEnabled)) {
 				denseRanking, denseErr = c.SearchVector(dense, depth, q.Filters...)
 			} else {
-				denseRanking, denseErr = c.searchVectorLocal(dense, depth, q.Filters)
+				// SearchMulti defers metadata cloning to fused winners (cloneFusedMetadata).
+				denseRanking, denseErr = c.searchVectorLocalOpts(dense, depth, q.Filters, vectorScanOpts{cloneMeta: false})
 			}
 		}()
 	}
@@ -182,7 +183,7 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			bm25Ranking = c.bm25SearchAndHydrate(bm25, q.Text, depth, q.Filters)
+			bm25Ranking = c.bm25SearchAndHydrateMode(bm25, q.Text, depth, q.Filters, false)
 		}()
 	}
 	wg.Wait()
@@ -207,6 +208,14 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 // cloneFusedMetadata deep-clones metadata for the fused winners that escape to
 // the caller. Channels hydrate metadata by reference, so the per-candidate clone
 // cost is paid only for the (<= fuseK) survivors instead of every candidate.
+// metaOrAlias returns a deep clone of m when clone is true, otherwise m itself.
+func metaOrAlias(m map[string]string, clone bool) map[string]string {
+	if clone {
+		return cloneMetadata(m)
+	}
+	return m
+}
+
 func cloneFusedMetadata(rs []SearchResult) []SearchResult {
 	for i := range rs {
 		rs[i].Metadata = cloneMetadata(rs[i].Metadata)
@@ -264,10 +273,24 @@ func searchMultiRemote(remote remoteClient, collection string, q MultiQuery, k i
 
 func (c *Collection) sparseSearchLocked(query *SparseVector, depth int, filters []FilterOption) []SearchResult {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	if len(c.sparseSet) == 0 {
+		c.mu.RUnlock()
 		return nil
 	}
+	idx := c.sparseIdx
+	if idx == nil || len(idx.ids) != len(c.sparseSet) {
+		// Lazily (re)build the persistent inverted index once; it is then kept
+		// current by applyVersionLocked, so subsequent queries skip the O(N) build.
+		c.mu.RUnlock()
+		c.mu.Lock()
+		if c.sparseIdx == nil || len(c.sparseIdx.ids) != len(c.sparseSet) {
+			c.sparseIdx = newSparseInvertedIndex(c.sparseSet)
+		}
+		idx = c.sparseIdx
+		c.mu.Unlock()
+		c.mu.RLock()
+	}
+	defer c.mu.RUnlock()
 	accept := func(id string) bool {
 		versions := c.history[id]
 		if len(versions) == 0 {
@@ -289,10 +312,16 @@ func (c *Collection) sparseSearchLocked(query *SparseVector, depth int, filters 
 		latest := versions[len(versions)-1]
 		return latest.Text, latest.Metadata, latest.LamportClock
 	}
-	return sparseSearch(c.sparseSet, query, depth, accept, hydrate)
+	return idx.search(query, depth, accept, hydrate)
 }
 
 func (c *Collection) bm25SearchAndHydrate(bm25 *bm25Index, query string, depth int, filters []FilterOption) []SearchResult {
+	return c.bm25SearchAndHydrateMode(bm25, query, depth, filters, true)
+}
+
+// bm25SearchAndHydrateMode is bm25SearchAndHydrate with an explicit cloneMeta
+// switch. SearchMulti passes cloneMeta=false and clones fused winners only.
+func (c *Collection) bm25SearchAndHydrateMode(bm25 *bm25Index, query string, depth int, filters []FilterOption, cloneMeta bool) []SearchResult {
 	var accept func(id string) bool
 	if len(filters) > 0 {
 		// Hold a read lock while checking metadata on posting-list candidates only.
@@ -310,7 +339,7 @@ func (c *Collection) bm25SearchAndHydrate(bm25 *bm25Index, query string, depth i
 			return matchesFilters(latest.Metadata, filters)
 		}
 		hits := bm25.Search(query, depth, accept)
-		out := hydrateBM25HitsLocked(c.history, hits)
+		out := hydrateBM25HitsLocked(c.history, hits, cloneMeta)
 		c.mu.RUnlock()
 		return out
 	}
@@ -322,12 +351,15 @@ func (c *Collection) bm25SearchAndHydrate(bm25 *bm25Index, query string, depth i
 		return nil
 	}
 	c.mu.RLock()
-	out := hydrateBM25HitsLocked(c.history, hits)
+	out := hydrateBM25HitsLocked(c.history, hits, cloneMeta)
 	c.mu.RUnlock()
 	return out
 }
 
-func hydrateBM25HitsLocked(history map[string][]Version, hits []bm25Hit) []SearchResult {
+// hydrateBM25HitsLocked resolves hits against history. When cloneMeta is false the
+// returned Metadata aliases the stored map (caller must clone survivors before
+// escaping); SearchMulti passes false and clones only post-fusion winners.
+func hydrateBM25HitsLocked(history map[string][]Version, hits []bm25Hit, cloneMeta bool) []SearchResult {
 	if len(hits) == 0 {
 		return nil
 	}
@@ -345,7 +377,7 @@ func hydrateBM25HitsLocked(history map[string][]Version, hits []bm25Hit) []Searc
 			ID:       h.Key,
 			Score:    h.Score,
 			Text:     latest.Text,
-			Metadata: cloneMetadata(latest.Metadata),
+			Metadata: metaOrAlias(latest.Metadata, cloneMeta),
 			Version:  latest.LamportClock,
 		})
 	}
@@ -465,7 +497,7 @@ func (v *CollectionView) SearchBM25(query string, k int, filters ...FilterOption
 		}
 	}
 	hits := v.bm25.Search(query, k, accept)
-	return hydrateBM25HitsLocked(v.history, hits), nil
+	return hydrateBM25HitsLocked(v.history, hits, true), nil
 }
 
 // SearchMulti runs a hybrid (dense + sparse / auto-BM25F) retrieval against the
@@ -603,7 +635,7 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 			}
 		}
 		hits := v.bm25.Search(q.Text, depth, accept)
-		bm25Ranking = hydrateBM25HitsLocked(v.history, hits)
+		bm25Ranking = hydrateBM25HitsLocked(v.history, hits, true)
 	}
 
 	fused := fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, fuseK)

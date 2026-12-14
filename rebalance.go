@@ -860,15 +860,7 @@ func (db *DB) importOwnedSnapshotFrom(peer string, info RPCCollectionInfo, snaps
 		}
 	}
 	rawErrs := db.prefetchImportRaws(info.Name, snapshot.RawStore, tasks, source)
-	for _, task := range tasks {
-		if err := rawErrFor(task.v, snapshot.RawStore, rawErrs); err != nil {
-			return err
-		}
-		if err := db.importVersionFrom(coll, task.id, snapshot.RawStore, task.v, source); err != nil {
-			return err
-		}
-	}
-	return nil
+	return db.importTasksBatched(coll, snapshot.RawStore, tasks, rawErrs, source)
 }
 
 func (db *DB) importOwnedEntries(peer string, info RPCCollectionInfo, entries []RPCReplicaEntry, oldShards []ShardAssignment, oldMembers []string, newShards []ShardAssignment) error {
@@ -886,7 +878,9 @@ func (db *DB) importOwnedEntriesFrom(peer string, info RPCCollectionInfo, entrie
 	if coll.err != nil {
 		return coll.err
 	}
+	coll.mu.RLock()
 	rawStore := coll.rawStoreEnabled
+	coll.mu.RUnlock()
 	var tasks []importTask
 	for _, entry := range entries {
 		if db.ownerForLayout(info.Name, entry.VectorID, oldShards, oldMembers) != peer {
@@ -910,15 +904,43 @@ func (db *DB) importOwnedEntriesFrom(peer string, info RPCCollectionInfo, entrie
 		}})
 	}
 	rawErrs := db.prefetchImportRaws(info.Name, rawStore, tasks, source)
+	return db.importTasksBatched(coll, rawStore, tasks, rawErrs, source)
+}
+
+// importTasksBatched imports a prefetched task batch: raw-blob errors are
+// checked up front, the blobs are already local (prefetchImportRaws stored
+// them), and the codes are applied under one collection lock with one WAL
+// group commit via loadImportedVersions. Tasks are applied in order.
+func (db *DB) importTasksBatched(coll *Collection, rawStore bool, tasks []importTask, rawErrs map[string]error, source remoteClient) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	items := make([]importedItem, 0, len(tasks))
 	for _, task := range tasks {
 		if err := rawErrFor(task.v, rawStore, rawErrs); err != nil {
 			return err
 		}
-		if err := db.importVersionFrom(coll, task.id, rawStore, task.v, source); err != nil {
-			return err
-		}
+		items = append(items, importedItem{id: task.id, v: importedVersionToVersion(task.v)})
 	}
-	return nil
+	return coll.loadImportedVersions(items)
+}
+
+// importedVersionToVersion converts a transmitted importedVersion into the
+// in-memory Version representation used by the collection.
+func importedVersionToVersion(v importedVersion) Version {
+	return Version{
+		Quantized:    fromWALQuantized(v.Quantized),
+		dim:          v.Dim,
+		RawHash:      append([]byte(nil), v.RawHash...),
+		Sparse:       fromWALSparse(v.Sparse),
+		Children:     fromWALChildren(v.Children),
+		Text:         v.Text,
+		Metadata:     cloneMetadata(v.Metadata),
+		LamportClock: v.LamportClock,
+		ActorID:      v.ActorID,
+		WallClock:    v.WallClock,
+		Tombstone:    v.Tombstone,
+	}
 }
 
 // importedVersion is the WAL v5 code payload pulled from a peer during a
@@ -1043,19 +1065,7 @@ func (db *DB) importVersionFrom(coll *Collection, id string, rawStore bool, v im
 			return err
 		}
 	}
-	return coll.loadImportedVersion(id, Version{
-		Quantized:    fromWALQuantized(v.Quantized),
-		dim:          v.Dim,
-		RawHash:      append([]byte(nil), v.RawHash...),
-		Sparse:       fromWALSparse(v.Sparse),
-		Children:     fromWALChildren(v.Children),
-		Text:         v.Text,
-		Metadata:     cloneMetadata(v.Metadata),
-		LamportClock: v.LamportClock,
-		ActorID:      v.ActorID,
-		WallClock:    v.WallClock,
-		Tombstone:    v.Tombstone,
-	})
+	return coll.loadImportedVersion(id, importedVersionToVersion(v))
 }
 
 // fencedRebalanceSafe reports whether a fenced cluster rebalance to next (L1)
@@ -1191,6 +1201,9 @@ func (c *Collection) removeLocalIDs(ids []string) error {
 		// multivector children from the flat index (else pruned children linger and
 		// surface from SearchParents).
 		delete(c.sparseSet, id)
+		if c.sparseIdx != nil {
+			c.sparseIdx.Delete(id)
+		}
 		if c.bm25 != nil {
 			c.bm25.Delete(id)
 		}

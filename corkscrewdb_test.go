@@ -1272,3 +1272,99 @@ func TestWriteManifestDurable(t *testing.T) {
 		t.Fatalf("Collections[docs] = %+v, want {BitWidth:2 Dim:8}", meta)
 	}
 }
+
+func TestDBStatsReportsCounters(t *testing.T) {
+	db, err := Open(t.TempDir(), WithProvider(&mockProvider{dim: 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coll := db.Collection("stats", WithBitWidth(2))
+	if err := coll.PutVector("a", []float32{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := coll.PutVector("b", []float32{0, 1, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	st := db.Stats()
+	if st.Collections != 1 {
+		t.Fatalf("Collections = %d, want 1", st.Collections)
+	}
+	if st.Entries < 2 {
+		t.Fatalf("Entries = %d, want >= 2", st.Entries)
+	}
+	if st.WALAppends == 0 {
+		t.Fatalf("WALAppends = 0, want > 0 after writes")
+	}
+}
+
+func TestDBCheckpointPersistsAndResetsWAL(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithProvider(&mockProvider{dim: 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := db.Collection("ckpt", WithBitWidth(2))
+	if err := coll.PutVector("a", []float32{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(dir, WithProvider(&mockProvider{dim: 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	coll2 := db2.Collection("ckpt", WithBitWidth(2))
+	if n, _ := coll2.Count(); n != 1 {
+		t.Fatalf("Count after checkpoint reopen = %d, want 1", n)
+	}
+}
+
+func TestWithReplicationMaxEntriesConfiguresStreamer(t *testing.T) {
+	db, err := Open(t.TempDir(), WithProvider(&mockProvider{dim: 4}), WithReplicationMaxEntries(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := db.Stats().StreamerMaxEntries; got != 7 {
+		t.Fatalf("StreamerMaxEntries = %d, want 7", got)
+	}
+}
+
+func TestWithCheckpointIntervalRunsBackgroundCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithProvider(&mockProvider{dim: 4}), WithCheckpointInterval(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := db.Collection("auto", WithBitWidth(2))
+	if err := coll.PutVector("a", []float32{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !hasSnapshotFile(dir) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSnapshotFile(dir) {
+		t.Fatal("expected a snapshot file from background checkpoint loop")
+	}
+}
+
+func hasSnapshotFile(dir string) bool {
+	found := false
+	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasPrefix(info.Name(), "snapshot-") {
+			found = true
+		}
+		return nil
+	})
+	return found
+}

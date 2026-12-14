@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	eosruntime "m31labs.dev/eos/runtime"
 )
@@ -105,15 +106,9 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 		parts = append(parts, filepath.Base(fp))
 	}
 	if tgt := strings.TrimSpace(req.Target); tgt != "" {
-		if len(tgt) > 256 {
-			tgt = tgt[:256]
-		}
-		parts = append(parts, tgt)
+		parts = append(parts, truncateRunesPrefix(tgt, 256))
 	} else if pref := strings.TrimSpace(req.Prefix); pref != "" {
-		if len(pref) > 256 {
-			pref = pref[len(pref)-256:]
-		}
-		parts = append(parts, pref)
+		parts = append(parts, truncateRunesSuffix(pref, 256))
 	}
 	queryText := strings.TrimSpace(strings.Join(parts, "\n"))
 	if queryText == "" {
@@ -136,7 +131,7 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 	// provider's EncodeQuery again). Remote collections keep the text paths
 	// (encoding happens server-side); federated AutoBM25 keeps the text path
 	// so SearchMulti surfaces its unsupported error without a wasted encode.
-	autoBM25 := p.coll.hasAutoBM25()
+	autoBM25 := p.coll.AutoBM25Enabled()
 	var dense []float32
 	useVector := false
 	if p.coll.remote == nil && p.coll.encoder != nil && p.coll.encoder.provider != nil &&
@@ -160,6 +155,9 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 	var results []SearchResult
 	var err error
 	searchOnce := func(f []FilterOption) ([]SearchResult, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		switch {
 		case autoBM25:
 			return p.coll.SearchMulti(MultiQuery{
@@ -284,4 +282,38 @@ func (c *Collection) hasAutoBM25() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.autoBM25 && c.bm25 != nil
+}
+
+// truncateRunesPrefix returns at most maxRunes runes of s from the start,
+// never splitting a UTF-8 sequence.
+func truncateRunesPrefix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+// truncateRunesSuffix returns at most maxRunes runes from the end of s,
+// never splitting a UTF-8 sequence.
+func truncateRunesSuffix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := len(s); i > 0; {
+		_, size := utf8.DecodeLastRuneInString(s[:i])
+		i -= size
+		count++
+		if count == maxRunes {
+			return s[i:]
+		}
+	}
+	return s
 }

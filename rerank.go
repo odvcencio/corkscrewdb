@@ -224,10 +224,19 @@ func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 }
 
 func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, store *rawstore.Store) ([][]float32, error) {
+	hashes := latestRawHashesForCandidates(cands, history)
+	return fetchRawVectors(cands, hashes, store), nil
+}
+
+// latestRawHashesForCandidates resolves each candidate's RawHash by walking the
+// candidate's history BACKWARDS (latest-first), matching the exact LamportClock.
+// Candidates are almost always the newest version, so the scan usually stops on
+// the first probe. Tombstoned versions are skipped. Caller must hold c.mu (or own
+// the history snapshot).
+func latestRawHashesForCandidates(cands []candidate, history map[string][]Version) [][]byte {
 	hashes := make([][]byte, len(cands))
 	for i, cand := range cands {
 		versions := history[cand.id]
-		// Check the latest version first: candidates are almost always the newest.
 		for j := len(versions) - 1; j >= 0; j-- {
 			v := versions[j]
 			if v.Tombstone {
@@ -239,19 +248,41 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 			}
 		}
 	}
+	return hashes
+}
+
+// rawFetchParallelMin is the candidate count at which raw-store lookups fan out
+// across goroutines. Below it the goroutine overhead outweighs the pread cost.
+const rawFetchParallelMin = 16
+
+// rawFetchBufPool recycles the byte buffers that GetInto decodes raw blobs into,
+// so a rerank pass does not allocate one fresh frame buffer per candidate.
+var rawFetchBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 4096)
+	return &b
+}}
+
+// fetchRawVectors reads and decodes the raw float32 vectors for the resolved
+// hashes. Missing or undecodable blobs leave a nil entry (quantized fallback).
+// For len(cands) >= rawFetchParallelMin the lookups run concurrently.
+func fetchRawVectors(cands []candidate, hashes [][]byte, store *rawstore.Store) [][]float32 {
 	out := make([][]float32, len(cands))
 	fetch := func(i int, hash []byte) {
-		raw, err := store.Get(hash)
-		if err != nil {
-			return
+		bp := rawFetchBufPool.Get().(*[]byte)
+		raw, err := store.GetInto(hash, (*bp)[:0])
+		if err == nil {
+			if vec, derr := decodeRawFloat32(raw); derr == nil {
+				out[i] = vec
+			}
 		}
-		vec, err := decodeRawFloat32(raw)
-		if err != nil {
-			return
+		// Keep the (possibly grown) buffer for reuse; decodeRawFloat32 copies out,
+		// so the pooled slice is never aliased by a returned vector.
+		if cap(raw) > 0 {
+			*bp = raw[:0]
 		}
-		out[i] = vec
+		rawFetchBufPool.Put(bp)
 	}
-	if len(cands) >= 16 {
+	if len(cands) >= rawFetchParallelMin {
 		var wg sync.WaitGroup
 		for i, hash := range hashes {
 			if len(hash) == 0 {
@@ -264,7 +295,7 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 			}(i, hash)
 		}
 		wg.Wait()
-		return out, nil
+		return out
 	}
 	for i, hash := range hashes {
 		if len(hash) == 0 {
@@ -272,7 +303,7 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 		}
 		fetch(i, hash)
 	}
-	return out, nil
+	return out
 }
 
 // coldFloatsCollection derives raw float32 vectors for the given candidates from a
@@ -307,45 +338,16 @@ func coldFloatsCollection(c *Collection, cands []candidate) ([][]float32, error)
 		return encoded, nil
 
 	case coldRaw:
-		// Read raw blobs for each candidate by looking up their version's RawHash
-		// from the collection history (by ID+lamport clock). Best-effort per-candidate;
-		// missing blobs result in nil entries (caller treats as quantized-score fallback).
-		//
-		// All c.history map reads are done UNDER c.mu.RLock() to avoid a data race
-		// with writers that do c.history[id]=... under c.mu.Lock(). We collect all
-		// hashes first, then release the lock before doing any I/O.
-		hashes := make([][]byte, len(cands))
+		// Resolve hashes under c.mu.RLock (latest-first history walk), then release
+		// the lock before any raw-store I/O. Missing blobs yield nil entries, which
+		// the caller treats as a quantized-score fallback.
 		c.mu.RLock()
-		for i, cand := range cands {
-			versions := c.history[cand.id]
-			for _, v := range versions {
-				if v.Tombstone {
-					continue
-				}
-				if v.LamportClock == cand.version && len(v.RawHash) > 0 {
-					hashes[i] = v.RawHash
-					break
-				}
-			}
-		}
+		hashes := latestRawHashesForCandidates(cands, c.history)
 		c.mu.RUnlock()
-
-		out := make([][]float32, len(cands))
-		for i, hash := range hashes {
-			if len(hash) == 0 {
-				continue
-			}
-			raw, err := c.getRaw(hash)
-			if err != nil {
-				continue
-			}
-			vec, err := decodeRawFloat32(raw)
-			if err != nil {
-				continue
-			}
-			out[i] = vec
+		if !c.rawStoreEnabled || c.rawStore == nil {
+			return nil, ErrRawStoreRequired
 		}
-		return out, nil
+		return fetchRawVectors(cands, hashes, c.rawStore), nil
 
 	default:
 		return nil, errors.New("corkscrewdb: cold-tier mode does not support raw floats")

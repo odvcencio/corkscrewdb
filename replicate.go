@@ -241,9 +241,10 @@ func (a *DBApplier) ApplySnapshot(data replica.SnapshotData) error {
 	if data.Seed != 0 {
 		coll.pinQuantizerSeed(data.Seed)
 	}
+	items := make([]importedItem, 0, len(data.Entries))
 	for _, record := range data.Entries {
 		for _, v := range record.Versions {
-			if err := coll.loadVersion(record.ID, Version{
+			items = append(items, importedItem{id: record.ID, v: Version{
 				Quantized:    fromWALQuantized(v.Quantized),
 				dim:          v.Dim,
 				RawHash:      append([]byte(nil), v.RawHash...),
@@ -255,12 +256,13 @@ func (a *DBApplier) ApplySnapshot(data replica.SnapshotData) error {
 				ActorID:      v.ActorID,
 				WallClock:    v.WallClock,
 				Tombstone:    v.Tombstone,
-			}); err != nil {
-				return err
-			}
+			}})
 		}
 	}
-	return nil
+	// Batched under one collection lock. Applied in-memory only (no WAL write):
+	// the follower re-pulls from its primary on restart. applyVersionLocked
+	// dedups on (LamportClock, ActorID), so a re-sent snapshot is idempotent.
+	return coll.loadSnapshotVersions(items)
 }
 
 // rawSources returns the remote clients fetchRawByHash will try, in order: the
