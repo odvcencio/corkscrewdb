@@ -2,6 +2,10 @@ package corkscrewdb
 
 import "errors"
 
+// ErrReadOnly is returned when a mutation is attempted on a collection that
+// was opened read-only.
+var ErrReadOnly = errors.New("corkscrewdb: database is open read-only")
+
 // ErrFormatTooOld is returned when an on-disk artifact predates the v0.3.0 floor.
 var ErrFormatTooOld = errors.New("corkscrewdb: on-disk format is older than the v0.3.0 floor")
 

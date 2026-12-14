@@ -148,6 +148,7 @@ type DB struct {
 	peerClients map[string]remoteClient
 	streamer    *replica.Streamer
 	closed      bool
+	readOnly    bool
 
 	// rebalance holds the in-memory 2PC rebalance state (epoch / phase /
 	// coordinator / pending layout), guarded by db.mu and mirrored to the
@@ -329,6 +330,110 @@ func Open(path string, opts ...Option) (*DB, error) {
 	return db, nil
 }
 
+// OpenReadOnly opens an existing CorkScrewDB at path in read-only mode.
+// It never creates or writes the database directory or manifest, acquires a
+// shared (rather than exclusive) file lock, and loads collections without a
+// WAL writer. Mutations on the returned DB or its collections fail with
+// ErrReadOnly.
+func OpenReadOnly(path string, opts ...Option) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("corkscrewdb: path is required")
+	}
+	cfg := dbConfig{
+		defaultBits:    defaultBitWidth,
+		walSegmentSize: defaultWALMaxSize,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyDB(&cfg)
+		}
+	}
+	if cfg.defaultBits < 2 {
+		return nil, errors.New("corkscrewdb: default bit width must be >= 2")
+	}
+	if !cfg.providerSet {
+		cfg.provider = newDefaultProvider()
+	}
+	cleanPath := filepath.Clean(path)
+	// Load (never create) the manifest first so a missing database fails with
+	// os.ErrNotExist without creating a LOCK file or any other file.
+	manifestData, err := loadManifestOnly(cleanPath)
+	if err != nil {
+		if !cfg.providerSet && cfg.provider != nil {
+			_ = cfg.provider.Close()
+		}
+		return nil, err
+	}
+	var dirLock *fileLock
+	if !cfg.disableFileLock {
+		var err error
+		dirLock, err = acquireReadFileLock(cleanPath)
+		if err != nil {
+			if !cfg.providerSet && cfg.provider != nil {
+				_ = cfg.provider.Close()
+			}
+			return nil, err
+		}
+	}
+	var openDB *DB
+	closeOnErr := true
+	releaseLockOnErr := true
+	defer func() {
+		if closeOnErr {
+			if openDB != nil {
+				for _, c := range openDB.collections {
+					_ = c.close()
+				}
+				_ = openDB.closePeerClients()
+			}
+			if !cfg.providerSet && cfg.provider != nil {
+				_ = cfg.provider.Close()
+			}
+		}
+		if releaseLockOnErr && dirLock != nil {
+			_ = dirLock.Close()
+		}
+	}()
+	// Work on a copy of the loaded manifest; applyRuntimeConfig mutates only
+	// this in-memory copy and nothing is written to disk.
+	manifestCopy := manifestData
+	if err := applyRuntimeConfig(&manifestCopy, cfg.provider, cfg.peers, cfg.shards); err != nil {
+		return nil, err
+	}
+	db := &DB{
+		path:           cleanPath,
+		provider:       cfg.provider,
+		encoder:        newEncoder(cfg.provider),
+		providerSet:    cfg.providerSet,
+		walSegmentSize: cfg.walSegmentSize,
+		walSyncMode:    cfg.walSyncMode,
+		peers:          append([]string(nil), manifestCopy.Peers...),
+		token:          cfg.token,
+		lock:           dirLock,
+		entityLocks:    NewEntityLockManager(),
+		reranker:       cfg.reranker,
+		manifest:       manifestCopy,
+		collections:    make(map[string]*Collection),
+		peerClients:    make(map[string]remoteClient),
+		streamer:       replica.NewStreamer(),
+		readOnly:       true,
+	}
+	db.rebalance = rebalanceStateFromManifest(manifestCopy)
+	openDB = db
+	// Deliberately no saveManifest(), ensureDBDir(), or recoverPendingRebalance().
+	for name, meta := range manifestCopy.Collections {
+		coll, err := db.loadCollection(name, meta)
+		if err != nil {
+			return nil, err
+		}
+		coll.readOnly = true
+		db.collections[name] = coll
+	}
+	closeOnErr = false
+	releaseLockOnErr = false
+	return db, nil
+}
+
 // Collection opens or creates a named collection.
 func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 	if db == nil {
@@ -481,7 +586,7 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		}
 		existing.mu.Unlock()
 
-		if metaDirty {
+		if metaDirty && !db.readOnly {
 			if err := db.persistCollectionMeta(name, snapMeta); err != nil {
 				return makeErr(err)
 			}
@@ -489,6 +594,10 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		return existing
 	}
 	defer db.mu.Unlock()
+
+	if db.readOnly {
+		return &Collection{db: db, name: name, encoder: db.encoder, readOnly: true, err: ErrReadOnly}
+	}
 
 	cfg := defaultCollectionConfig(db.manifest.DefaultBitWidth)
 	for _, opt := range opts {
@@ -606,6 +715,9 @@ func (db *DB) DropCollection(name string) error {
 	}
 	if db.isClosed() {
 		return errors.New("corkscrewdb: database is closed")
+	}
+	if db.readOnly {
+		return ErrReadOnly
 	}
 	if db.remote != nil {
 		if err := db.remote.DropCollection(name); err != nil {
@@ -891,6 +1003,30 @@ func loadOrCreateManifest(path string, defaultBits int) (manifest, error) {
 	return m, nil
 }
 
+// loadManifestOnly loads an existing manifest.json without ever creating or
+// writing it. A missing manifest fails with an error wrapping os.ErrNotExist.
+func loadManifestOnly(path string) (manifest, error) {
+	manifestPath := filepath.Join(path, "manifest.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return manifest{}, err
+	}
+	var m manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return manifest{}, err
+	}
+	if m.FormatVersion < 2 {
+		return manifest{}, fmt.Errorf("%w: manifest format version %d", ErrFormatTooOld, m.FormatVersion)
+	}
+	if m.Collections == nil {
+		m.Collections = make(map[string]collectionMeta)
+	}
+	if m.DefaultBitWidth == 0 {
+		m.DefaultBitWidth = defaultBitWidth
+	}
+	return m, nil
+}
+
 func writeManifest(path string, data manifest) error {
 	data.ModuleVersion = PackageVersion
 	data.UpdatedAt = time.Now().UTC()
@@ -942,10 +1078,16 @@ func writeManifest(path string, data manifest) error {
 }
 
 func (db *DB) saveManifestLocked() error {
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	return writeManifest(filepath.Join(db.path, "manifest.json"), db.manifest)
 }
 
 func (db *DB) persistCollectionMeta(name string, meta collectionMeta) error {
+	if db.readOnly {
+		return nil
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if _, ok := db.collections[name]; !ok {
@@ -1141,7 +1283,7 @@ func (db *DB) loadCollection(name string, meta collectionMeta) (*Collection, err
 		snapMeta = coll.snapshotMetaLocked()
 	}
 	coll.mu.Unlock()
-	if needPersist {
+	if needPersist && !db.readOnly {
 		if err := db.persistCollectionMeta(name, snapMeta); err != nil {
 			return nil, err
 		}
@@ -1301,16 +1443,22 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 	if meta.Seed == 0 {
 		meta.Seed = generateSeed()
 	}
-	if err := os.MkdirAll(db.collectionDir(name), 0o755); err != nil {
-		return nil, err
+	if !db.readOnly {
+		if err := os.MkdirAll(db.collectionDir(name), 0o755); err != nil {
+			return nil, err
+		}
 	}
-	manager, err := walpkg.NewManagerWithConfig(walpkg.ManagerConfig{
-		Dir:             db.collectionWALDir(name),
-		MaxSegmentBytes: db.walSegmentSize,
-		SyncMode:        db.walSyncMode,
-	})
-	if err != nil {
-		return nil, err
+	var manager *walpkg.Manager
+	if !db.readOnly {
+		var err error
+		manager, err = walpkg.NewManagerWithConfig(walpkg.ManagerConfig{
+			Dir:             db.collectionWALDir(name),
+			MaxSegmentBytes: db.walSegmentSize,
+			SyncMode:        db.walSyncMode,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	indexType := IndexFlat
 	if meta.IndexType == "hnsw" {
@@ -1362,6 +1510,7 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 		viewCache:       newViewLRU(viewCacheSize),
 		coldTier:        tier,
 		rerankDepth:     meta.RerankDepth,
+		readOnly:        db.readOnly,
 	}
 	if meta.Matryoshka != nil {
 		coll.autoMatryoshka = meta.Matryoshka.Auto
@@ -1384,7 +1533,9 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 	if tier == coldRaw {
 		store, err := rawstore.Open(db.rawStoreDir(name))
 		if err != nil {
-			_ = manager.Close()
+			if manager != nil {
+				_ = manager.Close()
+			}
 			return nil, err
 		}
 		coll.rawStore = store

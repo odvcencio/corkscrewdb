@@ -7,6 +7,7 @@ import "sync"
 type fileLock struct {
 	mu     sync.Mutex
 	key    string
+	isRead bool
 	closed bool
 }
 
@@ -16,6 +17,14 @@ func acquireFileLock(dir string) (*fileLock, error) {
 		return nil, ErrDatabaseLocked
 	}
 	return &fileLock{key: key}, nil
+}
+
+func acquireReadFileLock(dir string) (*fileLock, error) {
+	key := canonicalLockKey(dir)
+	if !claimInProcessReadLock(key) {
+		return nil, ErrDatabaseLocked
+	}
+	return &fileLock{key: key, isRead: true}, nil
 }
 
 func (l *fileLock) Close() error {
@@ -28,7 +37,11 @@ func (l *fileLock) Close() error {
 		return nil
 	}
 	l.closed = true
-	releaseInProcessLock(l.key)
+	if l.isRead {
+		releaseInProcessReadLock(l.key)
+	} else {
+		releaseInProcessLock(l.key)
+	}
 	l.key = ""
 	return nil
 }

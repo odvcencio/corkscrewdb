@@ -15,6 +15,7 @@ type fileLock struct {
 	mu     sync.Mutex
 	file   *os.File
 	key    string
+	isRead bool
 	closed bool
 }
 
@@ -52,6 +53,41 @@ func acquireFileLock(dir string) (*fileLock, error) {
 	}, nil
 }
 
+func acquireReadFileLock(dir string) (*fileLock, error) {
+	key := canonicalLockKey(dir)
+	if !claimInProcessReadLock(key) {
+		return nil, ErrDatabaseLocked
+	}
+	lockPath := filepath.Join(dir, "LOCK")
+	f, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		releaseInProcessReadLock(key)
+		return nil, err
+	}
+	var ol windows.Overlapped
+	err = windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0,
+		1,
+		0,
+		&ol,
+	)
+	if err != nil {
+		_ = f.Close()
+		releaseInProcessReadLock(key)
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, ErrDatabaseLocked
+		}
+		return nil, err
+	}
+	return &fileLock{
+		file:   f,
+		key:    key,
+		isRead: true,
+	}, nil
+}
+
 func (l *fileLock) Close() error {
 	if l == nil {
 		return nil
@@ -73,7 +109,11 @@ func (l *fileLock) Close() error {
 		}
 		l.file = nil
 	}
-	releaseInProcessLock(l.key)
+	if l.isRead {
+		releaseInProcessReadLock(l.key)
+	} else {
+		releaseInProcessLock(l.key)
+	}
 	l.key = ""
 	return errors.Join(errs...)
 }

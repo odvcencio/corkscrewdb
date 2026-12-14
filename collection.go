@@ -70,6 +70,7 @@ type Collection struct {
 	wal       *walpkg.Manager
 	dirty     bool
 	closed    bool
+	readOnly  bool // set when the DB was opened read-only; mutation entry points reject with ErrReadOnly
 	err       error
 	dim       int
 }
@@ -212,6 +213,9 @@ func (c *Collection) Err() error {
 // WAL records in a single batched write/fsync, and applies them atomically to
 // the in-memory indices.
 func (c *Collection) PutBatch(entries []BatchEntry) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	return c.putBatch(entries, true)
 }
 
@@ -451,6 +455,9 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 // code search. When no AST entities are found (for example plain text or
 // unsupported extensions), the whole file is indexed as a single entry.
 func (c *Collection) PutCodeFile(filePath string, src []byte, baseMeta map[string]string) ([]CodeEntity, error) {
+	if c.readOnly {
+		return nil, ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return nil, err
 	}
@@ -573,6 +580,9 @@ func (c *Collection) deleteStaleCodeFileEntities(cleanPath string, keepIDs map[s
 }
 
 func (c *Collection) Put(id string, entry Entry) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	return c.put(id, entry, true)
 }
 
@@ -653,6 +663,9 @@ func candidatesToSearchResults(cands []candidate) []SearchResult {
 }
 
 func (c *Collection) PutVector(id string, vector []float32, opts ...PutVectorOption) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	cfg := collectPutVectorOptions(opts)
 	return c.putVectorRequest(id, vector, cfg, true)
 }
@@ -660,6 +673,9 @@ func (c *Collection) PutVector(id string, vector []float32, opts ...PutVectorOpt
 // PutMultiVector stores many compact child vectors under one logical parent ID.
 // V1 supports only local flat quantized_only collections.
 func (c *Collection) PutMultiVector(parentID string, entry MultiVectorEntry) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -1389,6 +1405,9 @@ func (c *Collection) historyFor(id string, federated bool) ([]Version, error) {
 }
 
 func (c *Collection) Delete(id string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	return c.delete(id, true)
 }
 
@@ -1813,6 +1832,9 @@ func (v *CollectionView) History(id string) ([]Version, error) {
 // RebuildIndex rebuilds the collection's vector index using the target algorithm.
 // All existing vectors are copied into the new index structure.
 func (c *Collection) RebuildIndex(target IndexType) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -1901,6 +1923,9 @@ func (c *Collection) RebuildIndex(target IndexType) error {
 // snapshot writes every version's new Quantized and resets the WAL via
 // pruneWALLocked, so no pre-requant EntryPut survives to be replayed.
 func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOption) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -2621,11 +2646,12 @@ func (c *Collection) close() error {
 	}
 	c.closed = true
 	dirty := c.dirty
+	readOnly := c.readOnly
 	wal := c.wal
 	rawStore := c.rawStore
 	c.mu.Unlock()
 
-	if dirty {
+	if dirty && !readOnly {
 		if err := c.persistSnapshot(); err != nil {
 			errs = append(errs, err)
 		} else {

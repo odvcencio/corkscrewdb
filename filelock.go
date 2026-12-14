@@ -5,9 +5,14 @@ import (
 	"sync"
 )
 
+type inProcessLockState struct {
+	exclusive bool
+	readers   int
+}
+
 var (
 	activeFileLocksMu sync.Mutex
-	activeFileLocks   = make(map[string]struct{})
+	activeFileLocks   = make(map[string]*inProcessLockState)
 )
 
 func canonicalLockKey(dir string) string {
@@ -24,10 +29,25 @@ func canonicalLockKey(dir string) string {
 func claimInProcessLock(key string) bool {
 	activeFileLocksMu.Lock()
 	defer activeFileLocksMu.Unlock()
-	if _, exists := activeFileLocks[key]; exists {
+	if state, exists := activeFileLocks[key]; exists && (state.exclusive || state.readers > 0) {
 		return false
 	}
-	activeFileLocks[key] = struct{}{}
+	activeFileLocks[key] = &inProcessLockState{exclusive: true}
+	return true
+}
+
+func claimInProcessReadLock(key string) bool {
+	activeFileLocksMu.Lock()
+	defer activeFileLocksMu.Unlock()
+	state, exists := activeFileLocks[key]
+	if exists && state.exclusive {
+		return false
+	}
+	if !exists {
+		state = &inProcessLockState{}
+		activeFileLocks[key] = state
+	}
+	state.readers++
 	return true
 }
 
@@ -36,6 +56,29 @@ func releaseInProcessLock(key string) {
 		return
 	}
 	activeFileLocksMu.Lock()
-	delete(activeFileLocks, key)
-	activeFileLocksMu.Unlock()
+	defer activeFileLocksMu.Unlock()
+	state, exists := activeFileLocks[key]
+	if !exists {
+		return
+	}
+	state.exclusive = false
+	if state.readers == 0 {
+		delete(activeFileLocks, key)
+	}
+}
+
+func releaseInProcessReadLock(key string) {
+	if key == "" {
+		return
+	}
+	activeFileLocksMu.Lock()
+	defer activeFileLocksMu.Unlock()
+	state, exists := activeFileLocks[key]
+	if !exists || state.readers == 0 {
+		return
+	}
+	state.readers--
+	if state.readers == 0 && !state.exclusive {
+		delete(activeFileLocks, key)
+	}
 }
