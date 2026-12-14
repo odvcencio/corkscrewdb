@@ -11,7 +11,7 @@ CorkScrewDB is a distributed, versioned vector database in pure Go.
 - Quantized index persistence (`.tqi`) and HNSW graph persistence (`graph.hnsw`)
 - Content-addressed raw vector store (blake3-keyed `.rvs` segments)
 - Recompute cold tier: drop the raw store and re-derive vectors from text for exact rerank (LEANN-style), with a per-candidate drift-check
-- Exclusive DB directory locking (`ErrDatabaseLocked`) and AST per-entity code locks (`AcquireEntityLock`, `ErrEntityLocked`)
+- Exclusive DB directory locking (`ErrDatabaseLocked`), shared-flock read-only mode (`OpenReadOnly`, `ErrReadOnly`), and AST per-entity code locks (`AcquireEntityLock`, `ErrEntityLocked`)
 - Embedding-space config & backend-fingerprint enforcement
 - Metadata filters (`Filter`, `FilterNotEqual`, `FilterIn`, `FilterPrefix`, `FilterRange`) and point-in-time collection views with LRU view cache
 - gRPC transport with `Connect(...)` and `Serve(...)` (full parity for batch puts, hybrid/BM25 search, reranking, 5-op filters, and entity locks)
@@ -29,7 +29,7 @@ Agents working with CorkScrewDB should use the [using-corkscrewdb](https://githu
 
 ## Status
 
-`v0.7.0` — Eos Omni-563K embedded default & v0.7 suite release: embedded pure-Go **Omni-563K** default embedder (`corkscrewdb-omni-563k-embedder`, `554.9 KB`, 512d `focus_rotation`, zero temp-dir extraction, `OpenEosOmniProvider`), `WithEosOmniDefaults()`, Eos catalog/omni loaders (`OpenEosCatalogProvider`, `OpenBestAvailableEosOmniProvider`), Matryoshka prefix funnel (`WithAutoMatryoshka`, `SearchPrefix`, `matryoshka.mqi`), 3-channel `WeightedFusion{Dense, Sparse, BM25}`, cross-encoder reranking (`WithReranker`, `SearchMultiReranked`, `WithFactoryContextReranker`), exclusive directory file locking (`ErrDatabaseLocked`), AST per-entity code locking & indexing via `gotreesitter` (`AcquireEntityLock`, `PutCodeFile`), full gRPC + `cmd/corkscrewdb` CLI + `cmd/memory` parity, and Qwen3 decoder backend-fingerprint propagation. See [CHANGELOG.md](CHANGELOG.md) for earlier `v0.4.0` and `v0.3.0` milestones.
+`v0.8.0` — Shared-flock read-only mode & hardening release: `OpenReadOnly` / `ErrReadOnly` with shared OS advisory locks (concurrent readers allowed, mutually exclusive with read-write `Open`), read-only `rawstore.OpenReadOnly` for zero-write cold-raw inspection on read-only filesystems, and full `ErrReadOnly` enforcement across local collections, rebalance, replication applier, and gRPC write RPCs. See [CHANGELOG.md](CHANGELOG.md) for `v0.7.1` (CUDA build-tag gating), `v0.7.0` (embedded Omni-563K default embedder, Matryoshka funnel, reranking, AST entity locks), `v0.4.0`, and `v0.3.0` milestones.
 
 ## Install
 
@@ -311,7 +311,7 @@ Notable server flags: `-bit-width` (default quantization width for new collectio
 
 ## File Locking & AST Per-Entity Code Locks
 
-- **Directory lock**: `Open` acquires an exclusive OS advisory lock (`lock` file in the DB directory, plus canonical in-process tracking) and returns `ErrDatabaseLocked` on contention. Opt out with `WithDisableFileLock()`.
+- **Directory lock & read-only mode**: `Open` acquires an exclusive OS advisory lock (`LOCK` file in the DB directory, plus canonical in-process tracking) and returns `ErrDatabaseLocked` on contention. `OpenReadOnly` opens an existing database without creating or modifying files, acquires a shared advisory lock (allowing multiple concurrent read-only handles while remaining mutually exclusive with `Open`), and returns `ErrReadOnly` on any mutation. Opt out of file locking with `WithDisableFileLock()`.
 - **AST per-entity locks (`gotreesitter`)**: `AcquireEntityLock`, `RenewEntityLock`, `ReleaseEntityLock`, and `ListEntityLocks` let concurrent agents lock individual AST definitions (`func`, methods, structs, classes) instead of whole files. Overlapping/nested spans return `*EntityLockConflictError` (matching `ErrEntityLocked` and carrying the `Holder` lease) across both in-process and gRPC clients, and are exposed over HTTP in `cmd/memory` (`POST /locks/acquire`, `POST /locks/renew`, `POST /locks/release`, `GET /locks`). Index source files directly into AST entity documents with `coll.PutCodeFile(filePath, src, baseMeta)`.
 
 ## Benchmarks

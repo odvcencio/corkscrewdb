@@ -2,6 +2,13 @@
 
 All notable changes to CorkScrewDB are documented here.
 
+## v0.8.0 — 2026-12-13
+
+### Added
+
+- **Shared-flock read-only mode (`OpenReadOnly`, `ErrReadOnly`)** — opens existing databases without creating or modifying the database directory, `manifest.json`, WAL, or raw store; acquires a shared OS advisory lock (`LOCK_SH` on Unix / shared `LockFileEx` on Windows + in-process reader refcounting) so multiple concurrent read-only handles can run simultaneously while remaining mutually exclusive with read-write `Open` (`ErrDatabaseLocked`). Rejects all mutation entry points (local collection writes/deletes/AST indexing/rebuild/requantize, `DropCollection`, new collection creation, rebalance operations, replication applier, and gRPC write RPCs) with `ErrReadOnly`.
+- **Read-only raw vector store (`rawstore.OpenReadOnly`, `rawstore.ErrReadOnly`)** — scans `.rvs` segments read-only without `MkdirAll`, `O_RDWR|O_CREATE`, or `Sync` on close, enabling `OpenReadOnly` on read-only directories and filesystems while preserving exact-rerank raw lookups.
+
 ## v0.7.1 — 2026-12-13
 
 ### Fixed
