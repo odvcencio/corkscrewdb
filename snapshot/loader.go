@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -48,14 +49,37 @@ func FindLatestFile(dir string) (string, error) {
 }
 
 func read(r io.Reader) (Data, error) {
+	// Buffer the underlying reader once for the whole decode; the CRC
+	// trailer is read from this same buffered reader (bypassing the tee)
+	// so no buffered bytes are stranded.
+	br := bufio.NewReaderSize(r, snapshotBufferSize)
 	h := crc32.NewIEEE()
-	mr := io.TeeReader(r, h)
-	read := func(value any) error {
-		return binary.Read(mr, binary.LittleEndian, value)
+	mr := io.TeeReader(br, h)
+	// Stack [8]byte little-endian codecs, replacing any-boxing per scalar.
+	readUint8 := func() (uint8, error) {
+		var b [8]byte
+		if _, err := io.ReadFull(mr, b[:1]); err != nil {
+			return 0, err
+		}
+		return b[0], nil
+	}
+	readUint32 := func() (uint32, error) {
+		var b [8]byte
+		if _, err := io.ReadFull(mr, b[:4]); err != nil {
+			return 0, err
+		}
+		return binary.LittleEndian.Uint32(b[:4]), nil
+	}
+	readUint64 := func() (uint64, error) {
+		var b [8]byte
+		if _, err := io.ReadFull(mr, b[:]); err != nil {
+			return 0, err
+		}
+		return binary.LittleEndian.Uint64(b[:]), nil
 	}
 	readBytes := func() ([]byte, error) {
-		var length uint32
-		if err := read(&length); err != nil {
+		length, err := readUint32()
+		if err != nil {
 			return nil, err
 		}
 		// Bound the declared length before allocating so an inflated length prefix
@@ -63,6 +87,9 @@ func read(r io.Reader) (Data, error) {
 		// OOM-inducing multi-GiB allocation that swallows the rest of the file.
 		if length > maxSnapshotFieldBytes {
 			return nil, fmt.Errorf("snapshot: field length too large %d (max %d)", length, maxSnapshotFieldBytes)
+		}
+		if length == 0 {
+			return nil, nil
 		}
 		buf := make([]byte, length)
 		if _, err := io.ReadFull(mr, buf); err != nil {
@@ -90,8 +117,8 @@ func read(r io.Reader) (Data, error) {
 	// maxReadableBytes ceiling.
 	const maxSnapshotCount = uint32(1 << 24) // 16 M items: far above any real snapshot
 	readCount := func(what string) (uint32, error) {
-		var count uint32
-		if err := read(&count); err != nil {
+		count, err := readUint32()
+		if err != nil {
 			return 0, err
 		}
 		if count > maxSnapshotCount {
@@ -101,15 +128,15 @@ func read(r io.Reader) (Data, error) {
 	}
 
 	var data Data
-	var magic uint32
-	if err := read(&magic); err != nil {
+	magic, err := readUint32()
+	if err != nil {
 		return data, err
 	}
 	if magic != snapshotMagic {
 		return data, fmt.Errorf("snapshot: invalid magic %x", magic)
 	}
-	var formatVersion uint8
-	if err := read(&formatVersion); err != nil {
+	formatVersion, err := readUint8()
+	if err != nil {
 		return data, err
 	}
 	if formatVersion < snapshotMinVersion {
@@ -122,41 +149,44 @@ func read(r io.Reader) (Data, error) {
 	// preserving their old unit-space (cosine) scoring until re-quantized.
 	hasNorm := formatVersion >= 7
 
-	var err error
 	data.Collection, err = readString()
 	if err != nil {
 		return data, err
 	}
-	var bitWidth int32
-	if err := read(&bitWidth); err != nil {
+	bitWidthBits, err := readUint32()
+	if err != nil {
 		return data, err
 	}
-	data.BitWidth = int(bitWidth)
-	if err := read(&data.Seed); err != nil {
+	data.BitWidth = int(int32(bitWidthBits))
+	seedBits, err := readUint64()
+	if err != nil {
 		return data, err
 	}
-	var dim uint32
-	if err := read(&dim); err != nil {
+	data.Seed = int64(seedBits)
+	dim, err := readUint32()
+	if err != nil {
 		return data, err
 	}
 	data.Dim = int(dim)
-	var rawStoreByte, sparseByte uint8
-	if err := read(&rawStoreByte); err != nil {
+	rawStoreByte, err := readUint8()
+	if err != nil {
 		return data, err
 	}
-	if err := read(&sparseByte); err != nil {
+	sparseByte, err := readUint8()
+	if err != nil {
 		return data, err
 	}
 	data.RawStore = rawStoreByte == 1
 	data.SparseEnabled = sparseByte == 1
-	if err := read(&data.MaxLamport); err != nil {
+	data.MaxLamport, err = readUint64()
+	if err != nil {
 		return data, err
 	}
-	var createdAt int64
-	if err := read(&createdAt); err != nil {
+	createdAtBits, err := readUint64()
+	if err != nil {
 		return data, err
 	}
-	data.CreatedAt = time.Unix(0, createdAt).UTC()
+	data.CreatedAt = time.Unix(0, int64(createdAtBits)).UTC()
 
 	recordCount, err := readCount("records")
 	if err != nil {
@@ -175,8 +205,8 @@ func read(r io.Reader) (Data, error) {
 		record := Record{ID: id, Versions: make([]Version, 0, versionCount)}
 		for range versionCount {
 			version := Version{}
-			var hasQuantized uint8
-			if err := read(&hasQuantized); err != nil {
+			hasQuantized, err := readUint8()
+			if err != nil {
 				return data, err
 			}
 			if hasQuantized == 1 {
@@ -188,14 +218,14 @@ func read(r io.Reader) (Data, error) {
 				if err != nil {
 					return data, err
 				}
-				var resNormBits uint32
-				if err := read(&resNormBits); err != nil {
+				resNormBits, err := readUint32()
+				if err != nil {
 					return data, err
 				}
 				norm := float32(1) // v6 default: unit norm (legacy cosine semantics)
 				if hasNorm {
-					var normBits uint32
-					if err := read(&normBits); err != nil {
+					normBits, err := readUint32()
+					if err != nil {
 						return data, err
 					}
 					norm = math.Float32frombits(normBits)
@@ -206,16 +236,18 @@ func read(r io.Reader) (Data, error) {
 						return data, fmt.Errorf("snapshot: invalid norm %v", norm)
 					}
 				}
+				// readBytes returns a freshly allocated slice owned solely
+				// by this version, so it can be assigned without copying.
 				version.Quantized = &QuantizedVector{
-					MSE:     append([]byte(nil), mse...),
-					Signs:   append([]byte(nil), signs...),
+					MSE:     mse,
+					Signs:   signs,
 					ResNorm: math.Float32frombits(resNormBits),
 					Norm:    norm,
 				}
 			}
 			// RawHash block.
-			var hasRawHash uint8
-			if err := read(&hasRawHash); err != nil {
+			hasRawHash, err := readUint8()
+			if err != nil {
 				return data, err
 			}
 			if hasRawHash == 1 {
@@ -226,8 +258,8 @@ func read(r io.Reader) (Data, error) {
 				version.RawHash = rawHash
 			}
 			// Sparse block.
-			var hasSparse uint8
-			if err := read(&hasSparse); err != nil {
+			hasSparse, err := readUint8()
+			if err != nil {
 				return data, err
 			}
 			if hasSparse == 1 {
@@ -240,13 +272,15 @@ func read(r io.Reader) (Data, error) {
 					Values:  make([]float32, count),
 				}
 				for i := range sparse.Indices {
-					if err := read(&sparse.Indices[i]); err != nil {
+					idx, err := readUint32()
+					if err != nil {
 						return data, err
 					}
+					sparse.Indices[i] = idx
 				}
 				for i := range sparse.Values {
-					var bits uint32
-					if err := read(&bits); err != nil {
+					bits, err := readUint32()
+					if err != nil {
 						return data, err
 					}
 					sparse.Values[i] = math.Float32frombits(bits)
@@ -258,8 +292,8 @@ func read(r io.Reader) (Data, error) {
 				if err != nil {
 					return data, err
 				}
-				var childEncoding uint8
-				if err := read(&childEncoding); err != nil {
+				childEncoding, err := readUint8()
+				if err != nil {
 					return data, err
 				}
 				switch childEncoding {
@@ -271,8 +305,8 @@ func read(r io.Reader) (Data, error) {
 						if err != nil {
 							return data, err
 						}
-						var hasQuantized uint8
-						if err := read(&hasQuantized); err != nil {
+						hasQuantized, err := readUint8()
+						if err != nil {
 							return data, err
 						}
 						if hasQuantized == 1 {
@@ -284,14 +318,14 @@ func read(r io.Reader) (Data, error) {
 							if err != nil {
 								return data, err
 							}
-							var resNormBits uint32
-							if err := read(&resNormBits); err != nil {
+							resNormBits, err := readUint32()
+							if err != nil {
 								return data, err
 							}
 							childNorm := float32(1) // v6 default: unit norm (legacy cosine semantics)
 							if hasNorm {
-								var normBits uint32
-								if err := read(&normBits); err != nil {
+								normBits, err := readUint32()
+								if err != nil {
 									return data, err
 								}
 								childNorm = math.Float32frombits(normBits)
@@ -303,14 +337,14 @@ func read(r io.Reader) (Data, error) {
 								}
 							}
 							child.Quantized = &QuantizedVector{
-								MSE:     append([]byte(nil), mse...),
-								Signs:   append([]byte(nil), signs...),
+								MSE:     mse,
+								Signs:   signs,
 								ResNorm: math.Float32frombits(resNormBits),
 								Norm:    childNorm,
 							}
 						}
-						var childDim uint32
-						if err := read(&childDim); err != nil {
+						childDim, err := readUint32()
+						if err != nil {
 							return data, err
 						}
 						child.Dim = int(childDim)
@@ -330,14 +364,16 @@ func read(r io.Reader) (Data, error) {
 						version.Children = append(version.Children, child)
 					}
 				case childEncodingCompactQuantizedOrdinal:
-					var childDim, mseLen, signsLen uint32
-					if err := read(&childDim); err != nil {
+					childDim, err := readUint32()
+					if err != nil {
 						return data, err
 					}
-					if err := read(&mseLen); err != nil {
+					mseLen, err := readUint32()
+					if err != nil {
 						return data, err
 					}
-					if err := read(&signsLen); err != nil {
+					signsLen, err := readUint32()
+					if err != nil {
 						return data, err
 					}
 					mseBlockLen, signsBlockLen, resNormBlockLen, normBlockLen, err := validateCompactQuantizedOrdinalLengths(childCount, childDim, mseLen, signsLen, hasNorm)
@@ -360,18 +396,23 @@ func read(r io.Reader) (Data, error) {
 					}
 					version.Children = make([]ChildVector, 0, childCount)
 					for i := range childCount {
-						var resNormBits uint32
-						if err := read(&resNormBits); err != nil {
+						resNormBits, err := readUint32()
+						if err != nil {
 							return data, err
 						}
 						mseStart := int(i) * int(mseLen)
+						mseEnd := mseStart + int(mseLen)
 						signsStart := int(i) * int(signsLen)
+						signsEnd := signsStart + int(signsLen)
+						// Three-index slices share the block without a second
+						// copy per child; the capacity cap stops a caller's
+						// append from overwriting the next child's bytes.
 						child := ChildVector{
 							ID:  strconv.Itoa(int(i)),
 							Dim: int(childDim),
 							Quantized: &QuantizedVector{
-								MSE:     append([]byte(nil), mseBlock[mseStart:mseStart+int(mseLen)]...),
-								Signs:   append([]byte(nil), signsBlock[signsStart:signsStart+int(signsLen)]...),
+								MSE:     mseBlock[mseStart:mseEnd:mseEnd],
+								Signs:   signsBlock[signsStart:signsEnd:signsEnd],
 								ResNorm: math.Float32frombits(resNormBits),
 								Norm:    1, // v6 default; overwritten below when hasNorm
 							},
@@ -383,8 +424,8 @@ func read(r io.Reader) (Data, error) {
 					// been consumed above.
 					if hasNorm {
 						for i := range version.Children {
-							var normBits uint32
-							if err := read(&normBits); err != nil {
+							normBits, err := readUint32()
+							if err != nil {
 								return data, err
 							}
 							compactNorm := math.Float32frombits(normBits)
@@ -414,20 +455,22 @@ func read(r io.Reader) (Data, error) {
 					return data, err
 				}
 			}
-			if err := read(&version.LamportClock); err != nil {
+			lamportBits, err := readUint64()
+			if err != nil {
 				return data, err
 			}
+			version.LamportClock = lamportBits
 			version.ActorID, err = readString()
 			if err != nil {
 				return data, err
 			}
-			var wallClock int64
-			if err := read(&wallClock); err != nil {
+			wallClockBits, err := readUint64()
+			if err != nil {
 				return data, err
 			}
-			version.WallClock = time.Unix(0, wallClock).UTC()
-			var tombstone uint8
-			if err := read(&tombstone); err != nil {
+			version.WallClock = time.Unix(0, int64(wallClockBits)).UTC()
+			tombstone, err := readUint8()
+			if err != nil {
 				return data, err
 			}
 			version.Tombstone = tombstone == 1
@@ -437,10 +480,13 @@ func read(r io.Reader) (Data, error) {
 	}
 
 	computed := h.Sum32()
-	var stored uint32
-	if err := binary.Read(r, binary.LittleEndian, &stored); err != nil {
+	// The trailer is not part of the checksummed body: read it from the
+	// buffered reader directly, bypassing the tee.
+	var trailer [8]byte
+	if _, err := io.ReadFull(br, trailer[:4]); err != nil {
 		return data, err
 	}
+	stored := binary.LittleEndian.Uint32(trailer[:4])
 	if computed != stored {
 		return data, fmt.Errorf("snapshot: crc mismatch: computed %x, stored %x", computed, stored)
 	}

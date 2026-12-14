@@ -66,7 +66,7 @@ func NewManagerWithConfig(cfg ManagerConfig) (*Manager, error) {
 }
 
 func (m *Manager) Append(entry Entry) error {
-	data, err := entry.MarshalBinary()
+	data, err := entry.appendBinary(nil)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,9 @@ func (m *Manager) Append(entry Entry) error {
 			return err
 		}
 	}
-	if err := m.writer.appendEncoded(data); err != nil {
+	// m.mu already serializes writer access on this path, so the writer's own
+	// lock would be redundant; use the locked variant.
+	if err := m.writer.appendEncodedLocked(data); err != nil {
 		return err
 	}
 	m.activeSize += int64(len(data))
@@ -90,19 +92,23 @@ func (m *Manager) Append(entry Entry) error {
 
 // AppendBatch marshals and commits a batch of WAL entries using a single write
 // and single fsync per touched segment (amortizing fsync across the whole batch).
+// All entries are encoded directly into one shared buffer (appendBinary), so
+// there is no per-entry temporary and no second copy of the encoded batch;
+// segment flushes write slices of that buffer in place.
 func (m *Manager) AppendBatch(entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	encoded := make([][]byte, len(entries))
-	totalBytes := 0
-	for i, entry := range entries {
-		data, err := entry.MarshalBinary()
+	var buf []byte
+	sizes := make([]int, len(entries))
+	for i := range entries {
+		start := len(buf)
+		encoded, err := entries[i].appendBinary(buf)
 		if err != nil {
 			return err
 		}
-		encoded[i] = data
-		totalBytes += len(data)
+		buf = encoded
+		sizes[i] = len(buf) - start
 	}
 
 	m.mu.Lock()
@@ -111,46 +117,40 @@ func (m *Manager) AppendBatch(entries []Entry) error {
 		return os.ErrClosed
 	}
 
-	// Fast path: entire batch fits in the current segment (or segment is empty and
-	// this batch becomes its sole payload).
-	if m.activeSize == 0 || m.activeSize+int64(totalBytes) <= m.maxSegmentBytes {
-		buf := make([]byte, 0, totalBytes)
-		for _, chunk := range encoded {
-			buf = append(buf, chunk...)
-		}
-		if err := m.writer.appendEncoded(buf); err != nil {
-			return err
-		}
-		m.activeSize += int64(len(buf))
-		return nil
-	}
-
-	// Segment-boundary path: coalesce contiguous runs per segment and flush once
-	// per segment rotation.
-	var buf []byte
-	flush := func() error {
-		if len(buf) == 0 {
+	// Coalesce contiguous runs per segment and flush once per segment
+	// rotation. segStart/activeSize track the not-yet-flushed run in buf and
+	// the bytes already committed to the active segment; their sum is the
+	// active segment's effective size for rotation decisions.
+	segStart := 0
+	entryStart := 0
+	flush := func(end int) error {
+		if end == segStart {
 			return nil
 		}
-		if err := m.writer.appendEncoded(buf); err != nil {
+		chunk := buf[segStart:end]
+		if err := m.writer.appendEncodedLocked(chunk); err != nil {
 			return err
 		}
-		m.activeSize += int64(len(buf))
-		buf = buf[:0]
+		m.activeSize += int64(len(chunk))
+		segStart = end
 		return nil
 	}
-	for _, chunk := range encoded {
-		if m.activeSize+int64(len(buf)) > 0 && m.activeSize+int64(len(buf))+int64(len(chunk)) > m.maxSegmentBytes {
-			if err := flush(); err != nil {
+	for _, size := range sizes {
+		entryEnd := entryStart + size
+		// Effective size of the active segment if the pending run were
+		// flushed: committed bytes plus the run already encoded for it.
+		effective := m.activeSize + int64(entryStart-segStart)
+		if effective > 0 && effective+int64(size) > m.maxSegmentBytes {
+			if err := flush(entryStart); err != nil {
 				return err
 			}
 			if err := m.rotateLocked(); err != nil {
 				return err
 			}
 		}
-		buf = append(buf, chunk...)
+		entryStart = entryEnd
 	}
-	return flush()
+	return flush(entryStart)
 }
 
 func (m *Manager) Sync() error {
@@ -159,7 +159,7 @@ func (m *Manager) Sync() error {
 	if m.writer == nil {
 		return nil
 	}
-	return m.writer.Sync()
+	return m.writer.syncLocked()
 }
 
 func (m *Manager) Close() error {
@@ -168,7 +168,7 @@ func (m *Manager) Close() error {
 	if m.writer == nil {
 		return nil
 	}
-	err := m.writer.Close()
+	err := m.writer.closeLocked()
 	m.writer = nil
 	return err
 }
@@ -178,7 +178,7 @@ func (m *Manager) PruneAndReset() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.writer != nil {
-		if err := m.writer.Close(); err != nil {
+		if err := m.writer.closeLocked(); err != nil {
 			return err
 		}
 		m.writer = nil
@@ -229,7 +229,7 @@ func ListSegments(dir string) ([]string, error) {
 }
 
 func (m *Manager) rotateLocked() error {
-	if err := m.writer.Close(); err != nil {
+	if err := m.writer.closeLocked(); err != nil {
 		return err
 	}
 	m.activeNumber++

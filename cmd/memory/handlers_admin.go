@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"m31labs.dev/corkscrewdb"
 )
@@ -337,20 +338,43 @@ func (h *AdminHandler) handleListCollections(w http.ResponseWriter, r *http.Requ
 		h.writeError(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	// Fetch each collection's record (a History round trip) concurrently
+	// instead of serially, bounded so a large registry cannot fan out
+	// unbounded goroutines/RPCs. Each worker writes only its own index
+	// slot, so no lock is needed; registry order is preserved below.
+	recs := make([]collectionRecord, len(names))
+	foundFlags := make([]bool, len(names))
+	fetchErrs := make([]error, len(names))
+	const maxConcurrentRecordFetches = 8
+	sem := make(chan struct{}, maxConcurrentRecordFetches)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rec, found, err := h.readCollectionRecord(name)
+			recs[i] = rec
+			foundFlags[i] = found
+			fetchErrs[i] = err
+		}(i, name)
+	}
+	wg.Wait()
+
 	out := make([]collectionRecord, 0, len(names))
-	for _, name := range names {
-		rec, found, err := h.readCollectionRecord(name)
-		if err != nil {
+	for i, name := range names {
+		if err := fetchErrs[i]; err != nil {
 			h.logger.Printf("admin: read record %q: %v", name, err)
 			h.writeError(w, http.StatusInternalServerError, "internal")
 			return
 		}
-		if !found {
+		if !foundFlags[i] {
 			// Registry mentions a name whose record is gone. Simplification:
 			// skip it. A future cleanup pass could rewrite the registry.
 			continue
 		}
-		out = append(out, rec)
+		out = append(out, recs[i])
 	}
 	h.writeJSON(w, http.StatusOK, map[string]any{"collections": out})
 }

@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 // Reader replays entries from one WAL segment.
 type Reader struct {
 	file   *os.File
+	br     *bufio.Reader // buffered layer over file; persists across Next calls so prefetched bytes are never lost
 	path   string
 	offset int64 // start offset of the next entry to read
 	entry  Entry
@@ -20,7 +22,7 @@ func NewReader(path string) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{file: file, path: path}, nil
+	return &Reader{file: file, br: bufio.NewReaderSize(file, 256<<10), path: path}, nil
 }
 
 func (r *Reader) Next() bool {
@@ -28,7 +30,12 @@ func (r *Reader) Next() bool {
 		return false
 	}
 	start := r.offset
-	entry, n, err := readEntryCounting(r.file)
+	// The countingReader wraps the *bufio.Reader: it counts only the bytes
+	// ReadEntry actually consumes from the buffer, never the bytes bufio has
+	// prefetched from the file. cr.n therefore stays the exact logical frame
+	// length, preserving the clean-EOF vs truncated-tail vs interior-corrupt
+	// (ErrWALCorrupt offset) semantics of the unbuffered reader.
+	entry, n, err := readEntryCounting(r.br)
 	if err == nil {
 		r.entry = entry
 		r.offset += n

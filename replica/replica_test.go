@@ -2,6 +2,9 @@ package replica
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -300,5 +303,468 @@ func TestVersionEntryCarriesCodes(t *testing.T) {
 	}
 	if got.LamportClock != 10 || got.ActorID != "a" {
 		t.Fatalf("clocks not preserved: clock=%d actor=%q", got.LamportClock, got.ActorID)
+	}
+}
+
+// --- Streamer optimization / retention tests ---
+
+func walEntryAt(clock uint64, id string) walpkg.Entry {
+	return walpkg.Entry{
+		Kind:         walpkg.EntryPut,
+		CollectionID: "docs",
+		VectorID:     id,
+		LamportClock: clock,
+		ActorID:      "a",
+		WallClock:    time.Now().UTC(),
+	}
+}
+
+func replicaEntryAt(clock uint64, id string) Entry {
+	return Entry{Entry: walEntryAt(clock, id)}
+}
+
+func clocksOf(entries []Entry) []uint64 {
+	clocks := make([]uint64, len(entries))
+	for i, e := range entries {
+		clocks[i] = e.LamportClock
+	}
+	return clocks
+}
+
+func idsOf(entries []Entry) []string {
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.VectorID
+	}
+	return ids
+}
+
+func assertClocks(t *testing.T, resp PullResponse, want []uint64) {
+	t.Helper()
+	if resp.Err != nil {
+		t.Fatalf("unexpected Err %v (want clocks %v)", resp.Err, want)
+	}
+	if got := clocksOf(resp.Entries); !reflect.DeepEqual(got, want) {
+		t.Fatalf("clocks = %v, want %v", got, want)
+	}
+}
+
+// sort.Search boundary cases: before first, exact hits, gaps between
+// clocks, duplicate clocks, at/past last, and maxEntries windows.
+func TestStreamerPullBinarySearchBoundaries(t *testing.T) {
+	s := NewStreamer()
+	for _, tc := range []struct {
+		clock uint64
+		id    string
+	}{	{10, "a"}, {20, "b1"}, {20, "b2"}, {30, "c"}, {50, "d"}} {
+		s.Record("docs", walEntryAt(tc.clock, tc.id))
+	}
+
+	cases := []struct {
+		since uint64
+		want  []uint64
+	}{
+		{0, []uint64{10, 20, 20, 30, 50}},   // before first
+		{9, []uint64{10, 20, 20, 30, 50}},   // just before first
+		{10, []uint64{20, 20, 30, 50}},      // exact first
+		{15, []uint64{20, 20, 30, 50}},      // in a gap
+		{19, []uint64{20, 20, 30, 50}},      // just before duplicates
+		{20, []uint64{30, 50}},              // exact duplicate clock: strictly greater
+		{29, []uint64{30, 50}},              // gap
+		{30, []uint64{50}},                  // exact
+		{49, []uint64{50}},                  // just before last
+		{50, []uint64{}},                    // at last: empty, latest still reported
+		{1 << 40, []uint64{}},               // past last
+	}
+	for _, tc := range cases {
+		resp := s.Pull("docs", tc.since, 100)
+		assertClocks(t, resp, tc.want)
+		if resp.TooOld {
+			t.Fatalf("since=%d: unexpected TooOld", tc.since)
+		}
+		wantLatest := uint64(50)
+		if len(tc.want) > 0 {
+			wantLatest = tc.want[len(tc.want)-1]
+		}
+		if resp.LatestClock != wantLatest {
+			t.Fatalf("since=%d: LatestClock=%d, want %d", tc.since, resp.LatestClock, wantLatest)
+		}
+		if resp.HasMore {
+			t.Fatalf("since=%d: HasMore=true with maxEntries covering tail", tc.since)
+		}
+	}
+
+	// maxEntries windows land exactly on the searched start..
+	resp := s.Pull("docs", 0, 2)
+	assertClocks(t, resp, []uint64{10, 20})
+	if !resp.HasMore || resp.LatestClock != 20 {
+		t.Fatalf("window [0,2): HasMore=%v Latest=%d, want true/20", resp.HasMore, resp.LatestClock)
+	}
+	resp = s.Pull("docs", 20, 1)
+	assertClocks(t, resp, []uint64{30})
+	if !resp.HasMore {
+		t.Fatal("window after 20 size 1: expected HasMore")
+	}
+
+	// Larger sparse range so the search (not scan) path is exercised at depth.
+	big := NewStreamer()
+	for i := uint64(0); i < 1000; i++ {
+		big.Record("docs", walEntryAt(i*2, fmt.Sprintf("v%d", i)))
+	}
+	assertClocks(t, big.Pull("docs", 999, 3), []uint64{1000, 1002, 1004})
+	assertClocks(t, big.Pull("docs", 1000, 2), []uint64{1002, 1004})
+	if got := big.Pull("docs", 1998, 10); len(got.Entries) != 0 || got.LatestClock != 1998 {
+		t.Fatalf("at-last on big: entries=%d latest=%d, want 0/1998", len(got.Entries), got.LatestClock)
+	}
+}
+
+func TestStreamerOutOfOrderInsert(t *testing.T) {
+	s := NewStreamer()
+	// Deliberately out of order, with an equal-clock pair to check stability.
+	for _, tc := range []struct {
+		clock uint64
+		id    string
+	}{	{30, "c"}, {10, "a"}, {20, "b1"}, {20, "b2"}, {25, "b3"}, {1, "z"}} {
+		s.Record("docs", walEntryAt(tc.clock, tc.id))
+	}
+	resp := s.Pull("docs", 0, 100)
+	assertClocks(t, resp, []uint64{1, 10, 20, 20, 25, 30})
+	if got, want := idsOf(resp.Entries), []string{"z", "a", "b1", "b2", "b3", "c"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ids = %v, want %v (stable for equal clocks)", got, want)
+	}
+	if s.LatestClock("docs") != 30 {
+		t.Fatalf("LatestClock=%d, want 30", s.LatestClock("docs"))
+	}
+	assertClocks(t, s.Pull("docs", 20, 100), []uint64{25, 30})
+
+	// A late insert in the middle is visible to subsequent pulls.
+	s.Record("docs", walEntryAt(15, "a2"))
+	assertClocks(t, s.Pull("docs", 10, 100), []uint64{15, 20, 20, 25, 30})
+}
+
+func TestStreamerRecordBatch(t *testing.T) {
+	s := NewStreamer()
+	s.Record("docs", walEntryAt(1, "a"))
+	// In-order batch: fast append path.
+	s.RecordBatch("docs", []Entry{replicaEntryAt(2, "b"), replicaEntryAt(3, "c"), replicaEntryAt(4, "d")})
+	assertClocks(t, s.Pull("docs", 0, 100), []uint64{1, 2, 3, 4})
+
+	// Batch unsorted internally and overlapping the tail: binary-insert path,
+	// stable within equal clocks (first 5 before second 5).
+	s.RecordBatch("docs", []Entry{
+		replicaEntryAt(6, "e"), replicaEntryAt(5, "e1"),
+		replicaEntryAt(7, "f"), replicaEntryAt(5, "e2"),
+	})
+	resp := s.Pull("docs", 4, 100)
+	assertClocks(t, resp, []uint64{5, 5, 6, 7})
+	if got, want := idsOf(resp.Entries), []string{"e1", "e2", "e", "f"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ids=%v, want %v", got, want)
+	}
+
+	// Unsorted batch into an empty collection.
+	empty := NewStreamer()
+	empty.RecordBatch("docs", []Entry{replicaEntryAt(3, "c"), replicaEntryAt(1, "a"), replicaEntryAt(2, "b")})
+	assertClocks(t, empty.Pull("docs", 0, 100), []uint64{1, 2, 3})
+
+	// One wake per batch: a blocked PullBlocking receives the whole batch.
+	woke := make(chan PullResponse, 1)
+	go func() { woke <- s.PullBlocking("docs", 7, 100, 5*time.Second) }()
+	time.Sleep(30 * time.Millisecond) // let waiter register (outcome is correct either way)
+	s.RecordBatch("docs", []Entry{replicaEntryAt(8, "g"), replicaEntryAt(9, "h"), replicaEntryAt(10, "i")})
+	select {
+	case got := <-woke:
+		assertClocks(t, got, []uint64{8, 9, 10})
+	case <-time.After(2 * time.Second):
+		t.Fatal("PullBlocking was not woken by RecordBatch")
+	}
+
+	// Empty batch is a no-op and must not wake a waiter early.
+	start := time.Now()
+	s.RecordBatch("docs", nil)
+	s.RecordBatch("docs", []Entry{})
+	got := s.PullBlocking("docs", 10, 100, 200*time.Millisecond)
+	if len(got.Entries) != 0 {
+		t.Fatalf("empty batch produced entries %v", clocksOf(got.Entries))
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("empty RecordBatch woke PullBlocking early after %v", elapsed)
+	}
+}
+
+func TestStreamerRetentionEviction(t *testing.T) {
+	s := NewStreamer()
+	if s.MaxEntriesPerCollection() != 0 {
+		t.Fatalf("default MaxEntriesPerCollection=%d, want 0 (unlimited)", s.MaxEntriesPerCollection())
+	}
+	for i := uint64(1); i <= 5; i++ {
+		s.Record("docs", walEntryAt(i, fmt.Sprintf("v%d", i)))
+	}
+	// Unlimited by default: no ErrPullTooOld.
+	assertClocks(t, s.Pull("docs", 0, 100), []uint64{1, 2, 3, 4, 5})
+
+	s.SetMaxEntriesPerCollection(3)
+	if s.MaxEntriesPerCollection() != 3 {
+		t.Fatalf("MaxEntriesPerCollection=%d, want 3", s.MaxEntriesPerCollection())
+	}
+	for _, since := range []uint64{0, 1} {
+		resp := s.Pull("docs", since, 100)
+		if !errors.Is(resp.Err, ErrPullTooOld) || !resp.TooOld {
+			t.Fatalf("since=%d: Err=%v TooOld=%v, want ErrPullTooOld", since, resp.Err, resp.TooOld)
+		}
+		if len(resp.Entries) != 0 {
+			t.Fatalf("since=%d: too-old pull returned entries %v", since, clocksOf(resp.Entries))
+		}
+		if resp.LatestClock != 5 {
+			t.Fatalf("since=%d: LatestClock=%d, want 5", since, resp.LatestClock)
+		}
+	}
+	// Boundary: since == last evicted clock (2) is exactly servable.
+	assertClocks(t, s.Pull("docs", 2, 100), []uint64{3, 4, 5})
+	assertClocks(t, s.Pull("docs", 5, 100), []uint64{})
+	assertClocks(t, s.Pull("docs", 100, 100), []uint64{})
+
+	// Recording past the bound evicts further; the boundary moves with it.
+	s.Record("docs", walEntryAt(6, "v6"))
+	s.Record("docs", walEntryAt(7, "v7"))
+	assertClocks(t, s.Pull("docs", 4, 100), []uint64{5, 6, 7})
+	if resp := s.Pull("docs", 3, 100); !errors.Is(resp.Err, ErrPullTooOld) {
+		t.Fatalf("since=3 after further eviction: Err=%v, want ErrPullTooOld", resp.Err)
+	}
+
+	// Back to unlimited: growth resumes, historic eviction still gaps old pulls.
+	s.SetMaxEntriesPerCollection(0)
+	s.Record("docs", walEntryAt(8, "v8"))
+	s.Record("docs", walEntryAt(9, "v9"))
+	assertClocks(t, s.Pull("docs", 4, 100), []uint64{5, 6, 7, 8, 9})
+	if resp := s.Pull("docs", 3, 100); !errors.Is(resp.Err, ErrPullTooOld) {
+		t.Fatalf("since=3 after reset to unlimited: Err=%v, want ErrPullTooOld (gap is permanent)", resp.Err)
+	}
+
+	// Negative bound means unlimited (fresh streamer, nothing evicted yet).
+	neg := NewStreamer()
+	neg.SetMaxEntriesPerCollection(-5)
+	if neg.MaxEntriesPerCollection() != 0 {
+		t.Fatalf("negative max: got %d, want 0", neg.MaxEntriesPerCollection())
+	}
+	for i := uint64(1); i <= 4; i++ {
+		neg.Record("docs", walEntryAt(i, "v"))
+	}
+	assertClocks(t, neg.Pull("docs", 0, 100), []uint64{1, 2, 3, 4})
+
+	// Setting the bound trims already-buffered collections immediately.
+	late := NewStreamer()
+	for _, c := range []uint64{10, 20, 30, 40} {
+		late.Record("docs", walEntryAt(c, "v"))
+	}
+	late.SetMaxEntriesPerCollection(2)
+	if resp := late.Pull("docs", 10, 100); !errors.Is(resp.Err, ErrPullTooOld) {
+		t.Fatalf("immediate trim, since=10: Err=%v, want ErrPullTooOld", resp.Err)
+	}
+	assertClocks(t, late.Pull("docs", 20, 100), []uint64{30, 40})
+
+	// Max=1 via RecordBatch, and duplicate-clock eviction boundary.
+	one := NewStreamer()
+	one.SetMaxEntriesPerCollection(1)
+	one.RecordBatch("docs", []Entry{replicaEntryAt(1, "a"), replicaEntryAt(2, "b"), replicaEntryAt(3, "c")})
+	assertClocks(t, one.Pull("docs", 2, 100), []uint64{3})
+	if resp := one.Pull("docs", 0, 100); !errors.Is(resp.Err, ErrPullTooOld) {
+		t.Fatalf("max=1 since=0: Err=%v, want ErrPullTooOld", resp.Err)
+	}
+
+	dup := NewStreamer()
+	dup.SetMaxEntriesPerCollection(2)
+	dup.Record("docs", walEntryAt(5, "a"))
+	dup.Record("docs", walEntryAt(5, "b"))
+	dup.Record("docs", walEntryAt(5, "c")) // evicts "a" (clock 5)
+	if resp := dup.Pull("docs", 4, 100); !errors.Is(resp.Err, ErrPullTooOld) {
+		t.Fatalf("duplicate eviction since=4: Err=%v, want ErrPullTooOld", resp.Err)
+	}
+	if resp := dup.Pull("docs", 5, 100); resp.Err != nil || len(resp.Entries) != 0 {
+		t.Fatalf("duplicate eviction since=5: Err=%v entries=%v, want nil/empty", resp.Err, clocksOf(resp.Entries))
+	}
+
+	// PullBlocking on a too-old since returns the sentinel promptly, no wait.
+	blocked := make(chan PullResponse, 1)
+	go func() { blocked <- s.PullBlocking("docs", 0, 100, time.Hour) }()
+	select {
+	case resp := <-blocked:
+		if !errors.Is(resp.Err, ErrPullTooOld) {
+			t.Fatalf("PullBlocking too-old: Err=%v, want ErrPullTooOld", resp.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PullBlocking waited despite ErrPullTooOld")
+	}
+}
+
+func TestStreamerConcurrentReadersWriters(t *testing.T) {
+	s := NewStreamer()
+	const writers = 4
+	const perWriter = 250
+
+	stop := make(chan struct{})
+	var bg sync.WaitGroup
+	// Readers hammer Pull / PullBlocking / LatestClock (RLock paths,
+	// including the pullState fast path once a signal exists).
+	for r := 0; r < 3; r++ {
+		bg.Add(1)
+		go func(r int) {
+			defer bg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				since := uint64((r * 977) % 4000)
+				_ = s.Pull("docs", since, 64)
+				_ = s.PullBlocking("docs", since, 64, time.Millisecond)
+				_ = s.LatestClock("docs")
+			}
+		}(r)
+	}
+	// Setter toggles between unlimited and a bound above the total count:
+	// exercises maxEntries/evictedThrough under the race detector without
+	// ever evicting (bound > writers*perWriter).
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s.SetMaxEntriesPerCollection(0)
+			s.SetMaxEntriesPerCollection(writers * perWriter * 2)
+			_ = s.MaxEntriesPerCollection()
+			time.Sleep(500 * time.Microsecond)
+		}
+	}()
+
+	var ww sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		ww.Add(1)
+		go func(w int) {
+			defer ww.Done()
+			base := uint64(w * 1000)
+			if w%2 == 0 {
+				for i := 0; i < perWriter; i++ {
+					s.Record("docs", walEntryAt(base+uint64(i)+1, fmt.Sprintf("w%d-%d", w, i)))
+				}
+			} else {
+				for i := 0; i < perWriter; i += 10 {
+					batch := make([]Entry, 0, 10)
+					for j := 0; j < 10; j++ {
+						batch = append(batch, replicaEntryAt(base+uint64(i+j)+1, fmt.Sprintf("w%d-%d", w, i+j)))
+					}
+					s.RecordBatch("docs", batch)
+				}
+			}
+		}(w)
+	}
+	ww.Wait()
+	close(stop)
+	bg.Wait()
+
+	s.SetMaxEntriesPerCollection(0)
+	resp := s.Pull("docs", 0, writers*perWriter+10)
+	if resp.Err != nil {
+		t.Fatalf("final pull Err=%v", resp.Err)
+	}
+	if len(resp.Entries) != writers*perWriter {
+		t.Fatalf("final pull got %d entries, want %d", len(resp.Entries), writers*perWriter)
+	}
+	clocks := clocksOf(resp.Entries)
+	for i := 1; i < len(clocks); i++ {
+		if clocks[i] <= clocks[i-1] {
+			t.Fatalf("clocks not strictly increasing (unique clocks) at %d: %d <= %d", i, clocks[i], clocks[i-1])
+		}
+	}
+	if s.LatestClock("docs") != 3250 {
+		t.Fatalf("LatestClock=%d, want 3250", s.LatestClock("docs"))
+	}
+}
+
+type failingStreamPuller struct {
+	returned chan struct{}
+	once     sync.Once
+}
+
+func (*failingStreamPuller) PullEntries(PullRequest) (PullResponse, error) {
+	return PullResponse{}, nil
+}
+func (*failingStreamPuller) PullSnapshot(SnapshotRequest) (SnapshotResponse, error) {
+	return SnapshotResponse{}, nil
+}
+func (p *failingStreamPuller) StreamEntries(context.Context, PullRequest, func(PullResponse) error) error {
+	p.once.Do(func() { close(p.returned) })
+	return errors.New("stream unavailable")
+}
+
+// Stop during the streamLoop retry delay must return promptly (the timer
+// select wakes on stopCh) instead of sleeping through the full 250ms.
+func TestFollowerStopDuringStreamRetryIsImmediate(t *testing.T) {
+	puller := &failingStreamPuller{returned: make(chan struct{})}
+	follower, err := NewFollower(FollowerConfig{
+		Collection: "docs",
+		Applier:    &mockApplier{},
+		Puller:     puller,
+		Interval:   time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower.Start()
+	<-puller.returned // streamLoop is entering its retry wait (~250ms)
+	start := time.Now()
+	follower.Stop()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("Stop took %v during stream retry delay, want <<250ms", elapsed)
+	}
+}
+
+func TestFollowerPullTooOldPropagates(t *testing.T) {
+	s := NewStreamer()
+	s.SetMaxEntriesPerCollection(2)
+	for i := uint64(1); i <= 4; i++ {
+		s.Record("docs", walEntryAt(i, "v"))
+	}
+	applier := &mockApplier{}
+	lagging, err := NewFollower(FollowerConfig{
+		Collection: "docs",
+		LastClock:  0,
+		Applier:    applier,
+		Puller:     &mockPuller{streamer: s},
+		Interval:   time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lagging.pullOnce(""); !errors.Is(err, ErrPullTooOld) {
+		t.Fatalf("pullOnce err=%v, want ErrPullTooOld", err)
+	}
+	if applier.entryCount() != 0 {
+		t.Fatalf("applied %d entries despite too-old pull, want 0", applier.entryCount())
+	}
+	if lagging.LastClock() != 0 {
+		t.Fatalf("LastClock advanced to %d past evicted gap, want 0", lagging.LastClock())
+	}
+
+	// A follower exactly at the eviction boundary applies the retained tail.
+	caught, err := NewFollower(FollowerConfig{
+		Collection: "docs",
+		LastClock:  2,
+		Applier:    applier,
+		Puller:     &mockPuller{streamer: s},
+		Interval:   time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := caught.pullOnce(""); err != nil {
+		t.Fatal(err)
+	}
+	if applier.entryCount() != 2 || caught.LastClock() != 4 {
+		t.Fatalf("boundary follower: applied=%d clock=%d, want 2/4", applier.entryCount(), caught.LastClock())
 	}
 }

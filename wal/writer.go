@@ -80,7 +80,7 @@ func fsyncDir(dir string) error {
 }
 
 func (w *Writer) Append(entry Entry) error {
-	data, err := entry.MarshalBinary()
+	data, err := entry.appendBinary(nil)
 	if err != nil {
 		return err
 	}
@@ -90,6 +90,15 @@ func (w *Writer) Append(entry Entry) error {
 func (w *Writer) appendEncoded(data []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.appendEncodedLocked(data)
+}
+
+// appendEncodedLocked writes data and fsyncs (in SyncEvery mode) without
+// taking w.mu. The caller must hold w.mu, or hold the owning Manager's mutex,
+// which serializes all Manager-mediated access to this writer (a Manager's
+// writer never escapes the Manager). The Manager path uses this to avoid the
+// redundant inner lock while it already holds Manager.mu.
+func (w *Writer) appendEncodedLocked(data []byte) error {
 	if w.closed {
 		return os.ErrClosed
 	}
@@ -105,6 +114,12 @@ func (w *Writer) appendEncoded(data []byte) error {
 func (w *Writer) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.syncLocked()
+}
+
+// syncLocked is Sync without taking w.mu; see appendEncodedLocked for the
+// locking contract.
+func (w *Writer) syncLocked() error {
 	if w.closed {
 		return nil
 	}
@@ -114,6 +129,12 @@ func (w *Writer) Sync() error {
 func (w *Writer) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.closeLocked()
+}
+
+// closeLocked is Close without taking w.mu; see appendEncodedLocked for the
+// locking contract.
+func (w *Writer) closeLocked() error {
 	if w.closed {
 		return nil
 	}

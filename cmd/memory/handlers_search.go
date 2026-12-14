@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"m31labs.dev/corkscrewdb"
 )
@@ -16,6 +17,48 @@ import (
 type SearchHandler struct {
 	clients *DBClients
 	logger  *log.Logger
+
+	// unsupportedMulti caches (client, collection) pairs whose backend
+	// rejected SearchMulti as unsupported, so hybrid searches skip the
+	// doomed SearchMulti round trip (a wasted failed RTT per request,
+	// notably on federated clusters) and go straight to the dense
+	// fallback. Entries are added on the first unsupported error and
+	// live for the handler's lifetime; the set is bounded by the number
+	// of collections per client (rw/ro), so it cannot grow unboundedly
+	// in practice.
+	unsupportedMu    sync.RWMutex
+	unsupportedMulti map[multiUnsupportedKey]struct{}
+}
+
+// multiUnsupportedKey identifies a backend client (by identity) and
+// collection for the SearchMulti-unsupported cache. The rw/ro *DB
+// pointers held by DBClients are stable for the handler's lifetime;
+// rw and ro are deliberately distinct keys even for the same
+// collection name because one may be federated and the other not.
+type multiUnsupportedKey struct {
+	client     *corkscrewdb.DB
+	collection string
+}
+
+// multiUnsupported reports whether SearchMulti has already been
+// observed as unsupported for (db, collection).
+func (h *SearchHandler) multiUnsupported(db *corkscrewdb.DB, collection string) bool {
+	h.unsupportedMu.RLock()
+	defer h.unsupportedMu.RUnlock()
+	_, ok := h.unsupportedMulti[multiUnsupportedKey{client: db, collection: collection}]
+	return ok
+}
+
+// markMultiUnsupported records that SearchMulti is unsupported for
+// (db, collection); subsequent hybrid searches take the fallback path
+// directly.
+func (h *SearchHandler) markMultiUnsupported(db *corkscrewdb.DB, collection string) {
+	h.unsupportedMu.Lock()
+	defer h.unsupportedMu.Unlock()
+	if h.unsupportedMulti == nil {
+		h.unsupportedMulti = make(map[multiUnsupportedKey]struct{})
+	}
+	h.unsupportedMulti[multiUnsupportedKey{client: db, collection: collection}] = struct{}{}
 }
 
 // NewSearchHandler returns a handler wired to clients. A nil logger
@@ -24,7 +67,11 @@ func NewSearchHandler(clients *DBClients, logger *log.Logger) *SearchHandler {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &SearchHandler{clients: clients, logger: logger}
+	return &SearchHandler{
+		clients:          clients,
+		logger:           logger,
+		unsupportedMulti: make(map[multiUnsupportedKey]struct{}),
+	}
 }
 
 // Register installs the handler's routes on mux. Callers are expected
@@ -195,15 +242,27 @@ func (h *SearchHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
 			Text:    q,
 			Filters: filters,
 		}
-		if hasAt {
-			results, searchErr = coll.At(atHLC).SearchMulti(mq, k)
-			if searchErr != nil && strings.Contains(searchErr.Error(), "unsupported") {
+		// denseFallback is the pre-cache behavior for backends without
+		// SearchMulti support: plain dense Search. The cached path below
+		// reaches it directly, skipping the wasted SearchMulti RTT.
+		denseFallback := func() {
+			if hasAt {
 				results, searchErr = coll.At(atHLC).Search(q, k, filters...)
-			}
-		} else {
-			results, searchErr = coll.SearchMulti(mq, k)
-			if searchErr != nil && strings.Contains(searchErr.Error(), "unsupported") {
+			} else {
 				results, searchErr = coll.Search(q, k, filters...)
+			}
+		}
+		if h.multiUnsupported(db, collection) {
+			denseFallback()
+		} else {
+			if hasAt {
+				results, searchErr = coll.At(atHLC).SearchMulti(mq, k)
+			} else {
+				results, searchErr = coll.SearchMulti(mq, k)
+			}
+			if searchErr != nil && strings.Contains(searchErr.Error(), "unsupported") {
+				h.markMultiUnsupported(db, collection)
+				denseFallback()
 			}
 		}
 	}

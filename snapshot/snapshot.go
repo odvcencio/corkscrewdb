@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -10,11 +11,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 )
 
 const (
+	// snapshotBufferSize is the streaming buffer used for snapshot I/O in
+	// both directions (loader readers and writer files).
+	snapshotBufferSize = 256 << 10
+
 	snapshotMagic   = uint32(0x43534442)
 	snapshotVersion = uint8(7) // v7 adds QuantizedVector.Norm (true-MIPS migration)
 
@@ -90,10 +94,6 @@ func WriteFile(path string, data Data) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	payload, err := marshal(data)
-	if err != nil {
-		return err
-	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -105,7 +105,14 @@ func WriteFile(path string, data Data) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := tmp.Write(payload); err != nil {
+	// Stream directly into the temp file through a buffered writer; never
+	// materialize the whole snapshot in memory.
+	bw := bufio.NewWriterSize(tmp, snapshotBufferSize)
+	if err := writeSnapshot(bw, data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -131,41 +138,88 @@ func WriteFile(path string, data Data) error {
 	return dirFile.Close()
 }
 
-func marshal(data Data) ([]byte, error) {
-	var buf bytes.Buffer
-	h := crc32.NewIEEE()
-	mw := io.MultiWriter(&buf, h)
-	write := func(value any) error {
-		return binary.Write(mw, binary.LittleEndian, value)
-	}
-	writeBytes := func(raw []byte) error {
-		if err := write(uint32(len(raw))); err != nil {
-			return err
-		}
-		_, err := mw.Write(raw)
+// snapshotWriter encodes fixed-width little-endian values with stack
+// scratch arrays, avoiding any-boxing/reflection per field.
+type snapshotWriter struct {
+	w io.Writer
+}
+
+func (s *snapshotWriter) writeUint8(v uint8) error {
+	var b [8]byte
+	b[0] = v
+	_, err := s.w.Write(b[:1])
+	return err
+}
+
+func (s *snapshotWriter) writeUint32(v uint32) error {
+	var b [8]byte
+	binary.LittleEndian.PutUint32(b[:4], v)
+	_, err := s.w.Write(b[:4])
+	return err
+}
+
+func (s *snapshotWriter) writeUint64(v uint64) error {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	_, err := s.w.Write(b[:])
+	return err
+}
+
+func (s *snapshotWriter) writeBytes(raw []byte) error {
+	if err := s.writeUint32(uint32(len(raw))); err != nil {
 		return err
 	}
-	writeString := func(s string) error {
-		return writeBytes([]byte(s))
-	}
+	_, err := s.w.Write(raw)
+	return err
+}
 
-	if err := write(snapshotMagic); err != nil {
-		return nil, err
+func (s *snapshotWriter) writeString(str string) error {
+	if err := s.writeUint32(uint32(len(str))); err != nil {
+		return err
 	}
-	if err := write(snapshotVersion); err != nil {
-		return nil, err
+	_, err := io.WriteString(s.w, str)
+	return err
+}
+
+// writeMetadata writes a length-prefixed JSON metadata map. Empty maps
+// write a zero length instead of paying JSON reflection for
+// "null"/"{}"; the reader's len>0 check leaves such Metadata nil, which
+// is indistinguishable from empty for all consumers (len == 0).
+func (s *snapshotWriter) writeMetadata(metadata map[string]string) error {
+	if len(metadata) == 0 {
+		return s.writeBytes(nil)
 	}
-	if err := writeString(data.Collection); err != nil {
-		return nil, err
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return err
 	}
-	if err := write(int32(data.BitWidth)); err != nil {
-		return nil, err
+	return s.writeBytes(raw)
+}
+
+// writeSnapshot streams a snapshot in wire format to w, followed by the
+// unchecksummed CRC32 trailer (written to w directly, not through the
+// hashing writer).
+func writeSnapshot(w io.Writer, data Data) error {
+	h := crc32.NewIEEE()
+	sw := &snapshotWriter{w: io.MultiWriter(w, h)}
+
+	if err := sw.writeUint32(snapshotMagic); err != nil {
+		return err
 	}
-	if err := write(data.Seed); err != nil {
-		return nil, err
+	if err := sw.writeUint8(snapshotVersion); err != nil {
+		return err
 	}
-	if err := write(uint32(data.Dim)); err != nil {
-		return nil, err
+	if err := sw.writeString(data.Collection); err != nil {
+		return err
+	}
+	if err := sw.writeUint32(uint32(int32(data.BitWidth))); err != nil {
+		return err
+	}
+	if err := sw.writeUint64(uint64(data.Seed)); err != nil {
+		return err
+	}
+	if err := sw.writeUint32(uint32(data.Dim)); err != nil {
+		return err
 	}
 	var rawStoreByte, sparseByte uint8
 	if data.RawStore {
@@ -174,175 +228,192 @@ func marshal(data Data) ([]byte, error) {
 	if data.SparseEnabled {
 		sparseByte = 1
 	}
-	if err := write(rawStoreByte); err != nil {
-		return nil, err
+	if err := sw.writeUint8(rawStoreByte); err != nil {
+		return err
 	}
-	if err := write(sparseByte); err != nil {
-		return nil, err
+	if err := sw.writeUint8(sparseByte); err != nil {
+		return err
 	}
-	if err := write(data.MaxLamport); err != nil {
-		return nil, err
+	if err := sw.writeUint64(data.MaxLamport); err != nil {
+		return err
 	}
-	if err := write(data.CreatedAt.UnixNano()); err != nil {
-		return nil, err
+	if err := sw.writeUint64(uint64(data.CreatedAt.UnixNano())); err != nil {
+		return err
 	}
-	if err := write(uint32(len(data.Records))); err != nil {
-		return nil, err
+	if err := sw.writeUint32(uint32(len(data.Records))); err != nil {
+		return err
 	}
 	for _, record := range data.Records {
-		if err := writeString(record.ID); err != nil {
-			return nil, err
+		if err := sw.writeString(record.ID); err != nil {
+			return err
 		}
-		if err := write(uint32(len(record.Versions))); err != nil {
-			return nil, err
+		if err := sw.writeUint32(uint32(len(record.Versions))); err != nil {
+			return err
 		}
 		for _, version := range record.Versions {
 			if version.Quantized != nil {
-				if err := write(uint8(1)); err != nil {
-					return nil, err
+				if err := sw.writeUint8(1); err != nil {
+					return err
 				}
-				if err := writeBytes(version.Quantized.MSE); err != nil {
-					return nil, err
+				if err := sw.writeBytes(version.Quantized.MSE); err != nil {
+					return err
 				}
-				if err := writeBytes(version.Quantized.Signs); err != nil {
-					return nil, err
+				if err := sw.writeBytes(version.Quantized.Signs); err != nil {
+					return err
 				}
-				if err := write(math.Float32bits(version.Quantized.ResNorm)); err != nil {
-					return nil, err
+				if err := sw.writeUint32(math.Float32bits(version.Quantized.ResNorm)); err != nil {
+					return err
 				}
-				if err := write(math.Float32bits(version.Quantized.Norm)); err != nil {
-					return nil, err
+				if err := sw.writeUint32(math.Float32bits(version.Quantized.Norm)); err != nil {
+					return err
 				}
-			} else if err := write(uint8(0)); err != nil {
-				return nil, err
+			} else if err := sw.writeUint8(0); err != nil {
+				return err
 			}
 			// RawHash block: presence byte + 32 bytes iff present.
 			if len(version.RawHash) == 32 {
-				if err := write(uint8(1)); err != nil {
-					return nil, err
+				if err := sw.writeUint8(1); err != nil {
+					return err
 				}
-				if _, err := mw.Write(version.RawHash); err != nil {
-					return nil, err
+				if _, err := sw.w.Write(version.RawHash); err != nil {
+					return err
 				}
-			} else if err := write(uint8(0)); err != nil {
-				return nil, err
+			} else if err := sw.writeUint8(0); err != nil {
+				return err
 			}
 			// Sparse block: presence byte + count(u32) + indices + values.
 			if version.Sparse != nil && len(version.Sparse.Indices) > 0 {
-				if err := write(uint8(1)); err != nil {
-					return nil, err
+				if err := sw.writeUint8(1); err != nil {
+					return err
 				}
-				if err := write(uint32(len(version.Sparse.Indices))); err != nil {
-					return nil, err
+				if err := sw.writeUint32(uint32(len(version.Sparse.Indices))); err != nil {
+					return err
 				}
 				for _, idx := range version.Sparse.Indices {
-					if err := write(idx); err != nil {
-						return nil, err
+					if err := sw.writeUint32(idx); err != nil {
+						return err
 					}
 				}
 				for _, val := range version.Sparse.Values {
-					if err := write(math.Float32bits(val)); err != nil {
-						return nil, err
+					if err := sw.writeUint32(math.Float32bits(val)); err != nil {
+						return err
 					}
 				}
-			} else if err := write(uint8(0)); err != nil {
-				return nil, err
+			} else if err := sw.writeUint8(0); err != nil {
+				return err
 			}
 			childEncoding := childEncodingLegacy
 			if canUseCompactQuantizedOrdinalChildren(version.Children) {
 				childEncoding = childEncodingCompactQuantizedOrdinal
 			}
-			if err := write(uint32(len(version.Children))); err != nil {
-				return nil, err
+			if err := sw.writeUint32(uint32(len(version.Children))); err != nil {
+				return err
 			}
-			if err := write(childEncoding); err != nil {
-				return nil, err
+			if err := sw.writeUint8(childEncoding); err != nil {
+				return err
 			}
 			if childEncoding == childEncodingCompactQuantizedOrdinal {
-				if err := writeCompactQuantizedOrdinalChildren(mw, write, version.Children); err != nil {
-					return nil, err
+				if err := writeCompactQuantizedOrdinalChildren(sw, version.Children); err != nil {
+					return err
 				}
-			} else if err := writeLegacyChildren(write, writeBytes, writeString, version.Children); err != nil {
-				return nil, err
+			} else if err := writeLegacyChildren(sw, version.Children); err != nil {
+				return err
 			}
-			if err := writeString(version.Text); err != nil {
-				return nil, err
+			if err := sw.writeString(version.Text); err != nil {
+				return err
 			}
-			metaJSON, err := json.Marshal(version.Metadata)
-			if err != nil {
-				return nil, err
+			if err := sw.writeMetadata(version.Metadata); err != nil {
+				return err
 			}
-			if err := writeBytes(metaJSON); err != nil {
-				return nil, err
+			if err := sw.writeUint64(version.LamportClock); err != nil {
+				return err
 			}
-			if err := write(version.LamportClock); err != nil {
-				return nil, err
+			if err := sw.writeString(version.ActorID); err != nil {
+				return err
 			}
-			if err := writeString(version.ActorID); err != nil {
-				return nil, err
-			}
-			if err := write(version.WallClock.UnixNano()); err != nil {
-				return nil, err
+			if err := sw.writeUint64(uint64(version.WallClock.UnixNano())); err != nil {
+				return err
 			}
 			var tombstone uint8
 			if version.Tombstone {
 				tombstone = 1
 			}
-			if err := write(tombstone); err != nil {
-				return nil, err
+			if err := sw.writeUint8(tombstone); err != nil {
+				return err
 			}
 		}
 	}
-	if err := binary.Write(&buf, binary.LittleEndian, h.Sum32()); err != nil {
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], h.Sum32())
+	_, err := w.Write(trailer[:])
+	return err
+}
+
+// marshal is retained for in-package tests and fuzz seeds, which need the
+// encoded snapshot as a []byte. Production WriteFile does not use it: it
+// streams via writeSnapshot into a buffered temp file.
+func marshal(data Data) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writeSnapshot(&buf, data); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func writeLegacyChildren(
-	write func(any) error,
-	writeBytes func([]byte) error,
-	writeString func(string) error,
-	children []ChildVector,
-) error {
+func writeLegacyChildren(sw *snapshotWriter, children []ChildVector) error {
 	for _, child := range children {
-		if err := writeString(child.ID); err != nil {
+		if err := sw.writeString(child.ID); err != nil {
 			return err
 		}
 		if child.Quantized != nil {
-			if err := write(uint8(1)); err != nil {
+			if err := sw.writeUint8(1); err != nil {
 				return err
 			}
-			if err := writeBytes(child.Quantized.MSE); err != nil {
+			if err := sw.writeBytes(child.Quantized.MSE); err != nil {
 				return err
 			}
-			if err := writeBytes(child.Quantized.Signs); err != nil {
+			if err := sw.writeBytes(child.Quantized.Signs); err != nil {
 				return err
 			}
-			if err := write(math.Float32bits(child.Quantized.ResNorm)); err != nil {
+			if err := sw.writeUint32(math.Float32bits(child.Quantized.ResNorm)); err != nil {
 				return err
 			}
-			if err := write(math.Float32bits(child.Quantized.Norm)); err != nil {
+			if err := sw.writeUint32(math.Float32bits(child.Quantized.Norm)); err != nil {
 				return err
 			}
-		} else if err := write(uint8(0)); err != nil {
+		} else if err := sw.writeUint8(0); err != nil {
 			return err
 		}
-		if err := write(uint32(child.Dim)); err != nil {
+		if err := sw.writeUint32(uint32(child.Dim)); err != nil {
 			return err
 		}
-		if err := writeString(child.Text); err != nil {
+		if err := sw.writeString(child.Text); err != nil {
 			return err
 		}
-		childMetaJSON, err := json.Marshal(child.Metadata)
-		if err != nil {
-			return err
-		}
-		if err := writeBytes(childMetaJSON); err != nil {
+		if err := sw.writeMetadata(child.Metadata); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// isOrdinalID reports whether id is the canonical decimal form of i
+// (the canonical decimal form of i for i >= 0) without allocating.
+func isOrdinalID(id string, i int) bool {
+	digits := 1
+	for n := i; n >= 10; n /= 10 {
+		digits++
+	}
+	if len(id) != digits {
+		return false
+	}
+	for pos := len(id) - 1; pos >= 0; pos-- {
+		if id[pos] != byte('0'+i%10) {
+			return false
+		}
+		i /= 10
+	}
+	return true
 }
 
 func canUseCompactQuantizedOrdinalChildren(children []ChildVector) bool {
@@ -359,7 +430,7 @@ func canUseCompactQuantizedOrdinalChildren(children []ChildVector) bool {
 		return false
 	}
 	for i, child := range children {
-		if child.ID != strconv.Itoa(i) || child.Quantized == nil || child.Dim != first.Dim {
+		if !isOrdinalID(child.ID, i) || child.Quantized == nil || child.Dim != first.Dim {
 			return false
 		}
 		if child.Text != "" || len(child.Metadata) != 0 {
@@ -373,39 +444,38 @@ func canUseCompactQuantizedOrdinalChildren(children []ChildVector) bool {
 }
 
 func writeCompactQuantizedOrdinalChildren(
-	w io.Writer,
-	write func(any) error,
+	sw *snapshotWriter,
 	children []ChildVector,
 ) error {
 	dim := uint32(children[0].Dim)
 	mseLen := uint32(len(children[0].Quantized.MSE))
 	signsLen := uint32(len(children[0].Quantized.Signs))
-	if err := write(dim); err != nil {
+	if err := sw.writeUint32(dim); err != nil {
 		return err
 	}
-	if err := write(mseLen); err != nil {
+	if err := sw.writeUint32(mseLen); err != nil {
 		return err
 	}
-	if err := write(signsLen); err != nil {
+	if err := sw.writeUint32(signsLen); err != nil {
 		return err
 	}
 	for _, child := range children {
-		if _, err := w.Write(child.Quantized.MSE); err != nil {
+		if _, err := sw.w.Write(child.Quantized.MSE); err != nil {
 			return err
 		}
 	}
 	for _, child := range children {
-		if _, err := w.Write(child.Quantized.Signs); err != nil {
+		if _, err := sw.w.Write(child.Quantized.Signs); err != nil {
 			return err
 		}
 	}
 	for _, child := range children {
-		if err := write(math.Float32bits(child.Quantized.ResNorm)); err != nil {
+		if err := sw.writeUint32(math.Float32bits(child.Quantized.ResNorm)); err != nil {
 			return err
 		}
 	}
 	for _, child := range children {
-		if err := write(math.Float32bits(child.Quantized.Norm)); err != nil {
+		if err := sw.writeUint32(math.Float32bits(child.Quantized.Norm)); err != nil {
 			return err
 		}
 	}

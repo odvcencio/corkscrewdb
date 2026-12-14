@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"time"
@@ -50,11 +51,32 @@ func (h *HealthHandler) writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
+// healthOKBody is the static success body for /healthz (and the
+// success case of /readyz), written verbatim without JSON encoding.
+const healthOKBody = "{\"ok\":true}\n"
+
+// healthResponse is the typed wire shape for /readyz failure bodies:
+// {"ok":false,"reason":"..."}. Using a struct instead of a map avoids
+// a map allocation and reflection-driven key ordering on every probe.
+type healthResponse struct {
+	OK     bool   `json:"ok"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// writeOK writes the static {"ok":true} body with the JSON content type.
+func (h *HealthHandler) writeOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.WriteString(w, healthOKBody); err != nil {
+		h.logger.Printf("health: write response: %v", err)
+	}
+}
+
 // handleHealth implements GET /healthz — it must never fail because of
 // external state. A pod that is serving HTTP is alive; readiness is a
 // separate concern.
 func (h *HealthHandler) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	h.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	h.writeOK(w)
 }
 
 // handleReady implements GET /readyz. It returns 200 only when (a) the
@@ -67,9 +89,9 @@ func (h *HealthHandler) handleHealth(w http.ResponseWriter, _ *http.Request) {
 // "agent-memory probe".
 func (h *HealthHandler) handleReady(w http.ResponseWriter, r *http.Request) {
 	if h.clients == nil {
-		h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"ok":     false,
-			"reason": "clients not configured",
+		h.writeJSON(w, http.StatusServiceUnavailable, healthResponse{
+			OK:     false,
+			Reason: "clients not configured",
 		})
 		return
 	}
@@ -84,9 +106,9 @@ func (h *HealthHandler) handleReady(w http.ResponseWriter, r *http.Request) {
 		return h.clients.WriteClient().RemoteInfo()
 	})
 	if err != nil {
-		h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"ok":     false,
-			"reason": fmt.Sprintf("rw info: %v", err),
+		h.writeJSON(w, http.StatusServiceUnavailable, healthResponse{
+			OK:     false,
+			Reason: fmt.Sprintf("rw info: %v", err),
 		})
 		return
 	}
@@ -102,14 +124,14 @@ func (h *HealthHandler) handleReady(w http.ResponseWriter, r *http.Request) {
 	// record into it, which is what advances a fresh cluster from
 	// "listening" to "ready".
 	if !containsCollection(info.Collections, "agent-memory") {
-		h.writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"ok":     false,
-			"reason": "agent-memory probe: collection not materialized",
+		h.writeJSON(w, http.StatusServiceUnavailable, healthResponse{
+			OK:     false,
+			Reason: "agent-memory probe: collection not materialized",
 		})
 		return
 	}
 
-	h.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	h.writeOK(w)
 }
 
 // containsCollection returns true when list names collection name.

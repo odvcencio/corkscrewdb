@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	rvsMagic   = uint32(0x52565331) // "RVS1"
-	rvsVersion = uint8(1)           // v0.3.0 floor
-	keyLen     = 32                 // blake3-256
+	rvsMagic       = uint32(0x52565331) // "RVS1"
+	rvsVersion     = uint8(1)           // v0.3.0 floor
+	keyLen         = 32                 // blake3-256
+	frameHeaderLen = keyLen + 4         // key(32) + valueLen(u32) = 36
 )
 
 // ErrRVSFormat is returned for an unreadable or too-old .rvs segment header.
@@ -67,6 +68,17 @@ func writeFrame(w io.Writer, key, value []byte) error {
 // 64 MiB).  An inflated length prefix is corruption, not a plausible large blob.
 const maxRVSValueBytes = maxSegmentBytes
 
+// readFrameHeader reads only the 36-byte frame header (key + valueLen)
+// without touching the payload bytes.
+func readFrameHeader(r io.Reader) (key [32]byte, valLen uint32, err error) {
+	var hdr [frameHeaderLen]byte
+	if _, err = io.ReadFull(r, hdr[:]); err != nil {
+		return key, 0, err
+	}
+	copy(key[:], hdr[:keyLen])
+	return key, binary.LittleEndian.Uint32(hdr[keyLen:]), nil
+}
+
 // readFrame returns key, value, and the total bytes consumed by the frame.
 func readFrame(r io.Reader) (key, value []byte, n int, err error) {
 	key = make([]byte, keyLen)
@@ -86,5 +98,5 @@ func readFrame(r io.Reader) (key, value []byte, n int, err error) {
 	if _, err = io.ReadFull(r, value); err != nil {
 		return nil, nil, 0, err
 	}
-	return key, value, keyLen + 4 + int(valLen), nil
+	return key, value, frameHeaderLen + int(valLen), nil
 }
