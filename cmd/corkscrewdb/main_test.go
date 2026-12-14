@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io/fs"
 	"maps"
 	"math"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"m31labs.dev/corkscrewdb"
+	"m31labs.dev/corkscrewdb/offload"
 	eosruntime "m31labs.dev/eos/runtime"
 	"m31labs.dev/eos/runtime/backend"
 )
@@ -556,5 +559,289 @@ func TestLoadServerProviderWithEosModelAndDimAndExclusion(t *testing.T) {
 				t.Fatal("expected mutual exclusivity error, got nil")
 			}
 		})
+	}
+}
+
+func TestOffloadS3GCSFlagValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    serverOpts
+		wantErr string
+	}{
+		{name: "no offload is ok", opts: serverOpts{}},
+		{name: "fs dir only is ok", opts: serverOpts{OffloadDir: "/tmp/cold"}},
+		{name: "s3 bucket only is ok", opts: serverOpts{OffloadS3Bucket: "cold"}},
+		{name: "s3 full config is ok", opts: serverOpts{
+			OffloadS3Bucket: "cold", OffloadS3Region: "eu-west-1",
+			OffloadS3Endpoint: "http://127.0.0.1:9000", OffloadS3Prefix: "db/",
+			OffloadS3PathStyle: true,
+		}},
+		{name: "s3 region without bucket fails", opts: serverOpts{OffloadS3Region: "us-east-1"}, wantErr: "-offload-s3-bucket is required when -offload-s3-region is set"},
+		{name: "s3 endpoint without bucket fails", opts: serverOpts{OffloadS3Endpoint: "http://127.0.0.1:9000"}, wantErr: "-offload-s3-bucket is required when -offload-s3-endpoint is set"},
+		{name: "s3 prefix without bucket fails", opts: serverOpts{OffloadS3Prefix: "db/"}, wantErr: "-offload-s3-bucket is required when -offload-s3-prefix is set"},
+		{name: "s3 path style without bucket fails", opts: serverOpts{OffloadS3PathStyle: true}, wantErr: "-offload-s3-bucket is required when -offload-s3-path-style is set"},
+		{name: "gcs bucket only is ok", opts: serverOpts{OffloadGCSBucket: "cold"}},
+		{name: "gcs full config is ok", opts: serverOpts{
+			OffloadGCSBucket: "cold", OffloadGCSPrefix: "db/",
+			OffloadGCSCredentials: "/tmp/sa.json", OffloadGCSMetadataAuth: true,
+			OffloadGCSEndpoint: "http://127.0.0.1:4443",
+		}},
+		{name: "gcs prefix without bucket fails", opts: serverOpts{OffloadGCSPrefix: "db/"}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-prefix is set"},
+		{name: "gcs credentials without bucket fails", opts: serverOpts{OffloadGCSCredentials: "/tmp/sa.json"}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-credentials is set"},
+		{name: "gcs metadata auth without bucket fails", opts: serverOpts{OffloadGCSMetadataAuth: true}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-metadata-auth is set"},
+		{name: "gcs endpoint without bucket fails", opts: serverOpts{OffloadGCSEndpoint: "http://127.0.0.1:4443"}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-endpoint is set"},
+		{name: "s3 and gcs buckets are mutually exclusive", opts: serverOpts{OffloadS3Bucket: "a", OffloadGCSBucket: "b"}, wantErr: "mutually exclusive"},
+		{name: "fs dir and s3 bucket are mutually exclusive", opts: serverOpts{OffloadDir: "/tmp/cold", OffloadS3Bucket: "a"}, wantErr: "mutually exclusive"},
+		{name: "fs dir and gcs bucket are mutually exclusive", opts: serverOpts{OffloadDir: "/tmp/cold", OffloadGCSBucket: "b"}, wantErr: "mutually exclusive"},
+		{name: "restore without backend fails", opts: serverOpts{OffloadRestore: true}, wantErr: "-offload-restore requires an offload backend"},
+		{name: "restore with fs backend is ok", opts: serverOpts{OffloadDir: "/tmp/cold", OffloadRestore: true}},
+		{name: "restore with s3 backend is ok", opts: serverOpts{OffloadS3Bucket: "cold", OffloadRestore: true}},
+		{name: "restore with gcs backend is ok", opts: serverOpts{OffloadGCSBucket: "cold", OffloadRestore: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateOffloadFlags(tc.opts)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestOffloadS3GCSBackendConstruction(t *testing.T) {
+	// Isolate S3 credential env handling.
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_ACCESS_KEY_ID", "")
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_SECRET_ACCESS_KEY", "")
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_SESSION_TOKEN", "")
+
+	backend, err := buildOffloadBackend(serverOpts{})
+	if err != nil || backend != nil {
+		t.Fatalf("no offload: backend=%v err=%v, want nil,nil", backend, err)
+	}
+
+	fsDir := t.TempDir()
+	backend, err = buildOffloadBackend(serverOpts{OffloadDir: fsDir})
+	if err != nil {
+		t.Fatalf("fs backend: %v", err)
+	}
+	if _, ok := backend.(*offload.FSBackend); !ok {
+		t.Fatalf("fs backend type = %T, want *offload.FSBackend", backend)
+	}
+	if got := offloadBackendDescription(serverOpts{OffloadDir: fsDir}); got != fsDir {
+		t.Fatalf("fs description = %q, want %q", got, fsDir)
+	}
+
+	s3Opts := serverOpts{
+		OffloadS3Bucket: "cold-bucket", OffloadS3Region: "eu-west-1",
+		OffloadS3Endpoint: "http://127.0.0.1:9000", OffloadS3Prefix: "db/",
+		OffloadS3PathStyle: true,
+	}
+	backend, err = buildOffloadBackend(s3Opts)
+	if err != nil {
+		t.Fatalf("s3 backend: %v", err)
+	}
+	if _, ok := backend.(*offload.S3Backend); !ok {
+		t.Fatalf("s3 backend type = %T, want *offload.S3Backend", backend)
+	}
+	if got := offloadBackendDescription(s3Opts); got != "s3://cold-bucket/db" {
+		t.Fatalf("s3 description = %q, want s3://cold-bucket/db", got)
+	}
+
+	gcsOpts := serverOpts{
+		OffloadGCSBucket: "cold-bucket", OffloadGCSPrefix: "db",
+		OffloadGCSEndpoint: "http://127.0.0.1:4443", OffloadGCSMetadataAuth: true,
+	}
+	backend, err = buildOffloadBackend(gcsOpts)
+	if err != nil {
+		t.Fatalf("gcs backend: %v", err)
+	}
+	if _, ok := backend.(*offload.GCSBackend); !ok {
+		t.Fatalf("gcs backend type = %T, want *offload.GCSBackend", backend)
+	}
+	if got := offloadBackendDescription(gcsOpts); got != "gs://cold-bucket/db" {
+		t.Fatalf("gcs description = %q, want gs://cold-bucket/db", got)
+	}
+
+	// A missing GCS credentials file fails at construction, not mid-push.
+	missing := filepath.Join(t.TempDir(), "missing-sa.json")
+	if _, err := buildOffloadBackend(serverOpts{OffloadGCSBucket: "cold", OffloadGCSCredentials: missing}); err == nil || !strings.Contains(err.Error(), "offload gcs") {
+		t.Fatalf("gcs missing credentials: err = %v, want offload gcs error", err)
+	}
+
+	// Half an S3 credential pair (via env) is rejected by the backend.
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_ACCESS_KEY_ID", "only-access-key")
+	if _, err := buildOffloadBackend(serverOpts{OffloadS3Bucket: "cold"}); err == nil || !strings.Contains(err.Error(), "offload s3") {
+		t.Fatalf("s3 partial credentials: err = %v, want offload s3 error", err)
+	}
+}
+
+func TestOffloadRunServerRejectsInvalidFlags(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "db")
+	err := runServer(context.Background(), serverOpts{
+		DataDir:         dataDir,
+		Addr:            "127.0.0.1:0",
+		OffloadS3Region: "us-east-1", // sub-flag without a bucket
+	})
+	if err == nil || !strings.Contains(err.Error(), "-offload-s3-bucket is required") {
+		t.Fatalf("runServer err = %v, want -offload-s3-bucket required error", err)
+	}
+	if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+		t.Fatalf("data dir exists after rejected startup (stat err = %v); validation must precede Open", statErr)
+	}
+}
+
+func TestOffloadRestoreOnEmptyDataDir(t *testing.T) {
+	coldDir := t.TempDir()
+	backend := offload.NewFSBackend(coldDir)
+	if err := backend.Push("marker.txt", bytes.NewReader([]byte("cold"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Push("collections/docs/wal/000001.wal", bytes.NewReader([]byte("sealed"))); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Missing data dir counts as empty and is restored into.
+	emptyDir := filepath.Join(t.TempDir(), "data")
+	opts := serverOpts{DataDir: emptyDir, OffloadDir: coldDir, OffloadRestore: true}
+	if err := restoreOffloadIfEmpty(ctx, opts, backend); err != nil {
+		t.Fatalf("restore into empty dir: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(emptyDir, "marker.txt")); err != nil || string(got) != "cold" {
+		t.Fatalf("restored marker = %q, %v; want cold", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(emptyDir, "collections", "docs", "wal", "000001.wal")); err != nil || string(got) != "sealed" {
+		t.Fatalf("restored wal = %q, %v; want sealed", got, err)
+	}
+
+	// A non-empty data dir is never overwritten by a restore.
+	liveDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(liveDir, "marker.txt"), []byte("local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.DataDir = liveDir
+	if err := restoreOffloadIfEmpty(ctx, opts, backend); err != nil {
+		t.Fatalf("restore into non-empty dir: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(liveDir, "marker.txt")); err != nil || string(got) != "local" {
+		t.Fatalf("marker after skipped restore = %q, %v; want local", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(liveDir, "collections", "docs", "wal", "000001.wal")); !os.IsNotExist(err) {
+		t.Fatalf("cold-only file restored into non-empty dir (stat err = %v); want skip", err)
+	}
+
+	// Restore disabled: nothing is fetched into an empty dir.
+	disabledDir := filepath.Join(t.TempDir(), "data")
+	opts = serverOpts{DataDir: disabledDir, OffloadDir: coldDir, OffloadRestore: false}
+	if err := restoreOffloadIfEmpty(ctx, opts, backend); err != nil {
+		t.Fatalf("restore disabled: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(disabledDir, "marker.txt")); !os.IsNotExist(err) {
+		t.Fatalf("marker exists with restore disabled (stat err = %v), want absent", err)
+	}
+
+	// Restore requested but no backend built: a clear error, not a panic.
+	opts.OffloadRestore = true
+	if err := restoreOffloadIfEmpty(ctx, opts, nil); err == nil || !strings.Contains(err.Error(), "-offload-restore requires") {
+		t.Fatalf("restore with nil backend: err = %v, want -offload-restore requires error", err)
+	}
+}
+
+// TestOffloadRestoreOnEmptyStartupIntegration seeds a real database,
+// pushes its files to a filesystem cold backend, then boots runServer
+// with -offload-restore into a fresh (empty) data dir and verifies the
+// restored database serves the seeded entry.
+func TestOffloadRestoreOnEmptyStartupIntegration(t *testing.T) {
+	sourceDir := filepath.Join(t.TempDir(), "source")
+	src, err := corkscrewdb.Open(sourceDir)
+	if err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+	if err := src.Collection("docs").Put("doc-1", corkscrewdb.Entry{Text: "e2e offload"}); err != nil {
+		src.Close()
+		t.Fatalf("seed source: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close source: %v", err)
+	}
+
+	coldDir := t.TempDir()
+	backend := offload.NewFSBackend(coldDir)
+	err = filepath.WalkDir(sourceDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(sourceDir, path)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		pushErr := backend.Push(filepath.ToSlash(rel), f)
+		closeErr := f.Close()
+		if pushErr != nil {
+			return pushErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		t.Fatalf("push source files to cold backend: %v", err)
+	}
+
+	targetDir := filepath.Join(t.TempDir(), "restored") // does not exist yet
+	readyCh := make(chan net.Addr, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runServer(ctx, serverOpts{
+			DataDir:        targetDir,
+			Addr:           "127.0.0.1:0",
+			OffloadDir:     coldDir,
+			OffloadRestore: true,
+			ReadyCh:        readyCh,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-runDone:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runServer did not exit within 15s after cancel")
+		}
+	})
+
+	var addr net.Addr
+	select {
+	case addr = <-readyCh:
+	case err := <-runDone:
+		runDone <- err // requeue for cleanup drain
+		t.Fatalf("runServer exited before ready (restore-to-empty startup failed): %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("runServer never reported ready")
+	}
+
+	client, err := corkscrewdb.Connect(addr.String())
+	if err != nil {
+		t.Fatalf("connect restored server: %v", err)
+	}
+	defer client.Close()
+
+	history, err := client.Collection("docs").History("doc-1")
+	if err != nil {
+		t.Fatalf("history on restored server: %v", err)
+	}
+	if len(history) == 0 || history[0].Text != "e2e offload" {
+		t.Fatalf("restored history = %+v, want seeded entry", history)
 	}
 }

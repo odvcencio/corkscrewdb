@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -287,6 +288,22 @@ func (db *DB) Serve(listener net.Listener) error {
 	return serveGRPC(db, listener)
 }
 
+// ServeContext exposes the DB over gRPC and drains in-flight RPCs with a
+// bounded graceful stop when ctx is canceled.
+func (db *DB) ServeContext(ctx context.Context, listener net.Listener) error {
+	if db == nil {
+		return errors.New("corkscrewdb: nil database")
+	}
+	if db.remote != nil {
+		return errors.New("corkscrewdb: remote clients cannot serve")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db.registerServeAddr(listener.Addr().String())
+	return serveGRPCContext(ctx, db, listener)
+}
+
 // ListenAndServe binds a TCP listener and serves requests until the listener closes.
 func (db *DB) ListenAndServe(addr string) error {
 	listener, err := net.Listen("tcp", addr)
@@ -334,15 +351,14 @@ func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collectio
 		}
 	}
 
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if existing, ok := db.collections[name]; ok {
-		if cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth {
-			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
-		}
+	// needEnsure reports whether the cached collection's ensured config
+	// differs from cfg in a way the server must be (re-)told about.
+	// Callers must hold db.mu (read or write); the predicate reads
+	// existing.* and existing.remoteEnsured.* which the slow path below
+	// mutates under db.mu.Lock.
+	needEnsure := func(existing *Collection) bool {
 		ensured := existing.remoteEnsured
-		needEnsure := ensured == nil ||
+		return ensured == nil ||
 			(cfg.bitWidth != 0 && existing.bitWidth == 0) ||
 			(cfg.seed != 0 && cfg.seed != ensured.seed) ||
 			(cfg.rawStoreSet && (!ensured.rawStoreSet || cfg.rawStore != ensured.rawStore)) ||
@@ -353,61 +369,91 @@ func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collectio
 			(cfg.rerankDepth > 1 && cfg.rerankDepth != ensured.rerankDepth) ||
 			(cfg.autoMatryoshka && !existing.autoMatryoshka && !ensured.matryoshkaEnabled) ||
 			(cfg.matryoshkaEnabled && (!ensured.matryoshkaEnabled || !matryoshkaSpecsEqual(cfg.matryoshkaSpec, ensured.matryoshkaSpec)))
-		if needEnsure {
-			if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
-				return &Collection{db: db, name: name, remote: db.remote, err: err}
+	}
+	bitWidthMismatch := func(existing *Collection) bool {
+		return cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth
+	}
+
+	// Fast path: a cached collection that is already ensured with a
+	// compatible config needs no RPC at all. db.mu.RLock lets concurrent
+	// readers share this check instead of serializing on the exclusive lock.
+	db.mu.RLock()
+	if existing, ok := db.collections[name]; ok {
+		if bitWidthMismatch(existing) {
+			db.mu.RUnlock()
+			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
+		}
+		if !needEnsure(existing) {
+			db.mu.RUnlock()
+			return existing
+		}
+	}
+	db.mu.RUnlock()
+
+	// Slow path: EnsureCollection is a blocking RPC, so it runs with no
+	// db.mu held. Holding the lock across it would stall every other
+	// collection lookup (and RemoteInfo/DropCollection) for the RPC's
+	// duration and risk lock-order stalls against the server side.
+	// Ensure is idempotent, so racing goroutines for the same collection
+	// may both RPC; the install/merge below re-checks under db.mu.Lock.
+	if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
+		return &Collection{db: db, name: name, remote: db.remote, err: err}
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if existing, ok := db.collections[name]; ok {
+		if bitWidthMismatch(existing) {
+			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
+		}
+		if existing.remoteEnsured == nil {
+			copyCfg := cfg
+			existing.remoteEnsured = &copyCfg
+		} else {
+			if cfg.bitWidth != 0 && existing.bitWidth == 0 {
+				existing.bitWidth = cfg.bitWidth
+				existing.remoteEnsured.bitWidth = cfg.bitWidth
 			}
-			if existing.remoteEnsured == nil {
-				copyCfg := cfg
-				existing.remoteEnsured = &copyCfg
-			} else {
-				if cfg.bitWidth != 0 && existing.bitWidth == 0 {
-					existing.bitWidth = cfg.bitWidth
-					existing.remoteEnsured.bitWidth = cfg.bitWidth
-				}
-				if cfg.seed != 0 {
-					existing.remoteEnsured.seed = cfg.seed
-				}
-				if cfg.rawStoreSet {
-					existing.remoteEnsured.rawStoreSet = true
-					existing.remoteEnsured.rawStore = cfg.rawStore
-				}
-				if cfg.coldTierSet {
-					existing.remoteEnsured.coldTierSet = true
-					existing.remoteEnsured.coldTier = cfg.coldTier
-				}
-				if cfg.sparseEnabled {
-					existing.sparseEnabled = true
-					existing.remoteEnsured.sparseEnabled = true
-				}
-				if cfg.autoBM25 {
-					existing.autoBM25 = true
-					existing.remoteEnsured.autoBM25 = true
-				}
-				if cfg.indexTypeSet {
-					existing.indexType = cfg.indexType
-					existing.remoteEnsured.indexTypeSet = true
-					existing.remoteEnsured.indexType = cfg.indexType
-				}
-				if cfg.rerankDepth > 1 {
-					existing.remoteEnsured.rerankDepth = cfg.rerankDepth
-				}
-				if cfg.autoMatryoshka {
-					existing.autoMatryoshka = true
-					existing.remoteEnsured.autoMatryoshka = true
-				}
-				if cfg.matryoshkaEnabled {
-					existing.remoteEnsured.matryoshkaEnabled = true
-					existing.remoteEnsured.matryoshkaSpec = cfg.matryoshkaSpec
-				}
+			if cfg.seed != 0 {
+				existing.remoteEnsured.seed = cfg.seed
+			}
+			if cfg.rawStoreSet {
+				existing.remoteEnsured.rawStoreSet = true
+				existing.remoteEnsured.rawStore = cfg.rawStore
+			}
+			if cfg.coldTierSet {
+				existing.remoteEnsured.coldTierSet = true
+				existing.remoteEnsured.coldTier = cfg.coldTier
+			}
+			if cfg.sparseEnabled {
+				existing.sparseEnabled = true
+				existing.remoteEnsured.sparseEnabled = true
+			}
+			if cfg.autoBM25 {
+				existing.autoBM25 = true
+				existing.remoteEnsured.autoBM25 = true
+			}
+			if cfg.indexTypeSet {
+				existing.indexType = cfg.indexType
+				existing.remoteEnsured.indexTypeSet = true
+				existing.remoteEnsured.indexType = cfg.indexType
+			}
+			if cfg.rerankDepth > 1 {
+				existing.remoteEnsured.rerankDepth = cfg.rerankDepth
+			}
+			if cfg.autoMatryoshka {
+				existing.autoMatryoshka = true
+				existing.remoteEnsured.autoMatryoshka = true
+			}
+			if cfg.matryoshkaEnabled {
+				existing.remoteEnsured.matryoshkaEnabled = true
+				existing.remoteEnsured.matryoshkaSpec = cfg.matryoshkaSpec
 			}
 		}
 		return existing
 	}
 
-	if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
-		return &Collection{db: db, name: name, remote: db.remote, err: err}
-	}
 	ensuredCopy := cfg
 	coll := &Collection{
 		db:             db,
@@ -805,7 +851,16 @@ func (s *transportServer) History(req RPCHistoryRequest, resp *RPCHistoryRespons
 	}
 	coll := s.db.Collection(req.Collection)
 	if req.UseAt {
-		versions, err := coll.At(req.AtLamport).History(req.ID)
+		// Preserve the sticky-error contract of At().History (a view over
+		// a failed collection reports coll.err) without building the
+		// full point-in-time CollectionView: historyAt binary-searches
+		// the version slice under coll.mu.RLock and caps the result to
+		// its length, so the returned slice aliases immutable history
+		// and is only read by the proto conversion below.
+		if err := coll.Err(); err != nil {
+			return err
+		}
+		versions, err := coll.historyAt(req.ID, req.AtLamport)
 		resp.Versions = versions
 		return err
 	}

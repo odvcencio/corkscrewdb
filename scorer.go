@@ -519,6 +519,7 @@ func (s *defaultScorer) scoreFastScanParallel(
 			heap scoredHitHeap
 		}
 		results := make([]tileRes, workers)
+		backing := make([]ScoredHit, workers*shortlistK)
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
 			sb := w * blocksPerWorker
@@ -532,32 +533,59 @@ func (s *defaultScorer) scoreFastScanParallel(
 			wg.Add(1)
 			go func(wi, startB, endB int) {
 				defer wg.Done()
-				startIdx := startB * turboquant.FastScanBlockSize
-				endIdx := endB * turboquant.FastScanBlockSize
-				if endIdx > n {
-					endIdx = n
-				}
-				chunk := idx.acquireScoreBuf(endIdx - startIdx)
-				defer idx.releaseScoreBuf(chunk)
-				fs.ScoreRangeTo(chunk, fq, startB, endB)
-				h := make(scoredHitHeap, 0, shortlistK)
-				for row := startIdx; row < endIdx; row++ {
-					slot := rowToSlot[row]
-					if filterBits != nil && !filterBits.Contains(slot) {
-						continue
+				const fastScanTileBlocks = 8
+				var tile [fastScanTileBlocks * turboquant.FastScanBlockSize]float32
+				base := wi * shortlistK
+				h := scoredHitHeap(backing[base : base : base+shortlistK])
+				for tb := startB; tb < endB; tb += fastScanTileBlocks {
+					te := tb + fastScanTileBlocks
+					if te > endB {
+						te = endB
 					}
-					pushHit(&h, shortlistK, slot, chunk[row-startIdx])
+					startIdx := tb * turboquant.FastScanBlockSize
+					endIdx := te * turboquant.FastScanBlockSize
+					if endIdx > n {
+						endIdx = n
+					}
+					chunk := tile[:endIdx-startIdx]
+					fs.ScoreRangeTo(chunk, fq, tb, te)
+					if filterBits == nil {
+						for off, sc := range chunk {
+							if len(h) == shortlistK && sc <= h[0].Score {
+								continue
+							}
+							pushHit(&h, shortlistK, rowToSlot[startIdx+off], sc)
+						}
+					} else {
+						for off, sc := range chunk {
+							slot := rowToSlot[startIdx+off]
+							if !filterBits.Contains(slot) {
+								continue
+							}
+							if len(h) == shortlistK && sc <= h[0].Score {
+								continue
+							}
+							pushHit(&h, shortlistK, slot, sc)
+						}
+					}
 				}
 				results[wi] = tileRes{heap: h}
 			}(w, sb, eb)
 		}
 		wg.Wait()
-		exactHeap := newScoredHitHeap(k)
+		mergedShort := newScoredHitHeap(shortlistK)
 		for wi := range results {
 			for _, cand := range results[wi].heap {
-				sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
-				pushHit(exactHeap, k, cand.Index, sc)
+				if mergedShort.Len() == shortlistK && cand.Score <= (*mergedShort)[0].Score {
+					continue
+				}
+				pushHit(mergedShort, shortlistK, cand.Index, cand.Score)
 			}
+		}
+		exactHeap := newScoredHitHeap(k)
+		for _, cand := range *mergedShort {
+			sc := s.scoreCode(&idx.entries[cand.Index].qv, pq)
+			pushHit(exactHeap, k, cand.Index, sc)
 		}
 		out := make([]ScoredHit, exactHeap.Len())
 		copy(out, *exactHeap)
@@ -574,11 +602,19 @@ func (s *defaultScorer) scoreFastScanParallel(
 			if !filterBits.Contains(slot) {
 				continue
 			}
-			pushHit(shortHeap, shortlistK, slot, scores[row])
+			sc := scores[row]
+			if shortHeap.Len() == shortlistK && sc <= (*shortHeap)[0].Score {
+				continue
+			}
+			pushHit(shortHeap, shortlistK, slot, sc)
 		}
 	} else {
 		for row := 0; row < n; row++ {
-			pushHit(shortHeap, shortlistK, rowToSlot[row], scores[row])
+			sc := scores[row]
+			if shortHeap.Len() == shortlistK && sc <= (*shortHeap)[0].Score {
+				continue
+			}
+			pushHit(shortHeap, shortlistK, rowToSlot[row], sc)
 		}
 	}
 	exactHeap := newScoredHitHeap(k)

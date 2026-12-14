@@ -1366,7 +1366,9 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 		}
 		if hits == nil {
 			// Non-Matryoshka fallback: only now is the query prepared.
-			pq := flat.quantizer.PrepareQuery(query)
+			pqPtr := flat.prepareQueryPooled(query)
+			defer flat.releasePreparedQuery(pqPtr)
+			pq := *pqPtr
 			if len(filters) > 0 && flat.metaIdx != nil {
 				matched, totalLive := flat.metaIdx.Match(filters)
 				if matched.Count() == 0 {
@@ -1424,7 +1426,9 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 	}
 	if hits == nil {
 		// Non-Matryoshka fallback: only now is the query prepared.
-		pq := flat.quantizer.PrepareQuery(query)
+		pqPtr := flat.prepareQueryPooled(query)
+		defer flat.releasePreparedQuery(pqPtr)
+		pq := *pqPtr
 		if len(filters) > 0 && flat.metaIdx != nil {
 			matched, totalLive := flat.metaIdx.Match(filters)
 			if matched.Count() == 0 {
@@ -1503,7 +1507,9 @@ func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, quer
 		return nil
 	}
 
-	pq := flat.quantizer.PrepareQuery(query)
+	pqPtr := flat.prepareQueryPooled(query)
+	defer flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 	hits := activeScorer.ScoreTopK(pq, kFetch, nil)
 	if len(hits) == 0 && kFetch > 0 && len(corpus) > 0 {
 		flat.mu.RUnlock()
@@ -1954,7 +1960,9 @@ func (v *CollectionView) SearchVector(query []float32, k int, filters ...FilterO
 			}
 			if hits == nil {
 				ds := newDefaultScorer(flat.quantizer)
-				pq := flat.quantizer.PrepareQuery(query)
+				pqPtr := flat.prepareQueryPooled(query)
+				defer flat.releasePreparedQuery(pqPtr)
+				pq := *pqPtr
 				if filterBits != nil {
 					// Filtered: FastScan over the metadata bitset when available.
 					if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, filterBits, filterBits.Count()); ok {

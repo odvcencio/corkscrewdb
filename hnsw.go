@@ -954,7 +954,9 @@ func (h *hnswIndex) searchCandidates(query []float32, k int, filters []FilterOpt
 		return searchResultsToCandidates(h, results), query
 	}
 
-	pq := h.flat.quantizer.PrepareQuery(query)
+	pqPtr := h.flat.prepareQueryPooled(query)
+	defer h.flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 
 	h.flat.mu.RLock()
 	defer h.flat.mu.RUnlock()
@@ -1103,7 +1105,9 @@ func (h *hnswIndex) Search(query []float32, k int, filters []FilterOption) []Sea
 		return h.flat.Search(query, k, filters)
 	}
 
-	pq := h.flat.quantizer.PrepareQuery(query)
+	pqPtr := h.flat.prepareQueryPooled(query)
+	defer h.flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 
 	h.flat.mu.RLock()
 	defer h.flat.mu.RUnlock()
