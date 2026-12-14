@@ -184,9 +184,9 @@ func (c *grpcClient) PutVector(collection, id string, vector []float32, text str
 		Id:         id,
 		// Read-only marshal: the RPC encodes synchronously and retains
 		// neither slice nor map after the call, so no defensive copy.
-		Vector:     vector,
-		Text:       text,
-		Metadata:   metadata,
+		Vector:   vector,
+		Text:     text,
+		Metadata: metadata,
 	})
 	return normalizeTransportError(err)
 }
@@ -751,13 +751,17 @@ func (s *grpcServer) EnsureCollection(_ context.Context, req *grpcapi.EnsureColl
 func (s *grpcServer) PutBatch(_ context.Context, req *grpcapi.PutBatchRequest) (*grpcapi.Empty, error) {
 	entries := make([]BatchEntry, len(req.GetEntries()))
 	for i, pb := range req.GetEntries() {
-		ent := fromProtoEntry(pb.GetEntry())
+		// No defensive clone of Vector/Metadata: the proto request is
+		// unmarshaled fresh for this call and owned exclusively by
+		// this handler, so the entries may borrow its slices/map
+		// directly (fromProtoEntry's clones would be redundant here).
+		protoEntry := pb.GetEntry()
 		entries[i] = BatchEntry{
 			ID:       pb.GetId(),
-			Text:     ent.Text,
-			Vector:   ent.Vector,
-			Metadata: ent.Metadata,
-			Sparse:   ent.Sparse,
+			Text:     protoEntry.GetText(),
+			Vector:   protoEntry.GetVector(),
+			Metadata: protoEntry.GetMetadata(),
+			Sparse:   fromWALSparse(fromProtoSparseBlock(protoEntry.GetSparse())),
 		}
 	}
 	if err := s.handler.PutBatch(RPCPutBatchRequest{
@@ -803,9 +807,9 @@ func (s *grpcServer) PutVector(_ context.Context, req *grpcapi.PutVectorRequest)
 		// req is owned by this RPC and discarded on return, and the
 		// downstream put path clones vector/metadata before retaining
 		// them, so passing them through uncloned is safe.
-		Vector:     req.GetVector(),
-		Text:       req.GetText(),
-		Metadata:   req.GetMetadata(),
+		Vector:   req.GetVector(),
+		Text:     req.GetText(),
+		Metadata: req.GetMetadata(),
 	}, &RPCEmpty{}); err != nil {
 		return nil, grpcStatusError(err)
 	}
@@ -1020,7 +1024,7 @@ func (s *grpcServer) PullEntries(_ context.Context, req *grpcapi.PullEntriesRequ
 func (s *grpcServer) StreamEntries(req *grpcapi.PullEntriesRequest, stream grpcapi.CorkScrewDB_StreamEntriesServer) error {
 	current := req.GetSinceClock()
 	for {
-		resp, err := s.handler.pullEntriesBlocking(RPCPullEntriesRequest{
+		resp, err := s.handler.pullEntriesBlocking(stream.Context(), RPCPullEntriesRequest{
 			Token:      req.GetToken(),
 			Collection: req.GetCollection(),
 			SinceClock: current,

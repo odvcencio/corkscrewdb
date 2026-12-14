@@ -228,11 +228,11 @@ func extractCodeEntities(filePath string, src []byte, includeSource bool) ([]Cod
 	if cached, ok := astCacheGet(key); ok {
 		return cloneEntities(cached, includeSource), nil
 	}
-	ents, err := extractCodeEntitiesUncached(cleanPath, entry, src, includeSource)
+	ents, err := extractCodeEntitiesUncached(cleanPath, entry, src, true)
 	if err != nil {
 		return nil, err
 	}
-	astCachePut(key, cloneEntities(ents, true))
+	astCachePut(key, ents)
 	return cloneEntities(ents, includeSource), nil
 }
 

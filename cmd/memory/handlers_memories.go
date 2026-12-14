@@ -197,6 +197,21 @@ func (h *MemoriesHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 	db := h.clients.ReadClient(staleReadOK(r))
 	coll := db.Collection(collection)
 
+	// Fast path (no point-in-time view): coll.Get reads the latest live
+	// version directly. It is a local-only read — on a remote client it
+	// finds nothing locally — so a miss cleanly falls back to the
+	// History path below, which works for remote/federated reads.
+	if r.URL.Query().Get("at") == "" {
+		if v, found, err := coll.Get(id); err != nil {
+			h.logger.Printf("memories: get: %v", err)
+			h.writeError(w, http.StatusInternalServerError, "internal")
+			return
+		} else if found {
+			h.writeJSON(w, http.StatusOK, toPayload(*v))
+			return
+		}
+	}
+
 	versions, err := resolveVersions(coll, id, r.URL.Query().Get("at"))
 	if err != nil {
 		if errors.Is(err, errInvalidAt) {

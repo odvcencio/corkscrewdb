@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	"m31labs.dev/corkscrewdb"
 )
@@ -44,6 +43,14 @@ func NewDBClients(ctx context.Context, cfg Config) (*DBClients, error) {
 		_ = rw.Close()
 		return nil, fmt.Errorf("connect ro: %w", err)
 	}
+	if actual := connectEmbeddingID(ro); actual != cfg.ExpectedProviderID {
+		_ = rw.Close()
+		_ = ro.Close()
+		return nil, fmt.Errorf(
+			"ro provider ID mismatch: expected %q, got %q",
+			cfg.ExpectedProviderID, actual,
+		)
+	}
 	return &DBClients{rw: rw, ro: ro}, nil
 }
 
@@ -53,33 +60,11 @@ func NewDBClients(ctx context.Context, cfg Config) (*DBClients, error) {
 // operation — no extra round trip — which is why NewDBClients does not
 // re-issue an info RPC after dialing: Connect already validated
 // connectivity and authentication with that handshake.
-//
-// The corkscrewdb package does not yet export an accessor for the
-// cached embedding config (an exported EmbeddingID() on *DB would be
-// the clean long-term shape), so this reads the manifest field by
-// reflection. The read happens immediately after dialWithContext
-// returns, before the client is published to other goroutines, and a
-// remote client's manifest embedding config is never mutated after
-// Connect. Any shape change (renamed field, non-string ID) yields "",
-// which fails the caller's provider check closed rather than silently
-// accepting a mismatched primary.
 func connectEmbeddingID(db *corkscrewdb.DB) string {
 	if db == nil {
 		return ""
 	}
-	manifest := reflect.ValueOf(db).Elem().FieldByName("manifest")
-	if !manifest.IsValid() {
-		return ""
-	}
-	embedding := manifest.FieldByName("Embedding")
-	if !embedding.IsValid() {
-		return ""
-	}
-	id := embedding.FieldByName("ID")
-	if !id.IsValid() || id.Kind() != reflect.String {
-		return ""
-	}
-	return id.String()
+	return db.EmbeddingConfig().ID
 }
 
 // newLocalClients wraps a directly-opened (non-remote) *corkscrewdb.DB in a

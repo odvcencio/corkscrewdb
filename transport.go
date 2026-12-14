@@ -2,9 +2,12 @@ package corkscrewdb
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,25 +42,25 @@ type RPCCollectionInfo struct {
 type RPCEmpty struct{}
 
 type RPCEnsureCollectionRequest struct {
-	Token                    string
-	Name                     string
-	BitWidth                 int
-	Seed                     int64
-	AutoBM25                 bool
-	SparseEnabled            bool
-	IndexType                string
-	WithoutRawStore          bool
-	RecomputeRawFromText     bool
-	RerankDepth              int
-	AutoMatryoshka           bool
-	MatryoshkaShortlist      int
-	MatryoshkaBandDims       []int
-	MatryoshkaBandBits       []int
-	MatryoshkaUniformBits    int
-	MatryoshkaRounds         int
-	HNSWM                    int
-	HNSWEfConstruction     int
-	HNSWEfSearch           int
+	Token                 string
+	Name                  string
+	BitWidth              int
+	Seed                  int64
+	AutoBM25              bool
+	SparseEnabled         bool
+	IndexType             string
+	WithoutRawStore       bool
+	RecomputeRawFromText  bool
+	RerankDepth           int
+	AutoMatryoshka        bool
+	MatryoshkaShortlist   int
+	MatryoshkaBandDims    []int
+	MatryoshkaBandBits    []int
+	MatryoshkaUniformBits int
+	MatryoshkaRounds      int
+	HNSWM                 int
+	HNSWEfConstruction    int
+	HNSWEfSearch          int
 }
 
 type RPCPutBatchRequest struct {
@@ -886,7 +889,7 @@ func (s *transportServer) authorize(token string) error {
 	if s.db.token == "" {
 		return nil
 	}
-	if token != s.db.token {
+	if subtle.ConstantTimeCompare([]byte(token), []byte(s.db.token)) != 1 {
 		return ErrUnauthorized
 	}
 	return nil
@@ -907,6 +910,25 @@ func toRPCFilters(filters []FilterOption) []RPCFilter {
 			HasMin: filter.hasMin,
 			HasMax: filter.hasMax,
 		}
+		// Numeric range bounds have no dedicated RPCFilter fields, so
+		// they ride the existing Value (min) / MaxVal (max) string
+		// fields with HasMin/HasMax set. FilterExists /
+		// FilterNotExists / FilterNotIn need no extra fields: their
+		// op (and Values, for NotIn) already round-trip above, and
+		// the proto layer (toProtoRPCFilters/fromProtoRPCFilters)
+		// copies Op+Values+Value+MaxValue verbatim.
+		switch filter.op {
+		case filterRangeFloat:
+			out[i].Value = strconv.FormatFloat(filter.fMin, 'g', -1, 64)
+			out[i].MaxVal = strconv.FormatFloat(filter.fMax, 'g', -1, 64)
+			out[i].HasMin = true
+			out[i].HasMax = true
+		case filterRangeInt:
+			out[i].Value = strconv.FormatInt(filter.iMin, 10)
+			out[i].MaxVal = strconv.FormatInt(filter.iMax, 10)
+			out[i].HasMin = true
+			out[i].HasMax = true
+		}
 	}
 	return out
 }
@@ -922,6 +944,12 @@ func fromRPCFilters(filters []RPCFilter) []FilterOption {
 			out[i] = FilterNotEqual(filter.Key, filter.Value)
 		case filterIn:
 			out[i] = FilterIn(filter.Key, filter.Values...)
+		case filterNotIn:
+			out[i] = FilterNotIn(filter.Key, filter.Values...)
+		case filterExists:
+			out[i] = FilterExists(filter.Key)
+		case filterNotExists:
+			out[i] = FilterNotExists(filter.Key)
 		case filterPrefix:
 			out[i] = FilterPrefix(filter.Key, filter.Value)
 		case filterRange:
@@ -934,6 +962,36 @@ func fromRPCFilters(filters []RPCFilter) []FilterOption {
 				maxBound = ""
 			}
 			out[i] = FilterRange(filter.Key, minBound, maxBound)
+		case filterRangeFloat:
+			// Bounds ride Value/MaxVal (see toRPCFilters); a missing
+			// bound is open-ended.
+			fMin := math.Inf(-1)
+			if filter.HasMin {
+				if v, err := strconv.ParseFloat(filter.Value, 64); err == nil {
+					fMin = v
+				}
+			}
+			fMax := math.Inf(1)
+			if filter.HasMax {
+				if v, err := strconv.ParseFloat(filter.MaxVal, 64); err == nil {
+					fMax = v
+				}
+			}
+			out[i] = FilterRangeFloat(filter.Key, fMin, fMax)
+		case filterRangeInt:
+			iMin := int64(math.MinInt64)
+			if filter.HasMin {
+				if v, err := strconv.ParseInt(filter.Value, 10, 64); err == nil {
+					iMin = v
+				}
+			}
+			iMax := int64(math.MaxInt64)
+			if filter.HasMax {
+				if v, err := strconv.ParseInt(filter.MaxVal, 10, 64); err == nil {
+					iMax = v
+				}
+			}
+			out[i] = FilterRangeInt(filter.Key, iMin, iMax)
 		default:
 			out[i] = Filter(filter.Key, filter.Value)
 		}
@@ -1080,14 +1138,17 @@ func (s *transportServer) pullEntries(req RPCPullEntriesRequest) (RPCPullEntries
 	return toRPCPullEntriesResponse(pr), nil
 }
 
-func (s *transportServer) pullEntriesBlocking(req RPCPullEntriesRequest, wait time.Duration) (RPCPullEntriesResponse, error) {
+func (s *transportServer) pullEntriesBlocking(ctx context.Context, req RPCPullEntriesRequest, wait time.Duration) (RPCPullEntriesResponse, error) {
 	if err := s.authorize(req.Token); err != nil {
 		return RPCPullEntriesResponse{}, err
 	}
 	if s.db.streamer == nil {
 		return RPCPullEntriesResponse{}, errStreamerUnavailable
 	}
-	pr := s.db.streamer.PullBlocking(req.Collection, req.SinceClock, req.MaxEntries, wait)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pr := s.db.streamer.PullBlockingContext(ctx, req.Collection, req.SinceClock, req.MaxEntries, wait)
 	return toRPCPullEntriesResponse(pr), nil
 }
 

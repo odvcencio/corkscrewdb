@@ -119,8 +119,9 @@ type agentTokenIndex struct {
 // newAgentTokenIndex precomputes token byte slices and HMAC-SHA256
 // digests for every agent. Empty tokens are skipped: they could never
 // match because bearerToken rejects an empty bearer. If two agents
-// were configured with the same token, one entry wins — configurations
-// must not duplicate tokens across agents. It panics if crypto/rand is
+// are configured with the same token, construction panics (fail
+// closed at startup) rather than silently attributing the token to
+// one of them. It panics if crypto/rand is
 // unavailable rather than falling back to a predictable key (fail
 // closed at startup, before the handler can serve traffic).
 func newAgentTokenIndex(tokens map[string]string) agentTokenIndex {
@@ -134,6 +135,9 @@ func newAgentTokenIndex(tokens map[string]string) agentTokenIndex {
 		}
 		entry := agentTokenEntry{name: name, token: []byte(tok)}
 		entry.mac = idx.mac(entry.token)
+		if existing, dup := idx.byMAC[entry.mac]; dup {
+			panic(fmt.Sprintf("memory: AgentAuth: duplicate token configured for agents %q and %q", existing.name, name))
+		}
 		idx.byMAC[entry.mac] = entry
 	}
 	return idx

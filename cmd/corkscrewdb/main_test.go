@@ -845,3 +845,211 @@ func TestOffloadRestoreOnEmptyStartupIntegration(t *testing.T) {
 		t.Fatalf("restored history = %+v, want seeded entry", history)
 	}
 }
+
+func TestOffloadNewSSEGCSKMSStorageAndPruneValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    serverOpts
+		wantErr string
+	}{
+		{name: "s3 sse with bucket is ok", opts: serverOpts{OffloadS3Bucket: "cold", OffloadS3SSE: "aws:kms", OffloadS3KMSKeyID: "arn:aws:kms:us-east-1:111:key/abc", OffloadS3StorageClass: "STANDARD_IA"}},
+		{name: "s3 sse without bucket fails", opts: serverOpts{OffloadS3SSE: "AES256"}, wantErr: "-offload-s3-bucket is required when -offload-s3-sse is set"},
+		{name: "s3 kms key without bucket fails", opts: serverOpts{OffloadS3KMSKeyID: "key-123"}, wantErr: "-offload-s3-bucket is required when -offload-s3-kms-key-id is set"},
+		{name: "s3 storage class without bucket fails", opts: serverOpts{OffloadS3StorageClass: "STANDARD_IA"}, wantErr: "-offload-s3-bucket is required when -offload-s3-storage-class is set"},
+		{name: "gcs kms key with bucket is ok", opts: serverOpts{OffloadGCSBucket: "cold", OffloadGCSKMSKey: "projects/p/locations/l/keyRings/r/cryptoKeys/k", OffloadGCSStorageClass: "NEARLINE"}},
+		{name: "gcs kms key without bucket fails", opts: serverOpts{OffloadGCSKMSKey: "projects/p/locations/l/keyRings/r/cryptoKeys/k"}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-kms-key is set"},
+		{name: "gcs storage class without bucket fails", opts: serverOpts{OffloadGCSStorageClass: "NEARLINE"}, wantErr: "-offload-gcs-bucket is required when -offload-gcs-storage-class is set"},
+		{name: "prune remote with fs backend is ok", opts: serverOpts{OffloadDir: "/tmp/cold", OffloadPruneRemote: true}},
+		{name: "prune remote with s3 backend is ok", opts: serverOpts{OffloadS3Bucket: "cold", OffloadPruneRemote: true}},
+		{name: "prune remote without backend fails", opts: serverOpts{OffloadPruneRemote: true}, wantErr: "-offload-prune-remote requires an offload backend"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateOffloadFlags(tc.opts)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestOffloadNewBackendFlagsConstruction(t *testing.T) {
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_ACCESS_KEY_ID", "")
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_SECRET_ACCESS_KEY", "")
+	t.Setenv("CORKSCREWDB_OFFLOAD_S3_SESSION_TOKEN", "")
+
+	s3Backend, err := buildOffloadBackend(serverOpts{
+		OffloadS3Bucket:       "cold-bucket",
+		OffloadS3SSE:          "aws:kms",
+		OffloadS3KMSKeyID:     "arn:aws:kms:us-east-1:111:key/abc",
+		OffloadS3StorageClass: "STANDARD_IA",
+		OffloadPruneRemote:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3 backend with SSE/KMS/storage-class: %v", err)
+	}
+	if _, ok := s3Backend.(*offload.S3Backend); !ok {
+		t.Fatalf("s3 backend type = %T, want *offload.S3Backend", s3Backend)
+	}
+
+	gcsBackend, err := buildOffloadBackend(serverOpts{
+		OffloadGCSBucket:       "cold-bucket",
+		OffloadGCSKMSKey:       "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+		OffloadGCSStorageClass: "NEARLINE",
+		OffloadPruneRemote:     true,
+	})
+	if err != nil {
+		t.Fatalf("gcs backend with KMS/storage-class: %v", err)
+	}
+	if _, ok := gcsBackend.(*offload.GCSBackend); !ok {
+		t.Fatalf("gcs backend type = %T, want *offload.GCSBackend", gcsBackend)
+	}
+}
+
+func TestRunServerRejectsInvalidWALSyncAndNegativeOpts(t *testing.T) {
+	for _, raw := range []string{"", "every", "on-rotate"} {
+		if _, err := parseWALSyncMode(raw); err != nil {
+			t.Fatalf("parseWALSyncMode(%q): %v", raw, err)
+		}
+	}
+	if mode, err := parseWALSyncMode("on-rotate"); err != nil || mode != corkscrewdb.WALSyncOnRotate {
+		t.Fatalf("parseWALSyncMode(on-rotate) = %v, %v; want WALSyncOnRotate", mode, err)
+	}
+	if _, err := parseWALSyncMode("bogus"); err == nil || !strings.Contains(err.Error(), "-wal-sync-mode") {
+		t.Fatalf("parseWALSyncMode(bogus) err = %v, want -wal-sync-mode error", err)
+	}
+
+	base := serverOpts{DataDir: filepath.Join(t.TempDir(), "db"), Addr: "127.0.0.1:0"}
+	cases := []struct {
+		name   string
+		mutate func(o *serverOpts)
+		want   string
+	}{
+		{name: "invalid wal sync mode", mutate: func(o *serverOpts) { o.WALSyncMode = "bogus" }, want: "-wal-sync-mode"},
+		{name: "negative checkpoint interval", mutate: func(o *serverOpts) { o.CheckpointInterval = -time.Second }, want: "-checkpoint-interval"},
+		{name: "negative replica max entries", mutate: func(o *serverOpts) { o.ReplicaMaxEntries = -1 }, want: "-replica-max-entries"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := base
+			tc.mutate(&opts)
+			err := runServer(context.Background(), opts)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runServer err = %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunServerFinalOffloadPushAfterDBClose asserts the shutdown ordering:
+// the final offload PushNow runs AFTER db.Close(), so the snapshot that
+// Close persists (and the sealed WAL) are uploaded to cold storage. With
+// the push-before-close ordering no .csdb snapshot would exist in the
+// cold dir at push time (the periodic sweep runs every 5m by default).
+// It also covers -offload-prune-remote end to end: a stale remote object
+// absent from the final committed manifest is pruned.
+func TestRunServerFinalOffloadPushAfterDBClose(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "db")
+	coldDir := t.TempDir()
+
+	// Seed a superseded remote object that the final prune must remove.
+	stalePath := filepath.Join(coldDir, "collections", "docs", "snapshot-00000.csdb")
+	if err := os.MkdirAll(filepath.Dir(stalePath), 0o755); err != nil {
+		t.Fatalf("mkdir stale seed: %v", err)
+	}
+	if err := os.WriteFile(stalePath, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("seed stale remote object: %v", err)
+	}
+
+	readyCh := make(chan net.Addr, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runServer(ctx, serverOpts{
+			DataDir:            dataDir,
+			Addr:               "127.0.0.1:0",
+			OffloadDir:         coldDir,
+			OffloadPruneRemote: true,
+			ReadyCh:            readyCh,
+		})
+	}()
+
+	var addr net.Addr
+	select {
+	case addr = <-readyCh:
+	case err := <-runDone:
+		t.Fatalf("runServer exited before ready: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("runServer never reported ready")
+	}
+
+	client, err := corkscrewdb.Connect(addr.String())
+	if err != nil {
+		t.Fatalf("connect server: %v", err)
+	}
+	if err := client.Collection("docs").Put("doc-1", corkscrewdb.Entry{Text: "shutdown offload"}); err != nil {
+		client.Close()
+		t.Fatalf("put doc: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close client: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("runServer shutdown err = %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("runServer did not exit within 15s after cancel")
+	}
+
+	// The final push (after Close) must have uploaded a .csdb snapshot.
+	var snapshots []string
+	err = filepath.WalkDir(coldDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".csdb") {
+			snapshots = append(snapshots, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk cold dir: %v", err)
+	}
+	// The stale seeded snapshot is pruned, so every remaining .csdb is a
+	// real shutdown snapshot.
+	if len(snapshots) == 0 {
+		t.Fatal("no .csdb snapshot in cold storage after shutdown: final PushNow did not run after db.Close()")
+	}
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("stale remote object still present after prune-remote shutdown (stat err = %v)", err)
+	}
+
+	manifestData, err := os.ReadFile(filepath.Join(coldDir, offload.ManifestKey))
+	if err != nil {
+		t.Fatalf("read offload manifest: %v", err)
+	}
+	var man offload.Manifest
+	if err := json.Unmarshal(manifestData, &man); err != nil {
+		t.Fatalf("parse offload manifest: %v", err)
+	}
+	foundSnapshot := false
+	for _, e := range man.Objects {
+		if strings.HasSuffix(e.Key, ".csdb") {
+			foundSnapshot = true
+		}
+	}
+	if !foundSnapshot {
+		t.Fatalf("offload manifest has no .csdb entry: %+v", man.Objects)
+	}
+}

@@ -18,6 +18,9 @@ import (
 type AdminHandler struct {
 	clients *DBClients
 	logger  *log.Logger
+	// mu serializes registry read-modify-write (appendRegistry) so
+	// concurrent POST /admin/collections cannot lose entries.
+	mu sync.Mutex
 }
 
 // systemCollectionName is the well-known collection that carries admin
@@ -215,6 +218,11 @@ func (e *adminInternalError) Error() string { return e.msg }
 // registry is stored as a JSON array of strings in the agent-memory
 // collection. A missing registry is treated as empty.
 func (h *AdminHandler) appendRegistry(name string) error {
+	// Serialize the read-modify-write: two concurrent creates reading
+	// the same registry would otherwise both append and the second
+	// Put would clobber the first registration.
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	coll := h.clients.WriteClient().Collection(systemCollectionName)
 	names, err := h.readRegistry()
 	if err != nil {

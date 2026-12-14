@@ -255,3 +255,31 @@ func TestExtractCodeEntitiesASTCacheHit(t *testing.T) {
 		t.Fatal("cache returned shared slice to caller")
 	}
 }
+
+func TestExtractCodeEntitiesASTCachePreservesSource(t *testing.T) {
+	src := []byte(sampleGoLockSource)
+	withoutSrc, err := extractCodeEntities("pkg/cache_source_order.go", src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withoutSrc) < 3 {
+		t.Fatalf("expected >= 3 entities without source, got %d", len(withoutSrc))
+	}
+	for i, e := range withoutSrc {
+		if e.Source != "" {
+			t.Fatalf("expected empty Source when includeSource=false at %d, got %q", i, e.Source)
+		}
+	}
+	withSrc, err := extractCodeEntities("pkg/cache_source_order.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withSrc) < 3 {
+		t.Fatalf("expected >= 3 entities with source, got %d", len(withSrc))
+	}
+	for i, e := range withSrc {
+		if strings.TrimSpace(e.Source) == "" {
+			t.Fatalf("expected non-empty Source when includeSource=true at %d", i)
+		}
+	}
+}
