@@ -1122,6 +1122,9 @@ func normalizeTransportError(err error) error {
 	case codes.PermissionDenied:
 		return fmt.Errorf("%w: %s", ErrWrongOwner, st.Message())
 	default:
+		if st.Message() == ErrReadOnly.Error() {
+			return ErrReadOnly
+		}
 		return errors.New(st.Message())
 	}
 }

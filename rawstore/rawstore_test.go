@@ -230,3 +230,99 @@ func TestGetIntegrityIsTyped(t *testing.T) {
 		t.Fatalf("integrity error wrongly classified as not-found: %v", err)
 	}
 }
+
+func TestOpenReadOnly(t *testing.T) {
+	// 1. Non-existent directory: succeeds without creating it; reads return ErrNotFound; writes return ErrReadOnly.
+	missing := filepath.Join(t.TempDir(), "missing-raw")
+	roMissing, err := OpenReadOnly(missing)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(missing): %v", err)
+	}
+	if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+		t.Fatalf("OpenReadOnly created missing directory %q: statErr=%v", missing, statErr)
+	}
+	absent := make([]byte, 32)
+	if _, err := roMissing.Get(absent); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get on missing store err = %v, want ErrNotFound", err)
+	}
+	if _, err := roMissing.Put(floatBytes(1, 2)); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("Put on read-only store err = %v, want ErrReadOnly", err)
+	}
+	if _, err := roMissing.PutBatch([][]byte{floatBytes(3, 4)}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("PutBatch on read-only store err = %v, want ErrReadOnly", err)
+	}
+	if _, err := roMissing.PutBatch(nil); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("PutBatch(nil) on read-only store err = %v, want ErrReadOnly", err)
+	}
+	if err := roMissing.GC(nil); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("GC on read-only store err = %v, want ErrReadOnly", err)
+	}
+	if err := roMissing.Close(); err != nil {
+		t.Fatalf("Close on read-only missing store: %v", err)
+	}
+
+	// 2. Populated directory with read-only permissions (0444 files, 0555 dir).
+	dir := filepath.Join(t.TempDir(), "populated-raw")
+	rw, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	v := floatBytes(10, 20, 30, 40)
+	k, err := rw.Put(v)
+	if err != nil {
+		t.Fatalf("rw.Put: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw.Close: %v", err)
+	}
+
+	if os.Geteuid() != 0 {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		var files []string
+		for _, e := range entries {
+			if !e.IsDir() {
+				p := filepath.Join(dir, e.Name())
+				if err := os.Chmod(p, 0o444); err != nil {
+					t.Fatalf("Chmod file %s: %v", p, err)
+				}
+				files = append(files, p)
+			}
+		}
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatalf("Chmod dir: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o755)
+			for _, p := range files {
+				_ = os.Chmod(p, 0o644)
+			}
+		})
+	}
+
+	ro, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(populated): %v", err)
+	}
+	got, err := ro.Get(k)
+	if err != nil {
+		t.Fatalf("ro.Get: %v", err)
+	}
+	if !bytes.Equal(got, v) {
+		t.Fatalf("ro.Get mismatch: got %x want %x", got, v)
+	}
+	if _, err := ro.Put(floatBytes(5, 6)); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("ro.Put err = %v, want ErrReadOnly", err)
+	}
+	if _, err := ro.PutBatch([][]byte{floatBytes(7, 8)}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("ro.PutBatch err = %v, want ErrReadOnly", err)
+	}
+	if err := ro.GC(map[string]struct{}{string(k): {}}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("ro.GC err = %v, want ErrReadOnly", err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatalf("ro.Close: %v", err)
+	}
+}

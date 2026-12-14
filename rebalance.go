@@ -51,6 +51,9 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 	if db.isClosed() {
 		return errors.New("corkscrewdb: database is closed")
 	}
+	if db.readOnly {
+		return ErrReadOnly
+	}
 
 	l1, err := db.normalizeClusterRebalanceShards(shards)
 	if err != nil {
@@ -302,6 +305,9 @@ func (db *DB) ForceAbortRebalance(epoch uint64) error {
 	if db.remote != nil {
 		return errors.New("corkscrewdb: remote clients cannot force-abort rebalances")
 	}
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	committed := db.committedEpoch()
 	bump := committed
 	if epoch > bump {
@@ -343,6 +349,9 @@ func (db *DB) normalizeLocalRebalanceShards(shards []ShardAssignment) ([]ShardAs
 	}
 	if db.isClosed() {
 		return nil, errors.New("corkscrewdb: database is closed")
+	}
+	if db.readOnly {
+		return nil, ErrReadOnly
 	}
 	return normalizeShardAssignments(shards)
 }
@@ -586,6 +595,9 @@ func (db *DB) queryCoordinatorDecision(coordinator string, epoch uint64) (rebala
 // orphaned rows are pruned against the (unchanged) current layout. Pruning is
 // idempotent and marks the affected collections dirty so the removal is durable.
 func (db *DB) abortRebalanceLocal(epoch uint64) error {
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	st := db.rebalanceSnapshot()
 	if st.phase == phaseCommitting && epoch <= db.committedEpoch() {
 		return ErrAlreadyCommitted
@@ -876,6 +888,9 @@ func (db *DB) ownerForLayout(collection, id string, shards []ShardAssignment, le
 // 0 is the legacy single-node RebalanceShards path (no fence). Idempotent: a
 // re-applied commit for an already-committed epoch is a no-op success.
 func (db *DB) applyShardLayout(shards []ShardAssignment, epoch uint64) error {
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	local := db.localMemberID()
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -920,6 +935,9 @@ func (db *DB) applyShardLayout(shards []ShardAssignment, epoch uint64) error {
 }
 
 func (db *DB) pruneUnownedData(shards []ShardAssignment) error {
+	if db.readOnly {
+		return ErrReadOnly
+	}
 	db.mu.RLock()
 	collections := make([]*Collection, 0, len(db.collections))
 	for _, coll := range db.collections {
@@ -949,6 +967,9 @@ func (db *DB) pruneUnownedData(shards []ShardAssignment) error {
 }
 
 func (c *Collection) removeLocalIDs(ids []string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}

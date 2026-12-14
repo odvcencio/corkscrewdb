@@ -49,7 +49,10 @@ func acquireReadFileLock(dir string) (*fileLock, error) {
 		return nil, ErrDatabaseLocked
 	}
 	lockPath := filepath.Join(dir, "LOCK")
-	f, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+	f, err := os.Open(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		f, err = os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0o644)
+	}
 	if err != nil {
 		releaseInProcessReadLock(key)
 		return nil, err

@@ -220,6 +220,9 @@ func (c *Collection) PutBatch(entries []BatchEntry) error {
 }
 
 func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -587,6 +590,9 @@ func (c *Collection) Put(id string, entry Entry) error {
 }
 
 func (c *Collection) put(id string, entry Entry, federated bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -772,6 +778,9 @@ func (c *Collection) PutMultiVector(parentID string, entry MultiVectorEntry) err
 }
 
 func (c *Collection) putVectorRequest(id string, vector []float32, cfg putVectorConfig, federated bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}
@@ -1412,6 +1421,9 @@ func (c *Collection) Delete(id string) error {
 }
 
 func (c *Collection) delete(id string, federated bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
 	if err := c.usable(); err != nil {
 		return err
 	}

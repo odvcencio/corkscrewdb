@@ -22,6 +22,7 @@ import (
 var (
 	ErrNotFound  = errors.New("rawstore: key not found")
 	ErrIntegrity = errors.New("rawstore: integrity check failed")
+	ErrReadOnly  = errors.New("rawstore: store is open read-only")
 )
 
 type location struct {
@@ -37,6 +38,7 @@ type Store struct {
 	active    *os.File
 	activeNum int
 	activeSz  int64
+	readOnly  bool
 }
 
 const maxSegmentBytes = 64 << 20
@@ -61,6 +63,23 @@ func Open(dir string) (*Store, error) {
 	}
 	if err := s.openActive(segs); err != nil {
 		return nil, err
+	}
+	return s, nil
+}
+
+// OpenReadOnly opens an existing raw store rooted at dir without creating
+// directories or segment files, scanning any existing segments into the index.
+// Mutations on the returned Store fail with ErrReadOnly.
+func OpenReadOnly(dir string) (*Store, error) {
+	s := &Store{dir: dir, index: make(map[string]location), readOnly: true}
+	segs, err := listSegments(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, num := range segs {
+		if err := s.scanSegment(num); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -133,6 +152,9 @@ func (s *Store) scanSegment(num int) error {
 // Put writes the raw bytes content-addressed by blake3-256, fsyncs, and
 // returns the key. A duplicate key is a no-op (dedup).
 func (s *Store) Put(raw []byte) ([]byte, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
 	sum := blake3.Sum256(raw)
 	key := sum[:]
 	s.mu.Lock()
@@ -165,6 +187,9 @@ func (s *Store) Put(raw []byte) ([]byte, error) {
 // single coalesced write and single fsync per touched segment, returning the
 // content hashes in input order. Duplicate blobs are deduplicated cleanly.
 func (s *Store) PutBatch(raws [][]byte) ([][]byte, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
 	if len(raws) == 0 {
 		return nil, nil
 	}
@@ -270,6 +295,9 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 // only after the new snapshot is durably renamed. It rewrites live blobs into a
 // fresh segment, then removes the old ones.
 func (s *Store) GC(reachable map[string]struct{}) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	oldSegs, err := listSegments(s.dir)

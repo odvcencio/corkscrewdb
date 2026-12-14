@@ -141,10 +141,19 @@ func NewDBApplier(db *DB) (*DBApplier, error) {
 	if db == nil {
 		return nil, errors.New("corkscrewdb: nil database")
 	}
+	if db.readOnly {
+		return nil, ErrReadOnly
+	}
 	return &DBApplier{db: db}, nil
 }
 
 func (a *DBApplier) ApplyReplicatedEntry(collection string, entry replica.Entry) error {
+	if a == nil || a.db == nil {
+		return errors.New("corkscrewdb: nil database")
+	}
+	if a.db.readOnly {
+		return ErrReadOnly
+	}
 	// Reconstruct a Version directly from the transmitted codes and apply it via
 	// the same loadVersion -> applyVersionLocked path WAL replay uses. NO
 	// re-quantization: the codes are inserted verbatim. Idempotent: applyVersionLocked
@@ -201,6 +210,12 @@ func (db *DB) collectionSparseCompatible(name string) bool {
 }
 
 func (a *DBApplier) ApplySnapshot(data replica.SnapshotData) error {
+	if a == nil || a.db == nil {
+		return errors.New("corkscrewdb: nil database")
+	}
+	if a.db.readOnly {
+		return ErrReadOnly
+	}
 	// Pin bitWidth + seed so the codes are meaningful on the follower (§2.1).
 	// The quantizer seed is set directly rather than via WithQuantizerSeed
 	// because generateSeed() yields full-range int64 values (often negative),

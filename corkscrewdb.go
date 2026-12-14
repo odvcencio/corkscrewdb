@@ -1531,7 +1531,13 @@ func (db *DB) newCollection(name string, meta collectionMeta) (*Collection, erro
 	}
 	// Open the raw store only for coldRaw mode. Skip for coldNone and coldRecompute.
 	if tier == coldRaw {
-		store, err := rawstore.Open(db.rawStoreDir(name))
+		var store *rawstore.Store
+		var err error
+		if db.readOnly {
+			store, err = rawstore.OpenReadOnly(db.rawStoreDir(name))
+		} else {
+			store, err = rawstore.Open(db.rawStoreDir(name))
+		}
 		if err != nil {
 			if manager != nil {
 				_ = manager.Close()

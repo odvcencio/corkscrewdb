@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -302,4 +304,157 @@ func TestReadOnlyMutationsRejected(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, hits)
 	require.Equal(t, "doc-golang", hits[0].ID)
+}
+
+func TestReadOnlyColdRawPermissionsAndGetRaw(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ro-perms.csdb")
+	rw, err := Open(dir, WithProvider(&mockProvider{dim: 16}))
+	require.NoError(t, err)
+
+	// Default coldRaw collection with exact rerank enabled (exercises rawstore.Get).
+	coll := rw.Collection("docs", WithBitWidth(4), WithAutoBM25(), WithRerank(4))
+	require.NoError(t, coll.Err())
+	require.NoError(t, coll.Put("doc-golang", Entry{
+		Text:     "golang concurrency patterns goroutines channels workers",
+		Metadata: map[string]string{"topic": "go"},
+	}))
+	require.NoError(t, coll.Put("doc-python", Entry{
+		Text:     "python data pipelines pandas transformations dataframe",
+		Metadata: map[string]string{"topic": "python"},
+	}))
+
+	// Second coldRaw collection whose raw/ directory is removed before OpenReadOnly.
+	emptyRawColl := rw.Collection("emptyraw", WithBitWidth(4))
+	require.NoError(t, emptyRawColl.Err())
+	require.NoError(t, rw.Close())
+
+	removedRawDir := filepath.Join(dir, "collections", "emptyraw", "raw")
+	require.NoError(t, os.RemoveAll(removedRawDir))
+
+	// Lock down permissions across the DB tree (files 0444, dirs bottom-up 0555)
+	// to prove OpenReadOnly performs zero writes or directory creations.
+	if os.Geteuid() != 0 {
+		var files []string
+		var dirs []string
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				dirs = append(dirs, p)
+			} else {
+				files = append(files, p)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+
+		for _, f := range files {
+			require.NoError(t, os.Chmod(f, 0o444))
+		}
+		for i := len(dirs) - 1; i >= 0; i-- {
+			require.NoError(t, os.Chmod(dirs[i], 0o555))
+		}
+		t.Cleanup(func() {
+			for _, d := range dirs {
+				_ = os.Chmod(d, 0o755)
+			}
+			for _, f := range files {
+				_ = os.Chmod(f, 0o644)
+			}
+		})
+	}
+
+	ro, err := OpenReadOnly(dir, WithProvider(&mockProvider{dim: 16}))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ro.Close()) }()
+
+	roDocs := ro.Collection("docs")
+	require.NoError(t, roDocs.Err())
+
+	hits, err := roDocs.Search("golang concurrency", 2)
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+
+	hits, err = roDocs.SearchBM25("golang", 2)
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+	require.Equal(t, "doc-golang", hits[0].ID)
+
+	hits, err = roDocs.SearchMulti(MultiQuery{Text: "golang concurrency"}, 2)
+	require.NoError(t, err)
+	require.NotEmpty(t, hits)
+
+	hist, err := roDocs.History("doc-golang")
+	require.NoError(t, err)
+	require.Len(t, hist, 1)
+
+	require.NoError(t, ro.Close())
+
+	_, statErr := os.Stat(removedRawDir)
+	require.True(t, os.IsNotExist(statErr), "OpenReadOnly recreated missing raw dir %q: %v", removedRawDir, statErr)
+}
+
+func TestReadOnlyRebalanceReplicateAndGRPCMutationsRejected(t *testing.T) {
+	dir := seedReadOnlyTestDB(t)
+
+	ro, err := openReadOnlyTestDB(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ro.Close()) }()
+
+	coll := ro.Collection("docs")
+	require.NoError(t, coll.Err())
+
+	_, err = coll.PutCodeFile("main.go", []byte("package main\nfunc hello() {}\n"), nil)
+	require.True(t, errors.Is(err, ErrReadOnly), "PutCodeFile: err=%v, want ErrReadOnly", err)
+
+	err = coll.PutMultiVector("mv-1", MultiVectorEntry{
+		Text:     "parent",
+		Children: []MultiVectorChild{{ID: "c1", Vector: make([]float32, 16)}},
+	})
+	require.True(t, errors.Is(err, ErrReadOnly), "PutMultiVector: err=%v, want ErrReadOnly", err)
+
+	shard := ShardAssignment{ID: "s0", Owner: LocalShardOwner, Start: 0, End: ^uint64(0)}
+	require.True(t, errors.Is(ro.RebalanceShards(shard), ErrReadOnly), "RebalanceShards: want ErrReadOnly")
+	require.True(t, errors.Is(ro.OrchestrateRebalance(shard), ErrReadOnly), "OrchestrateRebalance: want ErrReadOnly")
+	require.True(t, errors.Is(ro.ForceAbortRebalance(1), ErrReadOnly), "ForceAbortRebalance: want ErrReadOnly")
+
+	_, err = NewDBApplier(ro)
+	require.True(t, errors.Is(err, ErrReadOnly), "NewDBApplier: err=%v, want ErrReadOnly", err)
+
+	// Serve the read-only DB over gRPC and verify reads succeed while mutations reject with ErrReadOnly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- ro.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-serveErrCh
+	})
+
+	client, err := Connect(ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	require.NoError(t, checkReadOnlyTestDB(client))
+
+	remoteDocs := client.Collection("docs")
+	require.NoError(t, remoteDocs.Err())
+
+	require.True(t, errors.Is(remoteDocs.Put("grpc-doc", Entry{Text: "hello"}), ErrReadOnly),
+		"gRPC Put: want ErrReadOnly")
+	require.True(t, errors.Is(remoteDocs.PutBatch([]BatchEntry{{ID: "grpc-batch", Text: "hello"}}), ErrReadOnly),
+		"gRPC PutBatch: want ErrReadOnly")
+	require.True(t, errors.Is(remoteDocs.PutVector("grpc-vec", make([]float32, 16)), ErrReadOnly),
+		"gRPC PutVector: want ErrReadOnly")
+	require.True(t, errors.Is(remoteDocs.Delete("doc-golang"), ErrReadOnly),
+		"gRPC Delete: want ErrReadOnly")
+	require.True(t, errors.Is(client.DropCollection("docs"), ErrReadOnly),
+		"gRPC DropCollection: want ErrReadOnly")
+
+	remoteNew := client.Collection("grpc-newcoll")
+	require.True(t, errors.Is(remoteNew.Err(), ErrReadOnly),
+		"gRPC Collection(newcoll).Err() = %v, want ErrReadOnly", remoteNew.Err())
 }
