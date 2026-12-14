@@ -68,10 +68,19 @@ func providerBackendFingerprint(enc *encoder) string {
 
 type encoder struct {
 	provider EmbeddingProvider
+	// roleAware caches the roleAwareProvider capability probe done once in
+	// newEncoder, instead of a type assertion on every EncodeQuery /
+	// EncodeDocument / EncodeDocuments call. Nil when provider does not
+	// implement roleAwareProvider (including a nil provider).
+	roleAware roleAwareProvider
 }
 
 func newEncoder(provider EmbeddingProvider) *encoder {
-	return &encoder{provider: provider}
+	enc := &encoder{provider: provider}
+	if provider != nil {
+		enc.roleAware, _ = provider.(roleAwareProvider)
+	}
+	return enc
 }
 
 func (e *encoder) Encode(text string) ([]float32, error) {
@@ -92,8 +101,8 @@ func (e *encoder) EncodeQuery(text string) ([]float32, error) {
 	if e.provider == nil {
 		return nil, errors.New("corkscrewdb: no embedding provider configured")
 	}
-	if rp, ok := e.provider.(roleAwareProvider); ok {
-		return rp.EncodeQuery(text)
+	if e.roleAware != nil {
+		return e.roleAware.EncodeQuery(text)
 	}
 	return e.provider.Encode(text)
 }
@@ -102,8 +111,8 @@ func (e *encoder) EncodeDocument(text string) ([]float32, error) {
 	if e.provider == nil {
 		return nil, errors.New("corkscrewdb: no embedding provider configured")
 	}
-	if rp, ok := e.provider.(roleAwareProvider); ok {
-		return rp.EncodeDocument(text)
+	if e.roleAware != nil {
+		return e.roleAware.EncodeDocument(text)
 	}
 	return e.provider.Encode(text)
 }
@@ -112,8 +121,8 @@ func (e *encoder) EncodeDocuments(texts []string) ([][]float32, error) {
 	if e.provider == nil {
 		return nil, errors.New("corkscrewdb: no embedding provider configured")
 	}
-	if rp, ok := e.provider.(roleAwareProvider); ok {
-		return rp.EncodeDocuments(texts)
+	if e.roleAware != nil {
+		return e.roleAware.EncodeDocuments(texts)
 	}
 	return e.provider.EncodeBatch(texts)
 }

@@ -1,6 +1,8 @@
 package corkscrewdb
 
 import (
+	"bytes"
+	"container/heap"
 	"errors"
 	"fmt"
 	"path"
@@ -51,7 +53,7 @@ func normalizeEntityFilePath(p string) string {
 }
 
 func buildLineStarts(src []byte) []uint32 {
-	starts := make([]uint32, 1, 64)
+	starts := make([]uint32, 1, bytes.Count(src, entityLineBreak)+1)
 	starts[0] = 0
 	for i, b := range src {
 		if b == '\n' {
@@ -74,10 +76,92 @@ func lineForByte(lineStarts []uint32, offset uint32) uint32 {
 	return uint32(idx)
 }
 
+var entityLineBreak = []byte{'\n'}
+
+// cachedEntityParser holds per-language gotreesitter state reused across
+// extractions: a ParserPool (parsing), the compiled TagsQuery, and — for
+// languages whose external scanner needs a TokenSourceFactory — a sync.Pool
+// of Tagger instances (a single Tagger is not goroutine-safe because it
+// reuses its matches buffer, so taggers are checked out exclusively).
+type cachedEntityParser struct {
+	pool          *gotreesitter.ParserPool
+	query         *gotreesitter.Query // compiled TagsQuery; nil if none/uncompilable
+	taggerPool    sync.Pool           // *gotreesitter.Tagger; only when tokenFactory != nil
+	tokenFactory  gotreesitter.TokenSourceFactory
+	entryName     string
+}
+
+var entityParsers sync.Map // map[string]*cachedEntityParser, keyed by entry.Name
+
+func cachedParserFor(entry *grammars.LangEntry, fallbackKey string) *cachedEntityParser {
+	key := entry.Name
+	if key == "" {
+		key = fallbackKey
+	}
+	if v, ok := entityParsers.Load(key); ok {
+		return v.(*cachedEntityParser)
+	}
+	lang := entry.Language()
+	cp := &cachedEntityParser{
+		pool:      gotreesitter.NewParserPool(lang),
+		entryName: entry.Name,
+	}
+	if entry.TokenSourceFactory != nil {
+		cp.tokenFactory = func(source []byte) (gotreesitter.TokenSource, error) {
+			return entry.TokenSourceFactory(source, lang), nil
+		}
+		cp.taggerPool.New = func() any {
+			var opts []gotreesitter.TaggerOption
+			if cp.tokenFactory != nil {
+				opts = append(opts, gotreesitter.WithTaggerTokenSourceFactory(func(source []byte) gotreesitter.TokenSource {
+					ts, _ := cp.tokenFactory(source)
+					return ts
+				}))
+			}
+			tg, tgErr := gotreesitter.NewTagger(lang, entry.TagsQuery, opts...)
+			if tgErr != nil {
+				return nil
+			}
+			return tg
+		}
+	} else if entry.TagsQuery != "" {
+		if q, qErr := gotreesitter.NewQuery(entry.TagsQuery, lang); qErr == nil {
+			cp.query = q
+		}
+	}
+	actual, _ := entityParsers.LoadOrStore(key, cp)
+	return actual.(*cachedEntityParser)
+}
+
+// sourceLineCount returns the number of lines in src using a single
+// bytes.Count scan (no line-start table allocation).
+func sourceLineCount(src []byte) uint32 {
+	if len(src) == 0 {
+		return 0
+	}
+	n := bytes.Count(src, entityLineBreak)
+	if src[len(src)-1] != '\n' {
+		n++
+	}
+	return uint32(n)
+}
+
+// lineAtByte returns the 1-based line containing byte offset in src.
+func lineAtByte(src []byte, offset uint32) uint32 {
+	if offset > uint32(len(src)) {
+		offset = uint32(len(src))
+	}
+	return uint32(bytes.Count(src[:offset], entityLineBreak)) + 1
+}
+
 // ExtractCodeEntities parses src using gotreesitter (language auto-detected from
 // filePath) and extracts language-neutral AST definition entities with stable
 // keys, qualified names, byte spans, and 1-based line numbers.
 func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
+	return extractCodeEntities(filePath, src, true)
+}
+
+func extractCodeEntities(filePath string, src []byte, includeSource bool) ([]CodeEntity, error) {
 	cleanPath := normalizeEntityFilePath(filePath)
 	if cleanPath == "" || len(src) == 0 {
 		return nil, nil
@@ -86,7 +170,14 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 	if entry == nil {
 		return nil, nil
 	}
-	tree, err := entry.Parse(src)
+	cp := cachedParserFor(entry, cleanPath)
+	var tree *gotreesitter.Tree
+	var err error
+	if cp.tokenFactory != nil {
+		tree, err = cp.pool.ParseWithTokenSourceFactory(src, cp.tokenFactory)
+	} else {
+		tree, err = cp.pool.Parse(src)
+	}
 	if tree != nil {
 		defer tree.Release()
 	}
@@ -96,28 +187,61 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 
 	spans := gotreesitter.ExtractDefinitionSpans(tree)
 	if len(spans) == 0 && entry.TagsQuery != "" {
-		var opts []gotreesitter.TaggerOption
-		if entry.TokenSourceFactory != nil {
-			lang := entry.Language()
-			opts = append(opts, gotreesitter.WithTaggerTokenSourceFactory(func(source []byte) gotreesitter.TokenSource {
-				return entry.TokenSourceFactory(source, lang)
-			}))
-		}
-		if tg, tgErr := gotreesitter.NewTagger(entry.Language(), entry.TagsQuery, opts...); tgErr == nil {
-			tags := tg.TagTree(tree)
-			for _, tag := range tags {
-				if !strings.HasPrefix(tag.Kind, "definition.") {
+		if cp.tokenFactory != nil {
+			if tg, _ := cp.taggerPool.Get().(*gotreesitter.Tagger); tg != nil {
+				for _, tag := range tg.TagTree(tree) {
+					if !strings.HasPrefix(tag.Kind, "definition.") {
+						continue
+					}
+					spans = append(spans, gotreesitter.DefinitionSpan{
+						Lang:          entry.Name,
+						Kind:          strings.TrimPrefix(tag.Kind, "definition."),
+						Name:          tag.Name,
+						StartByte:     tag.Range.StartByte,
+						EndByte:       tag.Range.EndByte,
+						NameStartByte: tag.NameRange.StartByte,
+						NameEndByte:   tag.NameRange.EndByte,
+					})
+				}
+				cp.taggerPool.Put(tg)
+			}
+		} else if cp.query != nil {
+			for _, match := range cp.query.Execute(tree) {
+				var defNode, nameNode *gotreesitter.Node
+				var kind string
+				for i := range match.Captures {
+					captr := &match.Captures[i]
+					if captr.Node == nil {
+						continue
+					}
+					if strings.HasPrefix(captr.Name, "definition.") {
+						if defNode == nil {
+							defNode = captr.Node
+							kind = strings.TrimPrefix(captr.Name, "definition.")
+						}
+					} else if captr.Name == "name" && nameNode == nil {
+						nameNode = captr.Node
+					}
+				}
+				if defNode == nil {
 					continue
 				}
-				spans = append(spans, gotreesitter.DefinitionSpan{
+				sp := gotreesitter.DefinitionSpan{
 					Lang:          entry.Name,
-					Kind:          strings.TrimPrefix(tag.Kind, "definition."),
-					Name:          tag.Name,
-					StartByte:     tag.Range.StartByte,
-					EndByte:       tag.Range.EndByte,
-					NameStartByte: tag.NameRange.StartByte,
-					NameEndByte:   tag.NameRange.EndByte,
-				})
+					Kind:          kind,
+					StartByte:     defNode.StartByte(),
+					EndByte:       defNode.EndByte(),
+					NameStartByte: defNode.StartByte(),
+					NameEndByte:   defNode.EndByte(),
+				}
+				if nameNode != nil {
+					sp.NameStartByte = nameNode.StartByte()
+					sp.NameEndByte = nameNode.EndByte()
+					if int(sp.NameStartByte) <= len(src) && int(sp.NameEndByte) <= len(src) && sp.NameEndByte >= sp.NameStartByte {
+						sp.Name = string(src[sp.NameStartByte:sp.NameEndByte])
+					}
+				}
+				spans = append(spans, sp)
 			}
 		}
 	}
@@ -161,7 +285,7 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 		}
 		name := strings.TrimSpace(sp.Name)
 		if name == "" {
-			name = fmt.Sprintf("anon_B%d", start)
+			name = "anon_B" + strconv.Itoa(int(start))
 		}
 
 		// Pop stack entries that do not strictly enclose this span.
@@ -194,9 +318,9 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 		baseKey := kind + ":" + qualName
 		key := baseKey
 		if keyCounts[baseKey] > 0 {
-			key = fmt.Sprintf("%s@L%d", baseKey, startLine)
+			key = baseKey + "@L" + strconv.Itoa(int(startLine))
 			if keyCounts[key] > 0 {
-				key = fmt.Sprintf("%s@B%d", baseKey, start)
+				key = baseKey + "@B" + strconv.Itoa(int(start))
 			}
 		}
 		keyCounts[baseKey]++
@@ -221,7 +345,9 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 			NameEndByte:   sp.NameEndByte,
 			StartLine:     startLine,
 			EndLine:       endLine,
-			Source:        string(src[start:end]),
+		}
+		if includeSource {
+			ce.Source = string(src[start:end])
 		}
 		entities = append(entities, ce)
 		stack = append(stack, ce)
@@ -232,21 +358,29 @@ func ExtractCodeEntities(filePath string, src []byte) ([]CodeEntity, error) {
 // ResolveCodeEntityAtOffset resolves the tightest AST definition entity
 // enclosing byteOffset in filePath/src.
 func ResolveCodeEntityAtOffset(filePath string, src []byte, byteOffset uint32) (CodeEntity, bool, error) {
-	entities, err := ExtractCodeEntities(filePath, src)
+	entities, err := extractCodeEntities(filePath, src, false)
 	if err != nil || len(entities) == 0 {
 		return CodeEntity{}, false, err
 	}
-	var best CodeEntity
-	found := false
-	for _, ent := range entities {
+	bestIdx := -1
+	var bestSpan uint32
+	for i := range entities {
+		ent := &entities[i]
 		if ent.StartByte <= byteOffset && byteOffset < ent.EndByte {
-			if !found || (ent.EndByte-ent.StartByte) <= (best.EndByte-best.StartByte) {
-				best = ent
-				found = true
+			span := ent.EndByte - ent.StartByte
+			if bestIdx < 0 || span <= bestSpan {
+				bestIdx = i
+				bestSpan = span
 			}
 		}
 	}
-	return best, found, nil
+	if bestIdx < 0 {
+		return CodeEntity{}, false, nil
+	}
+	best := entities[bestIdx]
+	// Only the winning entity pays for a Source copy.
+	best.Source = string(src[best.StartByte:best.EndByte])
+	return best, true, nil
 }
 
 // EntityLockRequest describes a request to acquire an exclusive lease on an
@@ -298,21 +432,149 @@ func (e *EntityLockConflictError) Unwrap() error { return ErrEntityLocked }
 // files so concurrent agents can work on independent functions/types in the
 // same file without whole-file contention.
 type EntityLockManager struct {
-	mu        sync.Mutex
-	leases    map[string]EntityLease // leaseID -> lease
-	byFile    map[string][]string    // filePath -> active leaseIDs
-	seq       uint64
-	lastSweep time.Time
-	nowFn     func() time.Time
+	mu         sync.Mutex
+	leases     map[string]EntityLease // leaseID -> lease
+	byFile     map[string][]string    // filePath -> active leaseIDs
+	byOwner    map[string][]string    // owner -> active leaseIDs
+	byFilePos  map[string]int         // leaseID -> index in byFile[filePath]
+	byOwnerPos map[string]int         // leaseID -> index in byOwner[owner]
+	expiry     leaseExpiryHeap        // min-heap by ExpiresAt (+ leaseID->index)
+	seq        uint64
+	lastSweep  time.Time
+	nowFn      func() time.Time
+}
+
+// leaseExpiryItem is one entry in the expiry min-heap.
+type leaseExpiryItem struct {
+	leaseID   string
+	expiresAt time.Time
+}
+
+// leaseExpiryHeap is a min-heap of lease expiries ordered by (expiresAt,
+// leaseID). The index map keeps Renew/Release/prune at O(log n) worst-case
+// (heap fix/remove) instead of scanning every lease.
+type leaseExpiryHeap struct {
+	items []leaseExpiryItem
+	index map[string]int // leaseID -> position in items
+}
+
+func (h *leaseExpiryHeap) Len() int { return len(h.items) }
+
+func (h *leaseExpiryHeap) Less(i, j int) bool {
+	if !h.items[i].expiresAt.Equal(h.items[j].expiresAt) {
+		return h.items[i].expiresAt.Before(h.items[j].expiresAt)
+	}
+	return h.items[i].leaseID < h.items[j].leaseID
+}
+
+func (h *leaseExpiryHeap) Swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	if h.index != nil {
+		h.index[h.items[i].leaseID] = i
+		h.index[h.items[j].leaseID] = j
+	}
+}
+
+func (h *leaseExpiryHeap) Push(x any) {
+	item := x.(leaseExpiryItem)
+	if h.index == nil {
+		h.index = make(map[string]int)
+	}
+	h.index[item.leaseID] = len(h.items)
+	h.items = append(h.items, item)
+}
+
+func (h *leaseExpiryHeap) Pop() any {
+	old := h.items
+	n := len(old)
+	item := old[n-1]
+	h.items = old[:n-1]
+	delete(h.index, item.leaseID)
+	return item
 }
 
 // NewEntityLockManager constructs a standalone concurrency-safe EntityLockManager.
+// NewEntityLockManager constructs a standalone concurrency-safe EntityLockManager.
 func NewEntityLockManager() *EntityLockManager {
 	return &EntityLockManager{
-		leases: make(map[string]EntityLease),
-		byFile: make(map[string][]string),
-		nowFn:  time.Now,
+		leases:     make(map[string]EntityLease),
+		byFile:     make(map[string][]string),
+		byOwner:    make(map[string][]string),
+		byFilePos:  make(map[string]int),
+		byOwnerPos: make(map[string]int),
+		expiry:     leaseExpiryHeap{index: make(map[string]int)},
+		nowFn:      time.Now,
 	}
+}
+
+func (m *EntityLockManager) ensureInitLocked() {
+	if m.leases == nil {
+		m.leases = make(map[string]EntityLease)
+	}
+	if m.byFile == nil {
+		m.byFile = make(map[string][]string)
+	}
+	if m.byOwner == nil {
+		m.byOwner = make(map[string][]string)
+	}
+	if m.byFilePos == nil {
+		m.byFilePos = make(map[string]int)
+	}
+	if m.byOwnerPos == nil {
+		m.byOwnerPos = make(map[string]int)
+	}
+	if m.expiry.index == nil {
+		m.expiry.index = make(map[string]int)
+	}
+}
+
+// pushExpiryLocked inserts or updates (heap.Fix) a lease's expiry entry.
+func (m *EntityLockManager) pushExpiryLocked(leaseID string, expiresAt time.Time) {
+	if idx, ok := m.expiry.index[leaseID]; ok {
+		m.expiry.items[idx].expiresAt = expiresAt
+		heap.Fix(&m.expiry, idx)
+		return
+	}
+	heap.Push(&m.expiry, leaseExpiryItem{leaseID: leaseID, expiresAt: expiresAt})
+}
+
+func (m *EntityLockManager) removeExpiryLocked(leaseID string) {
+	if idx, ok := m.expiry.index[leaseID]; ok {
+		heap.Remove(&m.expiry, idx)
+	}
+}
+
+func appendLeaseID(ids []string, pos map[string]int, leaseID string) []string {
+	pos[leaseID] = len(ids)
+	return append(ids, leaseID)
+}
+
+// removeLeaseID swap-removes leaseID from ids in O(1) via the position index
+// (falling back to a linear scan if the index is stale, e.g. a zero-value
+// manager with pre-populated slices).
+func removeLeaseID(ids []string, pos map[string]int, leaseID string) []string {
+	idx, ok := pos[leaseID]
+	if !ok || idx < 0 || idx >= len(ids) || ids[idx] != leaseID {
+		idx = -1
+		for i, existingID := range ids {
+			if existingID == leaseID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			delete(pos, leaseID)
+			return ids
+		}
+	}
+	last := ids[len(ids)-1]
+	ids[idx] = last
+	if last != leaseID {
+		pos[last] = idx
+	}
+	ids = ids[:len(ids)-1]
+	delete(pos, leaseID)
+	return ids
 }
 
 func (m *EntityLockManager) now() time.Time {
@@ -322,26 +584,51 @@ func (m *EntityLockManager) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (m *EntityLockManager) pruneExpiredLocked(now time.Time) {
-	if len(m.leases) > 64 && !now.Before(m.lastSweep) && now.Sub(m.lastSweep) < time.Second {
-		return
-	}
+// rebuildExpiryLocked reconstructs the heap from the leases map. It runs
+// only if the heap/leases sizes disagree (e.g. a zero-value manager whose
+// leases were populated without going through Acquire).
+func (m *EntityLockManager) rebuildExpiryLocked() {
+	items := make([]leaseExpiryItem, 0, len(m.leases))
 	for id, lease := range m.leases {
-		if !lease.ExpiresAt.After(now) {
-			m.removeLeaseLocked(id)
+		items = append(items, leaseExpiryItem{leaseID: id, expiresAt: lease.ExpiresAt})
+	}
+	m.expiry.items = items
+	m.expiry.index = make(map[string]int, len(items))
+	for i, item := range items {
+		m.expiry.index[item.leaseID] = i
+	}
+	heap.Init(&m.expiry)
+}
+
+func (m *EntityLockManager) pruneExpiredLocked(now time.Time) {
+	m.ensureInitLocked()
+	if len(m.expiry.items) != len(m.leases) {
+		m.rebuildExpiryLocked()
+	}
+	for m.expiry.Len() > 0 {
+		top := m.expiry.items[0]
+		if top.expiresAt.After(now) {
+			break
 		}
+		heap.Pop(&m.expiry)
+		lease, ok := m.leases[top.leaseID]
+		if !ok {
+			continue
+		}
+		if lease.ExpiresAt.After(now) {
+			// Stale heap entry (expiry was extended): reinsert at its live expiry.
+			heap.Push(&m.expiry, leaseExpiryItem{leaseID: top.leaseID, expiresAt: lease.ExpiresAt})
+			continue
+		}
+		m.removeLeaseLocked(top.leaseID)
 	}
 	m.lastSweep = now
 }
 
 func (m *EntityLockManager) pruneFileExpiredLocked(filePath string, now time.Time) {
-	ids := m.byFile[filePath]
-	for i := len(ids) - 1; i >= 0; i-- {
-		id := ids[i]
-		if lease, ok := m.leases[id]; ok && !lease.ExpiresAt.After(now) {
-			m.removeLeaseLocked(id)
-		}
-	}
+	// The global expiry heap makes per-file pruning unnecessary (and cheaper):
+	// expired leases are popped from the heap top regardless of file.
+	m.pruneExpiredLocked(now)
 }
 
 func (m *EntityLockManager) removeLeaseLocked(leaseID string) {
@@ -350,18 +637,22 @@ func (m *EntityLockManager) removeLeaseLocked(leaseID string) {
 		return
 	}
 	delete(m.leases, leaseID)
-	ids := m.byFile[lease.FilePath]
-	for i, existingID := range ids {
-		if existingID == leaseID {
-			ids[i] = ids[len(ids)-1]
-			ids = ids[:len(ids)-1]
-			break
+	m.removeExpiryLocked(leaseID)
+	if ids, ok := m.byFile[lease.FilePath]; ok {
+		ids = removeLeaseID(ids, m.byFilePos, leaseID)
+		if len(ids) == 0 {
+			delete(m.byFile, lease.FilePath)
+		} else {
+			m.byFile[lease.FilePath] = ids
 		}
 	}
-	if len(ids) == 0 {
-		delete(m.byFile, lease.FilePath)
-	} else {
-		m.byFile[lease.FilePath] = ids
+	if ids, ok := m.byOwner[lease.Owner]; ok {
+		ids = removeLeaseID(ids, m.byOwnerPos, leaseID)
+		if len(ids) == 0 {
+			delete(m.byOwner, lease.Owner)
+		} else {
+			m.byOwner[lease.Owner] = ids
+		}
 	}
 }
 
@@ -376,8 +667,15 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 		return "", "", "", 0, 0, 0, 0, fmt.Errorf("corkscrewdb: end_byte %d exceeds source length %d", endByte, len(req.Source))
 	}
 
+	// Whole-file locks ("*" or "" with no byte span) never need a parse:
+	// short-circuit before ExtractCodeEntities and count lines with a
+	// single bytes.Count scan instead of building a line-start table.
+	if len(req.Source) > 0 && (entity == "*" || (entity == "" && endByte == startByte)) {
+		return "*", "file", "", 0, uint32(len(req.Source)), 1, sourceLineCount(req.Source), nil
+	}
+
 	if len(req.Source) > 0 {
-		entities, parseErr := ExtractCodeEntities(cleanPath, req.Source)
+		entities, parseErr := extractCodeEntities(cleanPath, req.Source, false)
 		if parseErr != nil {
 			return "", "", "", 0, 0, 0, 0, fmt.Errorf("corkscrewdb: parse %s for entity lock: %w", cleanPath, parseErr)
 		}
@@ -395,13 +693,12 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 			if best != nil {
 				return best.Key, best.Kind, best.Language, best.StartByte, best.EndByte, best.StartLine, best.EndLine, nil
 			}
-			lineStarts := buildLineStarts(req.Source)
 			endOff := endByte
 			if endOff > startByte {
 				endOff--
 			}
-			return fmt.Sprintf("span:%d-%d", startByte, endByte), "span", "", startByte, endByte,
-				lineForByte(lineStarts, startByte), lineForByte(lineStarts, endOff), nil
+			return "span:" + strconv.Itoa(int(startByte)) + "-" + strconv.Itoa(int(endByte)), "span", "", startByte, endByte,
+				lineAtByte(req.Source, startByte), lineAtByte(req.Source, endOff), nil
 		}
 		hasGrammar := grammars.DetectLanguage(cleanPath) != nil
 		if entity != "" && entity != "*" && (len(entities) > 0 || hasGrammar) {
@@ -412,19 +709,11 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 			}
 			return "", "", "", 0, 0, 0, 0, fmt.Errorf("corkscrewdb: entity %q not found in %s", entity, cleanPath)
 		}
-		if (entity == "" || entity == "*") && len(req.Source) > 0 {
-			lineStarts := buildLineStarts(req.Source)
-			endOff := uint32(len(req.Source))
-			if endOff > 0 {
-				endOff--
-			}
-			return "*", "file", "", 0, uint32(len(req.Source)), 1, lineForByte(lineStarts, endOff), nil
-		}
 	}
 
 	if entity == "" {
 		if endByte > startByte {
-			entity = fmt.Sprintf("span:%d-%d", startByte, endByte)
+			entity = "span:" + strconv.Itoa(int(startByte)) + "-" + strconv.Itoa(int(endByte))
 			kind = "span"
 		} else {
 			entity = "*"
@@ -435,42 +724,52 @@ func resolveRequestedEntity(cleanPath string, req EntityLockRequest) (entityKey,
 }
 
 func matchCodeEntity(entities []CodeEntity, target string) (CodeEntity, bool, error) {
-	for _, ent := range entities {
+	// Single pass over entities, preserving the original precedence:
+	// exact Key > QualifiedName > Name. Ambiguity key lists are allocated
+	// lazily only when a second match in the same bucket is seen.
+	qualIdx, qualCount := -1, 0
+	var qualKeys []string
+	nameIdx, nameCount := -1, 0
+	var nameKeys []string
+	for i := range entities {
+		ent := &entities[i]
 		if ent.Key == target {
-			return ent, true, nil
+			return *ent, true, nil
 		}
-	}
-	var qualMatches []CodeEntity
-	for _, ent := range entities {
 		if ent.QualifiedName == target {
-			qualMatches = append(qualMatches, ent)
+			qualCount++
+			switch qualCount {
+			case 1:
+				qualIdx = i
+			case 2:
+				qualKeys = []string{entities[qualIdx].Key, ent.Key}
+			default:
+				qualKeys = append(qualKeys, ent.Key)
+			}
 		}
-	}
-	if len(qualMatches) == 1 {
-		return qualMatches[0], true, nil
-	}
-	if len(qualMatches) > 1 {
-		keys := make([]string, len(qualMatches))
-		for i, m := range qualMatches {
-			keys[i] = m.Key
-		}
-		return CodeEntity{}, false, fmt.Errorf("corkscrewdb: ambiguous entity %q (candidates: %s)", target, strings.Join(keys, ", "))
-	}
-	var nameMatches []CodeEntity
-	for _, ent := range entities {
 		if ent.Name == target {
-			nameMatches = append(nameMatches, ent)
+			nameCount++
+			switch nameCount {
+			case 1:
+				nameIdx = i
+			case 2:
+				nameKeys = []string{entities[nameIdx].Key, ent.Key}
+			default:
+				nameKeys = append(nameKeys, ent.Key)
+			}
 		}
 	}
-	if len(nameMatches) == 1 {
-		return nameMatches[0], true, nil
+	if qualCount == 1 {
+		return entities[qualIdx], true, nil
 	}
-	if len(nameMatches) > 1 {
-		keys := make([]string, len(nameMatches))
-		for i, m := range nameMatches {
-			keys[i] = m.Key
-		}
-		return CodeEntity{}, false, fmt.Errorf("corkscrewdb: ambiguous entity %q (candidates: %s)", target, strings.Join(keys, ", "))
+	if qualCount > 1 {
+		return CodeEntity{}, false, fmt.Errorf("corkscrewdb: ambiguous entity %q (candidates: %s)", target, strings.Join(qualKeys, ", "))
+	}
+	if nameCount == 1 {
+		return entities[nameIdx], true, nil
+	}
+	if nameCount > 1 {
+		return CodeEntity{}, false, fmt.Errorf("corkscrewdb: ambiguous entity %q (candidates: %s)", target, strings.Join(nameKeys, ", "))
 	}
 	return CodeEntity{}, false, nil
 }
@@ -493,21 +792,29 @@ func leasesConflict(reqEntity string, reqStart, reqEnd uint32, held EntityLease)
 		return true
 	}
 	if reqEnd > reqStart && held.EndByte > held.StartByte {
-		if reqStart < held.EndByte && held.StartByte < reqEnd {
-			return true
-		}
-		return false
+		return reqStart < held.EndByte && held.StartByte < reqEnd
 	}
 	// If either side locked by logical entity name without Source/byte spans,
 	// conflict when normalized qualified/base names refer to the same symbol.
-	if reqEntity != "" && held.Entity != "" && !strings.HasPrefix(reqEntity, "span:") && !strings.HasPrefix(held.Entity, "span:") {
+	// Zero-alloc: substring comparisons only, no "."+name concatenation.
+	if reqEntity != "" && held.Entity != "" && !isSpanEntity(reqEntity) && !isSpanEntity(held.Entity) {
 		reqBase := entityBaseName(reqEntity)
 		heldBase := entityBaseName(held.Entity)
-		if reqBase == heldBase || strings.HasSuffix(heldBase, "."+reqBase) || strings.HasSuffix(reqBase, "."+heldBase) {
+		if reqBase == heldBase || hasDotSuffix(heldBase, reqBase) || hasDotSuffix(reqBase, heldBase) {
 			return true
 		}
 	}
 	return false
+}
+
+func isSpanEntity(entity string) bool {
+	return len(entity) >= len("span:") && entity[:len("span:")] == "span:"
+}
+
+// hasDotSuffix reports strings.HasSuffix(s, "."+suffix) without allocating
+// the concatenated suffix.
+func hasDotSuffix(s, suffix string) bool {
+	return len(s) > len(suffix) && s[len(s)-len(suffix)-1] == '.' && s[len(s)-len(suffix):] == suffix
 }
 
 // Acquire claims an exclusive lease on an AST code entity (or whole file).
@@ -536,9 +843,9 @@ func (m *EntityLockManager) Acquire(req EntityLockRequest) (EntityLease, error) 
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureInitLocked()
 
 	now := m.now()
-	m.pruneFileExpiredLocked(cleanPath, now)
 	m.pruneExpiredLocked(now)
 
 	var renewID string
@@ -570,6 +877,7 @@ func (m *EntityLockManager) Acquire(req EntityLockRequest) (EntityLease, error) 
 		}
 		held.ExpiresAt = now.Add(ttl)
 		m.leases[renewID] = held
+		m.pushExpiryLocked(renewID, held.ExpiresAt)
 		return held, nil
 	}
 
@@ -590,7 +898,9 @@ func (m *EntityLockManager) Acquire(req EntityLockRequest) (EntityLease, error) 
 		ExpiresAt:  now.Add(ttl),
 	}
 	m.leases[leaseID] = lease
-	m.byFile[cleanPath] = append(m.byFile[cleanPath], leaseID)
+	m.byFile[cleanPath] = appendLeaseID(m.byFile[cleanPath], m.byFilePos, leaseID)
+	m.byOwner[owner] = appendLeaseID(m.byOwner[owner], m.byOwnerPos, leaseID)
+	m.pushExpiryLocked(leaseID, lease.ExpiresAt)
 	return lease, nil
 }
 
@@ -610,6 +920,7 @@ func (m *EntityLockManager) Renew(leaseID, owner string, ttl time.Duration) (Ent
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureInitLocked()
 
 	now := m.now()
 	m.pruneExpiredLocked(now)
@@ -627,6 +938,7 @@ func (m *EntityLockManager) Renew(leaseID, owner string, ttl time.Duration) (Ent
 	}
 	lease.ExpiresAt = now.Add(ttl)
 	m.leases[leaseID] = lease
+	m.pushExpiryLocked(leaseID, lease.ExpiresAt)
 	return lease, nil
 }
 
@@ -643,6 +955,7 @@ func (m *EntityLockManager) Release(leaseID, owner string) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureInitLocked()
 
 	now := m.now()
 	m.pruneExpiredLocked(now)
@@ -673,13 +986,15 @@ func (m *EntityLockManager) ReleaseOwner(owner string) int {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureInitLocked()
 
 	now := m.now()
 	m.pruneExpiredLocked(now)
 
+	ids := append([]string(nil), m.byOwner[owner]...)
 	removed := 0
-	for id, lease := range m.leases {
-		if lease.Owner == owner {
+	for _, id := range ids {
+		if lease, ok := m.leases[id]; ok && lease.Owner == owner {
 			m.removeLeaseLocked(id)
 			removed++
 		}
@@ -696,6 +1011,7 @@ func (m *EntityLockManager) List(filePath string) []EntityLease {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureInitLocked()
 
 	now := m.now()
 	m.pruneExpiredLocked(now)

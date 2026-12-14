@@ -2,10 +2,13 @@ package corkscrewdb
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -418,16 +421,82 @@ func deriveOpenEmbedderProviderID(artifactPath string, id eosruntime.EmbedderIde
 	return derived
 }
 
+// On-disk MLL layout: a 24-byte FileHeader (sizeof(mll.FileHeader)) whose
+// SectionCount field (uint32, little-endian) sits at the offset reported by
+// reflect for mll.FileHeader.SectionCount (16: Version+Profile+Flags and
+// padding occupy the first 8 bytes, then the 8-byte TotalFileSize),
+// followed immediately by SectionCount 64-byte directory entries, each
+// beginning with its 4-byte section tag.
+var (
+	mllFileHeaderSize = int(reflect.TypeOf(mll.FileHeader{}).Size())
+	mllSectionCountOffset = func() int {
+		if f, ok := reflect.TypeOf(mll.FileHeader{}).FieldByName("SectionCount"); ok {
+			return int(f.Offset)
+		}
+		return 16
+	}()
+)
+
+const mllSectionEntrySize = 64
+
+// readMLLSectionTags returns only the section tags from an MLL file,
+// reading the 24-byte mll.FileHeader plus the SectionCount*64-byte section
+// directory. It deliberately avoids mll.ReadFile, which loads and retains
+// the entire file in memory just to answer "is there an XSTE/XPBT section?"
+// for artifacts that may be hundreds of megabytes.
+func readMLLSectionTags(path string) ([][4]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // read-only close
+	header := make([]byte, mllFileHeaderSize)
+	if _, err := io.ReadFull(f, header); err != nil {
+		return nil, fmt.Errorf("corkscrewdb: read Eos MLL header %q: %w", path, err)
+	}
+	if mllSectionCountOffset+4 > len(header) {
+		return nil, fmt.Errorf("corkscrewdb: Eos MLL header %q too small for SectionCount", path)
+	}
+	sectionCount := binary.LittleEndian.Uint32(header[mllSectionCountOffset:])
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("corkscrewdb: stat Eos MLL %q: %w", path, err)
+	}
+	// Validate the claimed directory against the real file size before
+	// allocating for it, so a corrupt or non-MLL file cannot force a huge
+	// allocation from a garbage SectionCount.
+	if info.Size() < int64(mllFileHeaderSize) || uint64(sectionCount) > uint64(info.Size()-int64(mllFileHeaderSize))/mllSectionEntrySize {
+		return nil, fmt.Errorf("corkscrewdb: Eos MLL %q section directory (%d entries) exceeds file size %d", path, sectionCount, info.Size())
+	}
+	directory := make([]byte, int(sectionCount)*mllSectionEntrySize)
+	if _, err := io.ReadFull(f, directory); err != nil {
+		return nil, fmt.Errorf("corkscrewdb: read Eos MLL section directory %q: %w", path, err)
+	}
+	tags := make([][4]byte, int(sectionCount))
+	for i := range tags {
+		copy(tags[i][:], directory[i*mllSectionEntrySize:])
+	}
+	return tags, nil
+}
+
+func hasMLLSectionTag(tags [][4]byte, tag [4]byte) bool {
+	for _, t := range tags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
+}
+
 func isXPBTEmbedderMLL(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
 	}
-	r, err := mll.ReadFile(path)
+	tags, err := readMLLSectionTags(path)
 	if err != nil {
 		return false
 	}
-	_, ok := r.Section(mllTagXPBT)
-	return ok
+	return hasMLLSectionTag(tags, mllTagXPBT)
 }
 
 // IsUnifiedEosEmbedderMLL reports whether path is a unified single-file Eos
@@ -440,17 +509,11 @@ func isUnifiedEosEmbedderMLL(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
 	}
-	r, err := mll.ReadFile(path)
+	tags, err := readMLLSectionTags(path)
 	if err != nil {
 		return false
 	}
-	if _, ok := r.Section(mllTagXSTE); ok {
-		return true
-	}
-	if _, ok := r.Section(mllTagXPBT); ok {
-		return true
-	}
-	return false
+	return hasMLLSectionTag(tags, mllTagXSTE) || hasMLLSectionTag(tags, mllTagXPBT)
 }
 
 type eosOpenEmbedderProvider struct {
@@ -492,7 +555,9 @@ func (p *eosOpenEmbedderProvider) encodeRole(role, text string) ([]float32, erro
 	if len(vec) != p.dim {
 		return nil, fmt.Errorf("corkscrewdb: Eos embedder returned dim=%d, want %d", len(vec), p.dim)
 	}
-	return append([]float32(nil), vec...), nil
+	// Embed hands over ownership of a freshly allocated row; cloning it
+	// into a second allocation is redundant.
+	return vec, nil
 }
 
 func (p *eosOpenEmbedderProvider) encodeBatchRole(role string, texts []string) ([][]float32, error) {
@@ -503,6 +568,36 @@ func (p *eosOpenEmbedderProvider) encodeBatchRole(role string, texts []string) (
 	defer p.closeMu.RUnlock()
 	if p.closed {
 		return nil, fmt.Errorf("corkscrewdb: Eos embedder provider is closed")
+	}
+	if len(texts) == 0 {
+		return make([][]float32, 0), nil
+	}
+	// Fast path for the overwhelmingly common no-blank batch: pass texts
+	// straight to EmbedBatch with no nonblank/positions copies, and adopt
+	// its freshly allocated rows without cloning them.
+	hasBlank := false
+	for _, text := range texts {
+		if strings.TrimSpace(text) == "" {
+			hasBlank = true
+			break
+		}
+	}
+	if !hasBlank {
+		vecs, err := p.embedder.EmbedBatch(context.Background(), role, texts)
+		if err != nil {
+			return nil, err
+		}
+		if len(vecs) != len(texts) {
+			return nil, fmt.Errorf("corkscrewdb: Eos embedder batch rows=%d, want %d", len(vecs), len(texts))
+		}
+		out := make([][]float32, len(texts))
+		for i, vec := range vecs {
+			if len(vec) != p.dim {
+				return nil, fmt.Errorf("corkscrewdb: Eos embedder batch row %d dim=%d, want %d", i, len(vec), p.dim)
+			}
+			out[i] = vec
+		}
+		return out, nil
 	}
 	out := make([][]float32, len(texts))
 	nonblank := make([]string, 0, len(texts))
@@ -529,7 +624,7 @@ func (p *eosOpenEmbedderProvider) encodeBatchRole(role string, texts []string) (
 		if len(vec) != p.dim {
 			return nil, fmt.Errorf("corkscrewdb: Eos embedder batch row %d dim=%d, want %d", i, len(vec), p.dim)
 		}
-		out[positions[i]] = append([]float32(nil), vec...)
+		out[positions[i]] = vec
 	}
 	return out, nil
 }
@@ -707,12 +802,44 @@ func (p *importedBGECandidateProvider) Encode(text string) ([]float32, error) {
 	if len(vecs) != 1 || len(vecs[0]) != p.dim {
 		return nil, fmt.Errorf("corkscrewdb: imported BGE query embedding shape rows=%d dim=%d, want rows=1 dim=%d", len(vecs), firstEmbeddingDim(vecs), p.dim)
 	}
-	return append([]float32(nil), vecs[0]...), nil
+	return vecs[0], nil
 }
 
 func (p *importedBGECandidateProvider) EncodeBatch(texts []string) ([][]float32, error) {
 	if p == nil {
 		return nil, fmt.Errorf("corkscrewdb: nil imported BGE candidate provider")
+	}
+	if len(texts) == 0 {
+		return make([][]float32, 0), nil
+	}
+	// Fast path for no-blank batches: embed texts directly (no
+	// nonblank/positions copies) and adopt the freshly allocated rows
+	// without cloning them.
+	hasBlank := false
+	for _, text := range texts {
+		if strings.TrimSpace(text) == "" {
+			hasBlank = true
+			break
+		}
+	}
+	if !hasBlank {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		vecs, _, err := p.embedder.EmbedTextBatchWithRole(context.Background(), texts, eosruntime.EmbeddingRoleDocument)
+		if err != nil {
+			return nil, err
+		}
+		if len(vecs) != len(texts) {
+			return nil, fmt.Errorf("corkscrewdb: imported BGE document embedding rows=%d, want %d", len(vecs), len(texts))
+		}
+		out := make([][]float32, len(texts))
+		for i, vec := range vecs {
+			if len(vec) != p.dim {
+				return nil, fmt.Errorf("corkscrewdb: imported BGE document embedding dim=%d, want %d", len(vec), p.dim)
+			}
+			out[i] = vec
+		}
+		return out, nil
 	}
 	out := make([][]float32, len(texts))
 	nonblank := make([]string, 0, len(texts))
@@ -741,7 +868,7 @@ func (p *importedBGECandidateProvider) EncodeBatch(texts []string) ([][]float32,
 		if len(vec) != p.dim {
 			return nil, fmt.Errorf("corkscrewdb: imported BGE document embedding dim=%d, want %d", len(vec), p.dim)
 		}
-		out[positions[i]] = append([]float32(nil), vec...)
+		out[positions[i]] = vec
 	}
 	return out, nil
 }

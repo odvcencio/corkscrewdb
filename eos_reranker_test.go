@@ -129,3 +129,68 @@ func buildTestEosCrossEncoderPackage(t *testing.T) string {
 	require.NoError(t, eosruntime.ExportPretrainedBERTRerankerPackageFromDir(dir, path, "f32"))
 	return path
 }
+
+// TestEosRerankerDeduplicatesCandidatesPreservingOrder exercises the
+// duplicate-text path: identical texts are scored once, then expanded back
+// with the original candidate order preserved among equal scores.
+func TestEosRerankerDeduplicatesCandidatesPreservingOrder(t *testing.T) {
+	path := buildTestEosCrossEncoderPackage(t)
+	reranker, err := OpenEosCrossEncoderReranker(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reranker.Close()) })
+
+	candidates := []SearchResult{
+		{ID: "poor-1", Text: "poor"},
+		{ID: "good-1", Text: "good"},
+		{ID: "poor-2", Text: "poor"},
+		{ID: "fair-1", Text: "fair"},
+		{ID: "good-2", Text: "good"},
+	}
+	ranked, err := reranker.Rerank("hello", candidates)
+	require.NoError(t, err)
+	require.Len(t, ranked, len(candidates))
+
+	ids := make([]string, len(ranked))
+	for i, result := range ranked {
+		ids[i] = result.ID
+		// Scores are non-increasing in ranked order.
+		if i > 0 {
+			require.LessOrEqual(t, ranked[i].Score, ranked[i-1].Score)
+		}
+	}
+	// The fixture scores "good" highest; its copies keep input order.
+	require.Equal(t, "good-1", ids[0])
+	require.Equal(t, "good-2", ids[1])
+	require.Equal(t, ranked[0].Score, ranked[1].Score)
+	// The remaining three are the two "poor" copies (input order, equal
+	// scores) and "fair", in score order.
+	tail := ids[2:]
+	require.ElementsMatch(t, []string{"poor-1", "poor-2", "fair-1"}, tail)
+	poor1 := indexOfID(tail, "poor-1")
+	poor2 := indexOfID(tail, "poor-2")
+	require.Less(t, poor1, poor2)
+	require.Equal(t, ranked[2+poor1].Score, ranked[2+poor2].Score)
+
+	// Probability-score mode must keep the raw-score ranking order.
+	model, err := eosruntime.LoadPretrainedBERTRerankerPackage(path)
+	require.NoError(t, err)
+	wrapped := NewEosCrossEncoderReranker(model, WithEosRerankerProbabilityScores())
+	probabilities, err := wrapped.Rerank("hello", candidates)
+	require.NoError(t, err)
+	require.Len(t, probabilities, len(candidates))
+	for i := range ranked {
+		require.Equal(t, ranked[i].ID, probabilities[i].ID)
+		require.GreaterOrEqual(t, probabilities[i].Score, float32(0))
+		require.LessOrEqual(t, probabilities[i].Score, float32(1))
+	}
+	require.Equal(t, probabilities[0].Score, probabilities[1].Score)
+}
+
+func indexOfID(ids []string, id string) int {
+	for i, candidate := range ids {
+		if candidate == id {
+			return i
+		}
+	}
+	return -1
+}

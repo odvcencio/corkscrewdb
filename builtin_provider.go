@@ -2,7 +2,9 @@ package corkscrewdb
 
 import (
 	"math"
+	"runtime"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -27,27 +29,71 @@ func (p *builtinProvider) Encode(text string) ([]float32, error) {
 		return vec, nil
 	}
 
-	normalized := normalizeText(text)
-	if normalized == "" {
+	if !isASCII(text) {
+		// Non-ASCII fallback: keep the original rune-based pipeline
+		// (strings.ToLower plus unicode letter/digit/space mapping, then
+		// rune-wise FNV-1a over the feature strings) bit-for-bit. The ASCII
+		// streaming path below hashes bytes, which equals rune hashing only
+		// when every rune is < 128.
+		normalized := normalizeText(text)
+		if normalized == "" {
+			return vec, nil
+		}
+		for _, feature := range hashedFeatures(normalized) {
+			accumulateFeature(vec, feature)
+		}
+		normalizeVector(vec)
 		return vec, nil
 	}
 
-	features := hashedFeatures(normalized)
-	for _, feature := range features {
-		accumulateFeature(vec, feature)
-	}
+	accumulateASCIIFeatures(vec, text)
 	normalizeVector(vec)
 	return vec, nil
 }
 
 func (p *builtinProvider) EncodeBatch(texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
-	for i, text := range texts {
-		vec, err := p.Encode(text)
+	if len(texts) == 0 {
+		return out, nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(texts) {
+		workers = len(texts)
+	}
+	if workers <= 1 {
+		for i, text := range texts {
+			vec, err := p.Encode(text)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = vec
+		}
+		return out, nil
+	}
+	// Each row is computed independently by Encode and stored at its own
+	// index, so parallel execution is bit-for-bit identical to the
+	// sequential loop regardless of scheduling.
+	errs := make([]error, len(texts))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(texts); i += workers {
+				vec, err := p.Encode(texts[i])
+				if err != nil {
+					errs[i] = err
+					continue
+				}
+				out[i] = vec
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		out[i] = vec
 	}
 	return out, nil
 }
@@ -65,9 +111,119 @@ func (p *builtinProvider) ProviderID() string {
 }
 
 // Deterministic reports that the builtin provider's EncodeBatch output is
-// deterministic: its EncodeBatch loops single Encode calls (builtin_provider.go:43-53),
-// so single==batch is exact by construction.
+// deterministic: each batch row is an independent Encode call stored at its
+// own index (parallel scheduling cannot change any row), so
+// single==batch is exact by construction.
 func (p *builtinProvider) Deterministic() bool { return true }
+
+// builtinFNVSeed and builtinFNVPrime are the exact constants the original
+// rune-wise accumulateFeature used. Do not "correct" the seed to the
+// textbook FNV offset basis: bit-for-bit compatibility depends on it.
+const (
+	builtinFNVSeed  uint64 = 1469598103934665603
+	builtinFNVPrime uint64 = 1099511628211
+)
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCIIByte(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + 'a' - 'A'
+	}
+	return b
+}
+
+// accumulateASCIIFeatures streams ASCII tokens through the same
+// unigram/bigram FNV-1a accumulation as the original normalizeText +
+// hashedFeatures pipeline, in the exact original feature order:
+// w:w0, p:w0_w1, w:w1, p:w1_w2, w:w2, ...
+//
+// For ASCII, normalizeText reduces to: lowercase A-Z, keep [a-z0-9], and
+// treat every other byte as a separator (strings.Fields semantics). A
+// token is therefore a maximal [A-Za-z0-9] run, hashed lowercased. This
+// allocates nothing: tokens are byte ranges of text (only lowercase
+// folding happens on the fly while hashing), so Encode's only allocation
+// is the result vector.
+func accumulateASCIIFeatures(vec []float32, text string) {
+	prevStart, prevEnd := 0, 0
+	hasPrev := false
+	tokenStart := -1
+	for i := 0; i < len(text); i++ {
+		b := lowerASCIIByte(text[i])
+		if ('a' <= b && b <= 'z') || ('0' <= b && b <= '9') {
+			if tokenStart < 0 {
+				tokenStart = i
+			}
+			continue
+		}
+		if tokenStart >= 0 {
+			accumulateASCIIToken(vec, text, prevStart, prevEnd, hasPrev, tokenStart, i)
+			prevStart, prevEnd = tokenStart, i
+			hasPrev = true
+			tokenStart = -1
+		}
+	}
+	if tokenStart >= 0 {
+		accumulateASCIIToken(vec, text, prevStart, prevEnd, hasPrev, tokenStart, len(text))
+	}
+}
+
+func accumulateASCIIToken(vec []float32, text string, prevStart, prevEnd int, hasPrev bool, start, end int) {
+	if hasPrev {
+		accumulateASCIIBigram(vec, text[prevStart:prevEnd], text[start:end])
+	}
+	accumulateASCIIUnigram(vec, text[start:end])
+}
+
+func accumulateASCIIUnigram(vec []float32, word string) {
+	seed := builtinFNVSeed
+	seed ^= uint64('w')
+	seed *= builtinFNVPrime
+	seed ^= uint64(':')
+	seed *= builtinFNVPrime
+	for i := 0; i < len(word); i++ {
+		seed ^= uint64(lowerASCIIByte(word[i]))
+		seed *= builtinFNVPrime
+	}
+	accumulateSeed(vec, seed)
+}
+
+func accumulateASCIIBigram(vec []float32, prev, word string) {
+	seed := builtinFNVSeed
+	seed ^= uint64('p')
+	seed *= builtinFNVPrime
+	seed ^= uint64(':')
+	seed *= builtinFNVPrime
+	for i := 0; i < len(prev); i++ {
+		seed ^= uint64(lowerASCIIByte(prev[i]))
+		seed *= builtinFNVPrime
+	}
+	seed ^= uint64('_')
+	seed *= builtinFNVPrime
+	for i := 0; i < len(word); i++ {
+		seed ^= uint64(lowerASCIIByte(word[i]))
+		seed *= builtinFNVPrime
+	}
+	accumulateSeed(vec, seed)
+}
+
+// accumulateSeed is the shared splitmix64 tail of accumulateFeature: the
+// same four weighted index updates, in the same order.
+func accumulateSeed(vec []float32, seed uint64) {
+	for i := 0; i < 4; i++ {
+		seed = splitmix64(seed + uint64(i)*0x9e3779b97f4a7c15)
+		idx := int(seed % uint64(len(vec)))
+		weight := float32(1.0 / float64(i+1))
+		vec[idx] += weight
+	}
+}
 
 func normalizeText(text string) string {
 	text = strings.ToLower(text)
@@ -98,17 +254,12 @@ func hashedFeatures(text string) []string {
 }
 
 func accumulateFeature(vec []float32, feature string) {
-	var seed uint64 = 1469598103934665603
+	seed := builtinFNVSeed
 	for _, r := range feature {
 		seed ^= uint64(r)
-		seed *= 1099511628211
+		seed *= builtinFNVPrime
 	}
-	for i := 0; i < 4; i++ {
-		seed = splitmix64(seed + uint64(i)*0x9e3779b97f4a7c15)
-		idx := int(seed % uint64(len(vec)))
-		weight := float32(1.0 / float64(i+1))
-		vec[idx] += weight
-	}
+	accumulateSeed(vec, seed)
 }
 
 func splitmix64(x uint64) uint64 {
