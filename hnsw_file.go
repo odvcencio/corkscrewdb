@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -14,6 +15,9 @@ import (
 const (
 	hnswMagic   = uint32(0x484E5357) // HNSW
 	hnswVersion = uint8(2)
+
+	// hnswIOBufSize is the streaming buffer size for .hnsw reads and writes.
+	hnswIOBufSize = 256 << 10
 )
 
 func saveHNSWFile(path string, h *hnswIndex) error {
@@ -34,36 +38,37 @@ func saveHNSWFile(path string, h *hnswIndex) error {
 	return os.Rename(tmp, path)
 }
 
+// hnswWriter streams little-endian primitives through a buffered writer while
+// folding every emitted byte into a running CRC32. Codecs use a fixed [8]byte
+// scratch array so no value is boxed into an interface.
+type hnswWriter struct {
+	w   *bufio.Writer
+	crc uint32
+	err error
+	tmp [8]byte
+}
+
+func (s *hnswWriter) raw(p []byte) {
+	if s.err != nil {
+		return
+	}
+	if _, err := s.w.Write(p); err != nil {
+		s.err = err
+		return
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, p)
+}
+
+func (s *hnswWriter) u32(v uint32) {
+	binary.LittleEndian.PutUint32(s.tmp[:4], v)
+	s.raw(s.tmp[:4])
+}
+
+func (s *hnswWriter) i32(v int32) { s.u32(uint32(v)) }
+
 func marshalHNSWFile(h *hnswIndex) ([]byte, error) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-
-	var buf bytes.Buffer
-	cw := crc32.NewIEEE()
-	mw := io.MultiWriter(&buf, cw)
-
-	write := func(value any) error {
-		return binary.Write(mw, binary.LittleEndian, value)
-	}
-
-	// Header.
-	if err := write(hnswMagic); err != nil {
-		return nil, err
-	}
-	if err := write(hnswVersion); err != nil {
-		return nil, err
-	}
-
-	// Params.
-	if err := write(int32(h.params.M)); err != nil {
-		return nil, err
-	}
-	if err := write(int32(h.params.EfConstruction)); err != nil {
-		return nil, err
-	}
-	if err := write(int32(h.params.EfSearch)); err != nil {
-		return nil, err
-	}
 
 	// Compact tombstoned slots out of the layers (D2). The remap is identical to
 	// snapshotEntries() ordering, so the persisted positional layers line up with
@@ -71,58 +76,92 @@ func marshalHNSWFile(h *hnswIndex) ([]byte, error) {
 	// NOT serialized (no format change).
 	layers, entryNode, maxLevel, _ := h.compactedLayers()
 
+	// Collect live node IDs directly under the flat index read lock, in the same
+	// order snapshotEntries() would produce, without cloning full entries.
+	h.flat.mu.RLock()
+	liveIDs := make([]string, 0, len(h.flat.entries))
+	for i := range h.flat.entries {
+		if h.flat.entries[i].dead {
+			continue
+		}
+		liveIDs = append(liveIDs, h.flat.entries[i].id)
+	}
+	h.flat.mu.RUnlock()
+
+	var out bytes.Buffer
+	w := &hnswWriter{w: bufio.NewWriterSize(&out, hnswIOBufSize)}
+
+	// Header.
+	w.u32(hnswMagic)
+	w.raw([]byte{hnswVersion})
+
+	// Params.
+	w.i32(int32(h.params.M))
+	w.i32(int32(h.params.EfConstruction))
+	w.i32(int32(h.params.EfSearch))
+
 	// Graph metadata.
-	if err := write(int32(maxLevel)); err != nil {
-		return nil, err
-	}
-	if err := write(int32(entryNode)); err != nil {
-		return nil, err
+	w.i32(int32(maxLevel))
+	w.i32(int32(entryNode))
+
+	// Node IDs in compacted live order.
+	w.u32(uint32(len(liveIDs)))
+	for _, id := range liveIDs {
+		w.u32(uint32(len(id)))
+		w.raw([]byte(id))
 	}
 
-	// Node IDs: persist per-node IDs in the compacted live order.
-	entries := h.flat.snapshotEntries()
-	nodeCount := uint32(len(entries))
-	if err := write(nodeCount); err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		idBytes := []byte(e.id)
-		if err := write(uint32(len(idBytes))); err != nil {
-			return nil, err
-		}
-		if _, err := mw.Write(idBytes); err != nil {
-			return nil, err
-		}
-	}
-
-	// Number of layers.
-	if err := write(int32(len(layers))); err != nil {
-		return nil, err
-	}
-
+	// Layers.
+	w.i32(int32(len(layers)))
 	for _, layer := range layers {
-		// Number of nodes in this layer.
-		if err := write(int32(len(layer))); err != nil {
-			return nil, err
-		}
+		w.i32(int32(len(layer)))
 		for _, neighbors := range layer {
-			// Number of neighbors for this node.
-			if err := write(int32(len(neighbors))); err != nil {
-				return nil, err
-			}
+			w.i32(int32(len(neighbors)))
 			for _, ni := range neighbors {
-				if err := write(ni); err != nil {
-					return nil, err
-				}
+				w.i32(ni)
 			}
 		}
 	}
 
-	// CRC32 checksum (written directly to buf, not through cw).
-	if err := binary.Write(&buf, binary.LittleEndian, cw.Sum32()); err != nil {
+	if w.err != nil {
+		return nil, w.err
+	}
+	if err := w.w.Flush(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	// CRC32 trailer: appended directly, not folded into its own checksum.
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], w.crc)
+	out.Write(trailer[:])
+	return out.Bytes(), nil
+}
+
+// hnswReader streams little-endian primitives from a buffered reader, folding
+// every consumed byte into a running CRC32.
+type hnswReader struct {
+	r   *bufio.Reader
+	crc uint32
+	tmp [8]byte
+}
+
+func (s *hnswReader) full(p []byte) error {
+	if _, err := io.ReadFull(s.r, p); err != nil {
+		return err
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, p)
+	return nil
+}
+
+func (s *hnswReader) u32() (uint32, error) {
+	if err := s.full(s.tmp[:4]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(s.tmp[:4]), nil
+}
+
+func (s *hnswReader) i32() (int32, error) {
+	v, err := s.u32()
+	return int32(v), err
 }
 
 func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, error) {
@@ -132,129 +171,139 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 	}
 	defer file.Close()
 
-	cw := crc32.NewIEEE()
-	mr := io.TeeReader(file, cw)
-	read := func(value any) error {
-		return binary.Read(mr, binary.LittleEndian, value)
-	}
+	br := bufio.NewReaderSize(file, hnswIOBufSize)
+	rd := &hnswReader{r: br}
 
-	var magic uint32
-	if err := read(&magic); err != nil {
+	magic, err := rd.u32()
+	if err != nil {
 		return nil, err
 	}
 	if magic != hnswMagic {
 		return nil, fmt.Errorf("corkscrewdb: invalid HNSW magic %x", magic)
 	}
 
-	var version uint8
-	if err := read(&version); err != nil {
+	if err := rd.full(rd.tmp[:1]); err != nil {
 		return nil, err
 	}
-	if version != 2 {
+	if version := rd.tmp[0]; version != hnswVersion {
 		return nil, fmt.Errorf("%w: hnsw version %d", ErrFormatTooOld, version)
 	}
 
-	var m, efConstruction, efSearch int32
-	if err := read(&m); err != nil {
+	mVal, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
-	if err := read(&efConstruction); err != nil {
+	efConstruction, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
-	if err := read(&efSearch); err != nil {
+	efSearch, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
-
-	var maxLevel, entryNode int32
-	if err := read(&maxLevel); err != nil {
+	maxLevel, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
-	if err := read(&entryNode); err != nil {
+	entryNode, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
 
 	// Node IDs: read into the graph-owned identity map (D2). The count must match
 	// the live flat index (which the cache loader rebuilds from live codes).
-	var nodeCount uint32
-	if err := read(&nodeCount); err != nil {
+	nodeCount, err := rd.u32()
+	if err != nil {
 		return nil, err
 	}
 	if int(nodeCount) != flat.Len() {
 		return nil, fmt.Errorf("corkscrewdb: hnsw node count mismatch: file has %d, flat index has %d", nodeCount, flat.Len())
 	}
-	// maxHNSWNodeIDBytes caps any single node ID string length read from a
-	// .hnsw file.  No legitimate node ID can exceed this generous ceiling.
+	// maxHNSWNodeIDBytes caps any single node ID length read from a .hnsw file.
 	const maxHNSWNodeIDBytes = uint32(64 << 10) // 64 KiB
 	// maxHNSWLayers / maxHNSWNeighbors bound layer and neighbour allocations.
-	const maxHNSWLayers     = int32(64)
-	const maxHNSWNeighbors  = int32(1 << 20) // 1 M neighbours per node: far above any real graph
+	const maxHNSWLayers = int32(64)
+	const maxHNSWNeighbors = int32(1 << 20) // 1 M neighbours per node
 
-	nodeIDs := make([]string, nodeCount)
-	for i := uint32(0); i < nodeCount; i++ {
-		var idLen uint32
-		if err := read(&idLen); err != nil {
+	n := int(nodeCount)
+	nodeIDs := make([]string, n)
+	idBuf := make([]byte, 0, 256)
+	for i := 0; i < n; i++ {
+		idLen, err := rd.u32()
+		if err != nil {
 			return nil, err
 		}
 		if idLen > maxHNSWNodeIDBytes {
 			return nil, fmt.Errorf("corkscrewdb: hnsw node ID length too large %d (max %d)", idLen, maxHNSWNodeIDBytes)
 		}
-		idBuf := make([]byte, idLen)
-		if _, err := io.ReadFull(mr, idBuf); err != nil {
+		if cap(idBuf) < int(idLen) {
+			idBuf = make([]byte, idLen)
+		}
+		idBuf = idBuf[:idLen]
+		if err := rd.full(idBuf); err != nil {
 			return nil, err
 		}
 		nodeIDs[i] = string(idBuf)
 	}
 
-	var numLayers int32
-	if err := read(&numLayers); err != nil {
+	numLayers, err := rd.i32()
+	if err != nil {
 		return nil, err
 	}
 	if numLayers < 0 || numLayers > maxHNSWLayers {
 		return nil, fmt.Errorf("corkscrewdb: hnsw layer count out of range %d (max %d)", numLayers, maxHNSWLayers)
 	}
 
+	// Each layer's neighbours live in one contiguous []int32 slab; per-node
+	// lists are capacity-capped sub-slices of that slab.
 	layers := make([][][]int32, numLayers)
 	for l := int32(0); l < numLayers; l++ {
-		var numNodes int32
-		if err := read(&numNodes); err != nil {
+		numNodes, err := rd.i32()
+		if err != nil {
 			return nil, err
 		}
 		if numNodes < 0 {
 			return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node count negative %d", l, numNodes)
 		}
-		layers[l] = make([][]int32, numNodes)
-		for n := int32(0); n < numNodes; n++ {
-			var numNeighbors int32
-			if err := read(&numNeighbors); err != nil {
+		lists := make([][]int32, numNodes)
+		var slab []int32
+		for nd := int32(0); nd < numNodes; nd++ {
+			numNeighbors, err := rd.i32()
+			if err != nil {
 				return nil, err
 			}
 			if numNeighbors < 0 || numNeighbors > maxHNSWNeighbors {
-				return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node %d neighbor count out of range %d", l, n, numNeighbors)
+				return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node %d neighbor count out of range %d", l, nd, numNeighbors)
 			}
-			if numNeighbors > 0 {
-				neighbors := make([]int32, numNeighbors)
-				for k := int32(0); k < numNeighbors; k++ {
-					if err := read(&neighbors[k]); err != nil {
-						return nil, err
-					}
+			if numNeighbors == 0 {
+				continue
+			}
+			start := len(slab)
+			for k := int32(0); k < numNeighbors; k++ {
+				v, err := rd.i32()
+				if err != nil {
+					return nil, err
 				}
-				layers[l][n] = neighbors
+				slab = append(slab, v)
 			}
+			lists[nd] = slab[start:len(slab):len(slab)]
 		}
+		layers[l] = lists
 	}
 
-	computed := cw.Sum32()
-	var stored uint32
-	if err := binary.Read(file, binary.LittleEndian, &stored); err != nil {
+	computed := rd.crc
+	var trailer [4]byte
+	if _, err := io.ReadFull(br, trailer[:]); err != nil {
 		return nil, err
 	}
+	stored := binary.LittleEndian.Uint32(trailer[:])
 	if computed != stored {
 		return nil, fmt.Errorf("corkscrewdb: HNSW crc mismatch: computed %x, stored %x", computed, stored)
 	}
 
-	// Use stored params if they differ from defaults, preferring the file's values.
+	// Use stored params, preferring the file's values.
 	loadedParams := HNSWParams{
-		M:              int(m),
+		M:              int(mVal),
 		EfConstruction: int(efConstruction),
 		EfSearch:       int(efSearch),
 	}
@@ -267,19 +316,31 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 		params:    loadedParams,
 		rng:       rand.New(rand.NewSource(flat.quantizer.Seed())),
 		hubFactor: 1.5,
-		idToNode:  make(map[string]int32, nodeCount),
+		idToNode:  make(map[string]int32, n),
 	}
 
 	// Rebuild graph-owned identity + runtime adjacency state (D2). All persisted
 	// nodes are live (the save compacted tombstones out); free-list is empty.
-	n := int(nodeCount)
 	h.nodeToID = make([]string, n)
 	h.tombstone = make([]bool, n)
 	h.degree = make([]int32, n)
 	h.inbound = make([][]int32, n)
+	inboundCount := make([]int32, n)
+	for level := range layers {
+		for _, neighbors := range layers[level] {
+			for _, dst := range neighbors {
+				if int(dst) >= 0 && int(dst) < n {
+					inboundCount[dst]++
+				}
+			}
+		}
+	}
 	for i := 0; i < n; i++ {
 		h.nodeToID[i] = nodeIDs[i]
 		h.idToNode[nodeIDs[i]] = int32(i)
+		if c := inboundCount[i]; c > 0 {
+			h.inbound[i] = make([]int32, 0, c)
+		}
 	}
 	for level := range h.layers {
 		for node := range h.layers[level] {
