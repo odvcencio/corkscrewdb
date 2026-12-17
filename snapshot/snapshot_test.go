@@ -411,3 +411,101 @@ func TestReadRejectsInvalidNorm(t *testing.T) {
 		})
 	}
 }
+
+// TestSnapshotBulkScratchRoundTrip exercises the pooled/bulk paths: sparse
+// indices/values and compact-child ResNorm/Norm columns larger than one
+// scratch chunk (crossing chunk boundaries), plus a second record whose
+// longer strings/metadata overwrite the shared scratch after the first
+// record's strings were decoded through it (decoded strings and metadata
+// must not alias scratch). The second WriteFile/LoadFile pass reuses the
+// pooled bufio buffers.
+func TestSnapshotBulkScratchRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot-bulk.csdb")
+	n := snapshotBulkChunkElems + 17
+	indices := make([]uint32, n)
+	values := make([]float32, n)
+	for i := range indices {
+		indices[i] = uint32(i * 3)
+		values[i] = float32(i) * 0.5
+	}
+	children := make([]ChildVector, n)
+	for i := range children {
+		children[i] = ChildVector{
+			ID: strconv.Itoa(i),
+			Quantized: &QuantizedVector{
+				MSE:     []byte{byte(i), byte(i >> 8)},
+				Signs:   []byte{byte(i ^ 0xFF)},
+				ResNorm: float32(i) * 0.5,
+				Norm:    float32(i)*0.25 + 1,
+			},
+			Dim: 4,
+		}
+	}
+	want := Data{
+		Collection: "bulk", BitWidth: 2, Seed: 9, Dim: 4,
+		CreatedAt: time.Unix(0, 0).UTC(),
+		Records: []Record{
+			{ID: "bulk-first", Versions: []Version{{
+				Sparse:       &SparseBlock{Indices: indices, Values: values},
+				Children:     children,
+				Text:         "first text",
+				Metadata:     map[string]string{"slot": "first"},
+				LamportClock: 1,
+				ActorID:      "actor-first-longer-id",
+			}}},
+			{ID: "bulk-second-with-a-much-longer-identifier", Versions: []Version{{
+				Text:         "second text overwriting scratch",
+				Metadata:     map[string]string{"slot": "second"},
+				LamportClock: 2,
+				ActorID:      "a2",
+			}}},
+		},
+	}
+	for attempt := range 2 {
+		if err := WriteFile(path, want); err != nil {
+			t.Fatalf("attempt %d WriteFile: %v", attempt, err)
+		}
+		got, err := LoadFile(path)
+		if err != nil {
+			t.Fatalf("attempt %d LoadFile: %v", attempt, err)
+		}
+		if len(got.Records) != 2 || got.Records[0].ID != "bulk-first" {
+			t.Fatalf("attempt %d Records = %+v", attempt, got.Records)
+		}
+		if len(got.Records[0].Versions) != 1 {
+			t.Fatalf("attempt %d versions = %+v", attempt, got.Records[0].Versions)
+		}
+		v := got.Records[0].Versions[0]
+		if v.Text != "first text" || v.Metadata["slot"] != "first" || v.ActorID != "actor-first-longer-id" {
+			t.Fatalf("attempt %d first version scratch-decoded fields corrupted: %+v", attempt, v)
+		}
+		if v.Sparse == nil || len(v.Sparse.Indices) != n || len(v.Sparse.Values) != n {
+			t.Fatalf("attempt %d sparse = %+v", attempt, v.Sparse)
+		}
+		for i := range indices {
+			if v.Sparse.Indices[i] != indices[i] || v.Sparse.Values[i] != values[i] {
+				t.Fatalf("attempt %d sparse[%d] = (%d, %v), want (%d, %v)", attempt, i, v.Sparse.Indices[i], v.Sparse.Values[i], indices[i], values[i])
+			}
+		}
+		if len(v.Children) != n {
+			t.Fatalf("attempt %d child count = %d, want %d", attempt, len(v.Children), n)
+		}
+		for i, child := range v.Children {
+			wantChild := children[i]
+			if child.ID != wantChild.ID || child.Dim != wantChild.Dim || child.Quantized == nil ||
+				!bytes.Equal(child.Quantized.MSE, wantChild.Quantized.MSE) ||
+				!bytes.Equal(child.Quantized.Signs, wantChild.Quantized.Signs) ||
+				child.Quantized.ResNorm != wantChild.Quantized.ResNorm ||
+				child.Quantized.Norm != wantChild.Quantized.Norm {
+				t.Fatalf("attempt %d child[%d] = %+v (qv %+v), want %+v (qv %+v)", attempt, i, child, child.Quantized, wantChild, wantChild.Quantized)
+			}
+		}
+		second := got.Records[1]
+		if second.ID != "bulk-second-with-a-much-longer-identifier" || len(second.Versions) != 1 ||
+			second.Versions[0].Text != "second text overwriting scratch" ||
+			second.Versions[0].Metadata["slot"] != "second" {
+			t.Fatalf("attempt %d second record = %+v", attempt, second)
+		}
+	}
+}

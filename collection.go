@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"m31labs.dev/corkscrewdb/rawstore"
+	"m31labs.dev/corkscrewdb/replica"
 	snap "m31labs.dev/corkscrewdb/snapshot"
 	walpkg "m31labs.dev/corkscrewdb/wal"
 	"m31labs.dev/turboquant"
@@ -60,9 +62,11 @@ type Collection struct {
 	// (cache adoption) or run once after the cache-freshness check (D6).
 	deferHNSWBuild bool
 
-	viewCache *viewLRU // memoizes recent At()/AtTime() view indices (D7)
+	sparseIdx *sparseInvertedIndex // persistent incremental sparse index (multi.go)
+	viewCache *viewLRU             // memoizes recent At()/AtTime() view indices (D7)
 
 	mu        sync.RWMutex
+	preloadMu sync.Mutex // serializes preloadMatryoshkaRaw (guards mat.recordRaw warm-up)
 	index     indexer
 	history   map[string][]Version
 	sparseSet map[string]*SparseVector
@@ -82,6 +86,8 @@ type CollectionView struct {
 	index           indexer
 	history         map[string][]Version
 	sparseSet       map[string]*SparseVector
+	sparseIdx       *sparseInvertedIndex // lazily built inverted index over sparseSet (multi.go)
+	sparseOnce      sync.Once
 	sparseEnabled   bool
 	autoBM25        bool
 	bm25            *bm25Index
@@ -235,17 +241,58 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 	// Federated collections route per-entry by shard owner when invoked by a caller
 	// (never on internal peer RPCs, avoiding forwarding loops).
 	if federated && c.db.shouldFederate() {
+		// Group entries by resolved owner: the local owner's share is written as
+		// one local batch, every remote owner's share as one PutBatch RPC, and
+		// all of them run concurrently.
+		groups := make(map[string][]BatchEntry)
+		order := make([]string, 0)
 		for _, e := range entries {
-			if err := c.put(e.ID, Entry{
-				Text:     e.Text,
-				Vector:   e.Vector,
-				Metadata: e.Metadata,
-				Sparse:   e.Sparse,
-			}, true); err != nil {
-				return err
+			owner := c.db.ownerFor(c.name, e.ID)
+			if c.db.isLocalOwner(c.name, e.ID) {
+				owner = ""
 			}
+			if _, ok := groups[owner]; !ok {
+				order = append(order, owner)
+			}
+			groups[owner] = append(groups[owner], e)
 		}
-		return nil
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
+		}
+		for _, owner := range order {
+			batch := groups[owner]
+			wg.Add(1)
+			if owner == "" {
+				go func(b []BatchEntry) {
+					defer wg.Done()
+					setErr(c.putBatch(b, false))
+				}(batch)
+				continue
+			}
+			go func(addr string, b []BatchEntry) {
+				defer wg.Done()
+				client, err := c.db.peerClient(addr)
+				if err != nil {
+					setErr(err)
+					return
+				}
+				setErr(client.PutBatch(c.name, b, true))
+			}(owner, batch)
+		}
+		wg.Wait()
+		return firstErr
 	}
 
 	// Upfront validation and text batch collection (zero partial writes on error).
@@ -362,6 +409,23 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 		}
 	}
 
+	// Matryoshka codes depend only on the vectors and the (spec, seed) pair, so
+	// they are computed outside c.mu (in parallel) and applied in the locked phase.
+	c.mu.RLock()
+	mat := c.matryoshka
+	c.mu.RUnlock()
+	var matCodes []turboquant.MatryoshkaIPQuantized
+	var matQ *turboquant.MatryoshkaIPQuantizer
+	if mat != nil {
+		matQ = mat.quantizer
+		matCodes = make([]turboquant.MatryoshkaIPQuantized, len(entries))
+		parallelFor(len(entries), func(i int) {
+			if len(vecs[i]) == mat.spec.Dim() {
+				matCodes[i] = matQ.Quantize(vecs[i])
+			}
+		})
+	}
+
 	c.mu.Lock()
 	locked := true
 	defer func() {
@@ -380,6 +444,7 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 		for i := range entries {
 			qvs[i] = q.Quantize(vecs[i])
 		}
+		matCodes = nil // matryoshka quantizer may have changed; fall back to recordRaw
 	}
 
 	now := time.Now().UTC()
@@ -425,9 +490,7 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 		return err
 	}
 	if c.db.streamer != nil {
-		for _, we := range walEntries {
-			c.db.streamer.Record(c.name, we)
-		}
+		c.db.streamer.RecordBatch(c.name, toReplicaEntries(walEntries))
 	}
 
 	createdDim := false
@@ -440,7 +503,11 @@ func (c *Collection) putBatch(entries []BatchEntry, federated bool) error {
 			createdDim = true
 		}
 		if c.matryoshka != nil {
-			c.matryoshka.recordRaw(e.ID, vecs[i])
+			if matCodes != nil && c.matryoshka == mat && len(vecs[i]) == mat.spec.Dim() {
+				c.matryoshka.recordCode(e.ID, matCodes[i])
+			} else {
+				c.matryoshka.recordRaw(e.ID, vecs[i])
+			}
 		}
 	}
 	if createdDim {
@@ -518,8 +585,8 @@ func (c *Collection) PutCodeFile(filePath string, src []byte, baseMeta map[strin
 		if ent.Language != "" {
 			meta["language"] = ent.Language
 		}
-		meta["start_line"] = fmt.Sprintf("%d", ent.StartLine)
-		meta["end_line"] = fmt.Sprintf("%d", ent.EndLine)
+		meta["start_line"] = strconv.FormatUint(uint64(ent.StartLine), 10)
+		meta["end_line"] = strconv.FormatUint(uint64(ent.EndLine), 10)
 		id := cleanPath + "#" + ent.Key
 		keepIDs[id] = struct{}{}
 		entries = append(entries, BatchEntry{
@@ -559,27 +626,135 @@ func (c *Collection) deleteStaleCodeFileEntities(cleanPath string, keepIDs map[s
 			}
 		}
 	} else {
+		// Use the flat metadata index (file_path equality bitset) instead of
+		// scanning every history key; fall back to the scan when no index exists.
 		c.mu.RLock()
-		for id, versions := range c.history {
-			if _, keep := keepIDs[id]; keep || len(versions) == 0 {
-				continue
+		flat := c.flatIndexForCacheLocked()
+		if flat != nil && flat.metaIdx != nil {
+			matched, _ := flat.metaIdx.Match([]FilterOption{Filter("file_path", cleanPath)})
+			flat.mu.RLock()
+			for slot := range flat.entries {
+				e := &flat.entries[slot]
+				if e.dead || e.child || e.id == "" {
+					continue
+				}
+				if matched != nil && !matched.Contains(slot) {
+					continue
+				}
+				if _, keep := keepIDs[e.id]; keep {
+					continue
+				}
+				if versions := c.history[e.id]; len(versions) > 0 && !versions[len(versions)-1].Tombstone {
+					staleIDs = append(staleIDs, e.id)
+				}
 			}
-			latest := versions[len(versions)-1]
-			if latest.Tombstone || latest.Metadata == nil {
-				continue
-			}
-			if latest.Metadata["file_path"] == cleanPath {
-				staleIDs = append(staleIDs, id)
+			flat.mu.RUnlock()
+		} else {
+			for id, versions := range c.history {
+				if _, keep := keepIDs[id]; keep || len(versions) == 0 {
+					continue
+				}
+				latest := versions[len(versions)-1]
+				if latest.Tombstone || latest.Metadata == nil {
+					continue
+				}
+				if latest.Metadata["file_path"] == cleanPath {
+					staleIDs = append(staleIDs, id)
+				}
 			}
 		}
 		c.mu.RUnlock()
 	}
-	for _, id := range staleIDs {
-		if err := c.Delete(id); err != nil {
+	if len(staleIDs) == 0 {
+		return nil
+	}
+	return c.deleteBatch(staleIDs)
+}
+
+// deleteBatch tombstones ids in one WAL commit (single batched append + fsync)
+// instead of one commit per id. Remote and federated routing is handled by the
+// caller (deleteStaleCodeFileEntities only reaches here for local collections).
+func (c *Collection) deleteBatch(ids []string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	if err := c.usable(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	walEntries := make([]walpkg.Entry, 0, len(ids))
+	versions := make([]Version, 0, len(ids))
+	for _, id := range ids {
+		if c.db != nil && c.db.isFrozenKey(c.name, id) {
+			return ErrRebalanceInProgress
+		}
+		if strings.TrimSpace(id) == "" {
+			return errors.New("corkscrewdb: id is required")
+		}
+		var latest Version
+		if vs := c.history[id]; len(vs) > 0 {
+			latest = cloneVersion(vs[len(vs)-1])
+		}
+		version := Version{
+			Text:         latest.Text,
+			Metadata:     cloneMetadata(latest.Metadata),
+			LamportClock: c.clock.Now(),
+			ActorID:      c.clock.ActorID(),
+			WallClock:    time.Now().UTC(),
+			Tombstone:    true,
+		}
+		versions = append(versions, version)
+		walEntries = append(walEntries, walpkg.Entry{
+			Kind:         walpkg.EntryTombstone,
+			CollectionID: c.name,
+			VectorID:     id,
+			Text:         version.Text,
+			Metadata:     cloneMetadata(version.Metadata),
+			LamportClock: version.LamportClock,
+			ActorID:      version.ActorID,
+			WallClock:    version.WallClock,
+		})
+	}
+	if err := c.wal.AppendBatch(walEntries); err != nil {
+		return err
+	}
+	if c.db.streamer != nil {
+		c.db.streamer.RecordBatch(c.name, toReplicaEntries(walEntries))
+	}
+	for i, id := range ids {
+		if _, err := c.applyVersionLocked(id, versions[i], true); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// toReplicaEntries wraps WAL entries for the replication streamer.
+func toReplicaEntries(entries []walpkg.Entry) []replica.Entry {
+	out := make([]replica.Entry, len(entries))
+	for i, e := range entries {
+		out[i] = replica.Entry{Entry: e}
+	}
+	return out
+}
+
+// historyAt returns the versions of id whose LamportClock is <= maxLamport,
+// located by binary search on the (lamport-ordered) history slice under
+// c.mu.RLock. The returned slice aliases the history backing array capped at
+// its length, so it is cheap to produce and must be treated as read-only.
+func (c *Collection) historyAt(id string, maxLamport uint64) ([]Version, error) {
+	if c == nil {
+		return nil, errors.New("corkscrewdb: nil collection")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	versions := c.history[id]
+	hi := sort.Search(len(versions), func(i int) bool {
+		return versions[i].LamportClock > maxLamport
+	})
+	return versions[:hi:hi], nil
 }
 
 func (c *Collection) Put(id string, entry Entry) error {
@@ -654,13 +829,19 @@ func encodeWriteText(c *Collection, text string) ([]float32, error) {
 // The candidate's quantizedScore field carries the final (possibly exact) score
 // after rerankExact.
 func candidatesToSearchResults(cands []candidate) []SearchResult {
+	return candidatesToSearchResultsOpts(cands, true)
+}
+
+// candidatesToSearchResultsOpts is candidatesToSearchResults with a cloneMeta
+// switch; when false the candidate metadata maps are passed through unchanged.
+func candidatesToSearchResultsOpts(cands []candidate, cloneMeta bool) []SearchResult {
 	results := make([]SearchResult, 0, len(cands))
 	for _, cand := range cands {
 		results = append(results, SearchResult{
 			ID:       cand.id,
 			Score:    cand.quantizedScore,
 			Text:     cand.text,
-			Metadata: cloneMetadata(cand.metadata),
+			Metadata: maybeCloneMetadata(cand.metadata, cloneMeta),
 			Version:  cand.version,
 		})
 	}
@@ -951,6 +1132,13 @@ func (c *Collection) preloadMatryoshkaRaw(flat *index, mat *matryoshkaIndex) {
 	if c == nil || flat == nil || mat == nil || (mat.hasCorpus() && !mat.isDirty()) {
 		return
 	}
+	// Serialize concurrent preloads so only one search pays the raw-store scan;
+	// the others re-check and find the codes already populated.
+	c.preloadMu.Lock()
+	defer c.preloadMu.Unlock()
+	if mat.hasCorpus() && !mat.isDirty() {
+		return
+	}
 	flat.mu.RLock()
 	missing := mat.missingCodeIDsLocked(flat)
 	flat.mu.RUnlock()
@@ -1023,21 +1211,32 @@ func (c *Collection) searchVector(query []float32, k int, filters []FilterOption
 		return c.remote.SearchVector(c.name, query, k, filters, false, 0, false)
 	}
 	if federated && c.db.shouldFederate() {
-		local, err := c.searchVectorLocal(query, k, filters)
-		if err != nil {
-			return nil, err
+		peers := c.db.remoteShardTargets()
+		sets := make([][]SearchResult, 1+len(peers))
+		errs := make([]error, 1+len(peers))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sets[0], errs[0] = c.searchVectorLocal(query, k, filters)
+		}()
+		for i, peer := range peers {
+			wg.Add(1)
+			go func(i int, peer string) {
+				defer wg.Done()
+				client, err := c.db.peerClient(peer)
+				if err != nil {
+					errs[i+1] = err
+					return
+				}
+				sets[i+1], errs[i+1] = client.SearchVector(c.name, query, k, filters, false, 0, true)
+			}(i, peer)
 		}
-		sets := [][]SearchResult{local}
-		for _, peer := range c.db.remoteShardTargets() {
-			client, err := c.db.peerClient(peer)
+		wg.Wait()
+		for _, err := range errs {
 			if err != nil {
 				return nil, err
 			}
-			results, err := client.SearchVector(c.name, query, k, filters, false, 0, true)
-			if err != nil {
-				return nil, err
-			}
-			sets = append(sets, results)
 		}
 		return mergeSearchResultSets(k, sets...), nil
 	}
@@ -1045,6 +1244,12 @@ func (c *Collection) searchVector(query []float32, k int, filters []FilterOption
 }
 
 func (c *Collection) searchVectorLocal(query []float32, k int, filters []FilterOption) ([]SearchResult, error) {
+	return c.searchVectorLocalCore(query, k, filters, true)
+}
+
+// searchVectorLocalCore is searchVectorLocal with a cloneMeta switch: when false,
+// candidate Metadata maps are shared with the index (read-only to the caller).
+func (c *Collection) searchVectorLocalCore(query []float32, k int, filters []FilterOption, cloneMeta bool) ([]SearchResult, error) {
 	if err := c.usable(); err != nil {
 		return nil, err
 	}
@@ -1098,11 +1303,11 @@ func (c *Collection) searchVectorLocal(query []float32, k int, filters []FilterO
 			kEff := k * snapRerankDepth
 			cands, qvec := hnsw.searchCandidates(query, kEff, filters)
 			reranked := rerankExact(liveCtx, cands, qvec, k)
-			return candidatesToSearchResults(reranked), nil
+			return candidatesToSearchResultsOpts(reranked, cloneMeta), nil
 		}
 		return idx.Search(query, k, filters), nil
 	}
-	return c.flatSearchViaScorer(flat, query, k, filters, liveCtx), nil
+	return c.flatSearchViaScorer(flat, query, k, filters, liveCtx, cloneMeta), nil
 }
 
 // flatSearchViaScorer routes the flat search path through the active Scorer seam
@@ -1116,7 +1321,7 @@ func (c *Collection) searchVectorLocal(query []float32, k int, filters []FilterO
 // while keeping the Scorer seam and byte-equivalence. Only an injected scorer
 // (e.g. GPU) pays for a corpusSnapshot, and a device scorer packs it once via
 // SetCorpus (lazy by cardinality), never per query.
-func (c *Collection) flatSearchViaScorer(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
+func (c *Collection) flatSearchViaScorer(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx, cloneMeta bool) []SearchResult {
 	if k <= 0 {
 		return nil
 	}
@@ -1128,21 +1333,18 @@ func (c *Collection) flatSearchViaScorer(flat *index, query []float32, k int, fi
 		}
 		ag := c.autoGPU
 		c.autoGPUMu.Unlock()
-		ag.mu.Lock()
-		unavail := ag.unavailable
-		ag.mu.Unlock()
-		if !unavail {
-			return c.flatSearchWithScorer(flat, ag, query, k, filters, liveCtx)
+		if !ag.unavailableAtomic.Load() {
+			return c.flatSearchWithScorer(flat, ag, query, k, filters, liveCtx, cloneMeta)
 		}
 	}
 	// No injected scorer: zero-copy live-entry scan (the hot, default path).
 	if c.scorer == nil {
-		return c.flatSearchLive(flat, query, k, filters, liveCtx)
+		return c.flatSearchLive(flat, query, k, filters, liveCtx, cloneMeta)
 	}
-	return c.flatSearchInjected(flat, query, k, filters, liveCtx)
+	return c.flatSearchInjected(flat, query, k, filters, liveCtx, cloneMeta)
 }
 
-func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
+func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx, cloneMeta bool) []SearchResult {
 	c.mu.RLock()
 	mat := c.matryoshka
 	rawEnabled := c.rawStoreEnabled
@@ -1158,21 +1360,32 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 			flat.mu.RUnlock()
 			return nil
 		}
-		pq := flat.quantizer.PrepareQuery(query)
 		ds := newDefaultScorer(flat.quantizer)
 		var hits []ScoredHit
 		if mat != nil {
 			var filterBits *roaringBitset
 			if len(filters) > 0 && flat.metaIdx != nil {
 				filterBits, _ = flat.metaIdx.Match(filters)
+				if filterBits.Count() == 0 {
+					flat.mu.RUnlock()
+					return nil
+				}
 			}
 			if mh, err := mat.search(flat, query, kEff, filterBits); err == nil {
 				hits = mh
 			}
 		}
 		if hits == nil {
+			// Non-Matryoshka fallback: only now is the query prepared.
+			pqPtr := flat.prepareQueryPooled(query)
+			defer flat.releasePreparedQuery(pqPtr)
+			pq := *pqPtr
 			if len(filters) > 0 && flat.metaIdx != nil {
 				matched, totalLive := flat.metaIdx.Match(filters)
+				if matched.Count() == 0 {
+					flat.mu.RUnlock()
+					return nil
+				}
 				if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, matched, totalLive); ok {
 					hits = fsHits
 				} else {
@@ -1195,12 +1408,12 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 				text:           entry.text,
 				quantizedScore: h.Score,
 				version:        entry.version,
-				metadata:       cloneMetadata(entry.metadata),
+				metadata:       maybeCloneMetadata(entry.metadata, cloneMeta),
 			})
 		}
 		flat.mu.RUnlock() // release before rerankExact (no lock held during forward pass)
 		reranked := rerankExact(liveCtx, cands, query, k)
-		return candidatesToSearchResults(reranked)
+		return candidatesToSearchResultsOpts(reranked, cloneMeta)
 	}
 
 	flat.mu.RLock()
@@ -1208,21 +1421,30 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 	if len(flat.entries) == 0 {
 		return nil
 	}
-	pq := flat.quantizer.PrepareQuery(query)
 	ds := newDefaultScorer(flat.quantizer)
 	var hits []ScoredHit
 	if mat != nil {
 		var filterBits *roaringBitset
 		if len(filters) > 0 && flat.metaIdx != nil {
 			filterBits, _ = flat.metaIdx.Match(filters)
+			if filterBits.Count() == 0 {
+				return nil
+			}
 		}
 		if mh, err := mat.search(flat, query, k, filterBits); err == nil {
 			hits = mh
 		}
 	}
 	if hits == nil {
+		// Non-Matryoshka fallback: only now is the query prepared.
+		pqPtr := flat.prepareQueryPooled(query)
+		defer flat.releasePreparedQuery(pqPtr)
+		pq := *pqPtr
 		if len(filters) > 0 && flat.metaIdx != nil {
 			matched, totalLive := flat.metaIdx.Match(filters)
+			if matched.Count() == 0 {
+				return nil
+			}
 			if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, k, matched, totalLive); ok {
 				hits = fsHits
 			} else {
@@ -1243,7 +1465,7 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 			ID:       entry.id,
 			Score:    h.Score,
 			Text:     entry.text,
-			Metadata: cloneMetadata(entry.metadata),
+			Metadata: maybeCloneMetadata(entry.metadata, cloneMeta),
 			Version:  entry.version,
 		})
 	}
@@ -1251,11 +1473,11 @@ func (c *Collection) flatSearchLive(flat *index, query []float32, k int, filters
 	return results
 }
 
-func (c *Collection) flatSearchInjected(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
-	return c.flatSearchWithScorer(flat, c.scorer, query, k, filters, liveCtx)
+func (c *Collection) flatSearchInjected(flat *index, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx, cloneMeta bool) []SearchResult {
+	return c.flatSearchWithScorer(flat, c.scorer, query, k, filters, liveCtx, cloneMeta)
 }
 
-func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx) []SearchResult {
+func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, query []float32, k int, filters []FilterOption, liveCtx *liveRerankCtx, cloneMeta bool) []SearchResult {
 	rerankEnabled2 := liveCtx.rerankDepth > 1 && (liveCtx.coldTier == coldRecompute || (liveCtx.coldTier == coldRaw && c.rawStoreEnabled))
 	kFetch := k
 	if rerankEnabled2 {
@@ -1263,24 +1485,67 @@ func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, quer
 	}
 
 	if len(filters) > 0 {
-		return c.flatSearchLive(flat, query, k, filters, liveCtx)
+		return c.flatSearchLive(flat, query, k, filters, liveCtx, cloneMeta)
 	}
 
 	flat.mu.RLock()
-	corpus, rowToEntry := flat.corpusSnapshotLocked()
+	gen := flat.mutationGen
+	// rowToEntry always maps the scorer's rows back to entry slots; it is cheap
+	// to derive and must match whatever corpus the scorer ends up holding.
+	var corpus []turboquant.IPQuantized
+	var rowToEntry []int
+	if gs, ok := activeScorer.(generationCorpusSetter); ok {
+		// Generation-aware seam: the snapshot builder only runs when the scorer
+		// has not already adopted flat.mutationGen, so an unchanged corpus costs
+		// nothing per query. flat.mu is held, so the builder reads a consistent
+		// snapshot keyed to gen.
+		build := func() ([]turboquant.IPQuantized, []int) {
+			corpus, rowToEntry = flat.corpusSnapshotLocked()
+			return corpus, rowToEntry
+		}
+		gs.SetCorpusIfChanged(gen, build)
+		if corpus == nil {
+			// Scorer cache hit: it already holds the corpus for gen, so only the
+			// row->slot map is needed to translate hits. Reuse the index's cached
+			// map under RLock when it is fresh; never mutate idx.rowToEntry here.
+			if flat.rowMapValid && flat.rowMapGen == flat.mutationGen {
+				rowToEntry = flat.rowToEntry
+			} else {
+				// Stale: refresh under the write lock, then downgrade back to RLock.
+				// The generation is rechecked because a writer may have raced in.
+				// Refresh under the write lock, then downgrade. If a writer changed
+				// mutationGen while we re-acquire the read lock, the row map no
+				// longer matches the scorer's corpus; release and let the caller
+				// retry the whole search against a fresh generation.
+				flat.mu.RUnlock()
+				flat.mu.Lock()
+				rowToEntry, _ = flat.corpusRowMapLocked()
+				flat.mu.Unlock()
+				flat.mu.RLock()
+				if flat.mutationGen != gen {
+					flat.mu.RUnlock()
+					return c.flatSearchWithScorer(flat, activeScorer, query, k, filters, liveCtx, cloneMeta)
+				}
+			}
+		}
+	} else {
+		corpus, rowToEntry = flat.corpusSnapshotLocked()
+		if cs, ok := activeScorer.(corpusSetter); ok {
+			cs.SetCorpus(corpus)
+		}
+	}
 	if len(corpus) == 0 {
 		flat.mu.RUnlock()
 		return nil
 	}
-	if cs, ok := activeScorer.(corpusSetter); ok {
-		cs.SetCorpus(corpus)
-	}
 
-	pq := flat.quantizer.PrepareQuery(query)
+	pqPtr := flat.prepareQueryPooled(query)
+	defer flat.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 	hits := activeScorer.ScoreTopK(pq, kFetch, nil)
 	if len(hits) == 0 && kFetch > 0 && len(corpus) > 0 {
 		flat.mu.RUnlock()
-		return c.flatSearchLive(flat, query, k, filters, liveCtx)
+		return c.flatSearchLive(flat, query, k, filters, liveCtx, cloneMeta)
 	}
 
 	if rerankEnabled2 {
@@ -1303,12 +1568,12 @@ func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, quer
 				text:           entry.text,
 				quantizedScore: h.Score,
 				version:        entry.version,
-				metadata:       cloneMetadata(entry.metadata),
+				metadata:       maybeCloneMetadata(entry.metadata, cloneMeta),
 			})
 		}
 		flat.mu.RUnlock() // release before rerankExact (no lock held during forward pass)
 		reranked := rerankExact(liveCtx, cands, query, k)
-		return candidatesToSearchResults(reranked)
+		return candidatesToSearchResultsOpts(reranked, cloneMeta)
 	}
 
 	results := make([]SearchResult, 0, len(hits))
@@ -1328,7 +1593,7 @@ func (c *Collection) flatSearchWithScorer(flat *index, activeScorer Scorer, quer
 			ID:       entry.id,
 			Score:    h.Score,
 			Text:     entry.text,
-			Metadata: cloneMetadata(entry.metadata),
+			Metadata: maybeCloneMetadata(entry.metadata, cloneMeta),
 			Version:  entry.version,
 		})
 	}
@@ -1405,12 +1670,140 @@ func (c *Collection) historyFor(id string, federated bool) ([]Version, error) {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	versions := c.history[id]
-	out := make([]Version, len(versions))
-	for i := range versions {
-		out[i] = cloneVersion(versions[i])
+	return cloneVersionsSlab(c.history[id]), nil
+}
+
+// maybeCloneMetadata clones m when clone is true; otherwise it shares m.
+func maybeCloneMetadata(m map[string]string, clone bool) map[string]string {
+	if !clone {
+		return m
 	}
-	return out, nil
+	return cloneMetadata(m)
+}
+
+// cloneVersionsSlab returns deep copies of src using packed backing slabs.
+// Every payload kind is allocated once per call and carved into sub-slices
+// with full 3-index caps ([:n:n]) so a caller append/mutation cannot spill
+// into a neighbour's region. Metadata maps are cloned only when non-empty.
+func cloneVersionsSlab(src []Version) []Version {
+	out := make([]Version, len(src))
+	if len(src) == 0 {
+		return out
+	}
+
+	// Pre-count every payload so each slab is allocated exactly once.
+	var nQ, nChild, nBytes, nIdx, nVal int
+	for i := range src {
+		v := &src[i]
+		if v.Quantized != nil {
+			nQ++
+			nBytes += len(v.Quantized.MSE) + len(v.Quantized.Signs)
+		}
+		nBytes += len(v.RawHash)
+		if v.Sparse != nil {
+			nIdx += len(v.Sparse.Indices)
+			nVal += len(v.Sparse.Values)
+		}
+		nChild += len(v.Children)
+		for j := range v.Children {
+			if ch := v.Children[j].Quantized; ch != nil {
+				nQ++
+				nBytes += len(ch.MSE) + len(ch.Signs)
+			}
+		}
+	}
+
+	qSlab := make([]turboquant.IPQuantized, nQ)
+	childSlab := make([]ChildVector, nChild)
+	byteSlab := make([]byte, nBytes)
+	idxSlab := make([]uint32, nIdx)
+	valSlab := make([]float32, nVal)
+	sparseSlab := make([]SparseVector, 0, countSparse(src))
+
+	var qUsed, childUsed, byteUsed, idxUsed, valUsed int
+
+	takeBytes := func(b []byte) []byte {
+		if len(b) == 0 {
+			return nil
+		}
+		n := len(b)
+		dst := byteSlab[byteUsed : byteUsed+n : byteUsed+n]
+		copy(dst, b)
+		byteUsed += n
+		return dst
+	}
+	cloneQ := func(q *turboquant.IPQuantized) *turboquant.IPQuantized {
+		if q == nil {
+			return nil
+		}
+		dst := &qSlab[qUsed]
+		qUsed++
+		dst.MSE = takeBytes(q.MSE)
+		dst.Signs = takeBytes(q.Signs)
+		dst.ResNorm = q.ResNorm
+		dst.Norm = q.Norm
+		return dst
+	}
+
+	for i := range src {
+		v := &src[i]
+		o := &out[i]
+		o.Quantized = cloneQ(v.Quantized)
+		o.RawHash = takeBytes(v.RawHash)
+		if v.Sparse != nil {
+			sparseSlab = append(sparseSlab, SparseVector{})
+			sv := &sparseSlab[len(sparseSlab)-1]
+			if n := len(v.Sparse.Indices); n > 0 {
+				sv.Indices = idxSlab[idxUsed : idxUsed+n : idxUsed+n]
+				copy(sv.Indices, v.Sparse.Indices)
+				idxUsed += n
+			}
+			if n := len(v.Sparse.Values); n > 0 {
+				sv.Values = valSlab[valUsed : valUsed+n : valUsed+n]
+				copy(sv.Values, v.Sparse.Values)
+				valUsed += n
+			}
+			o.Sparse = sv
+		}
+		o.Text = v.Text
+		o.Metadata = nil
+		if len(v.Metadata) > 0 {
+			o.Metadata = cloneMetadata(v.Metadata)
+		}
+		o.LamportClock = v.LamportClock
+		o.ActorID = v.ActorID
+		o.WallClock = v.WallClock
+		o.Tombstone = v.Tombstone
+		o.dim = v.dim
+		if n := len(v.Children); n > 0 {
+			kids := childSlab[childUsed : childUsed+n : childUsed+n]
+			childUsed += n
+			for j := range v.Children {
+				ch := &v.Children[j]
+				kids[j] = ChildVector{
+					ID:        ch.ID,
+					Quantized: cloneQ(ch.Quantized),
+					Text:      ch.Text,
+					dim:       ch.dim,
+				}
+				if len(ch.Metadata) > 0 {
+					kids[j].Metadata = cloneMetadata(ch.Metadata)
+				}
+			}
+			o.Children = kids
+		}
+	}
+	return out
+}
+
+func countSparse(src []Version) int {
+	n := 0
+	for i := range src {
+		if src[i].Sparse != nil {
+			n++
+		}
+	}
+	return n
 }
 
 func (c *Collection) Delete(id string) error {
@@ -1544,16 +1937,35 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 	}
 	view.quantizer = cachedQ
 
+	// Clamp the cutoff to the live clock: a view can never see past the head,
+	// and a cutoff beyond it would otherwise pin a cache entry that never matches.
+	if cur := c.clock.Current(); maxLamport > cur {
+		maxLamport = cur
+	}
 	// Try the view-index cache. Historical view indices are immutable; the live
-	// head is invalidated on write (D7). On hit we reuse the shared *index and only
-	// rebuild the lightweight history/sparse scaffolding the wrapper needs.
+	// head is invalidated on write (D7). A hit reuses the shared *index together
+	// with the immutable bm25/sparse/Matryoshka/history scaffolding, so the view
+	// is assembled in O(1) without rescanning history.
 	var flat *index
 	cached := false
 	if c.viewCache != nil {
-		if ve, ok := c.viewCache.get(maxLamport); ok {
+		if ve, ok := c.viewCache.get(maxLamport); ok && ve.index != nil {
 			flat = ve.index
 			view.dim = ve.dim
 			cached = true
+			if ve.history != nil && ve.sparseSet != nil {
+				view.history = ve.history
+				view.sparseSet = ve.sparseSet
+				if ve.bm25 != nil {
+					view.bm25 = ve.bm25
+				}
+				if ve.matryoshka != nil {
+					view.matryoshka = ve.matryoshka
+				}
+				view.index = flat
+				c.mu.RUnlock()
+				return view
+			}
 		}
 	}
 	if !cached && c.dim > 0 {
@@ -1579,11 +1991,11 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 		}
 		latest := versions[hi-1] // greatest (LamportClock,ActorID) <= maxLamport
 
-		visible := make([]Version, hi)
-		for i := 0; i < hi; i++ {
-			visible[i] = cloneVersion(versions[i])
-		}
-		view.history[id] = visible
+		// Shallow: Version fields are immutable once stored (writers only append
+		// new versions or replace the Quantized pointer under c.mu.Lock, which
+		// the view's own slice header never observes). Cap the slice so an
+		// append by any holder cannot clobber the live backing array.
+		view.history[id] = versions[:hi:hi]
 		if !latest.Tombstone {
 			if hi == len(versions) {
 				headIDs[id] = struct{}{}
@@ -1622,7 +2034,17 @@ func (c *Collection) At(maxLamport uint64) *CollectionView {
 		view.matryoshka = c.matryoshka.cloneForView(headIDs)
 	}
 	if !cached && flat != nil && c.viewCache != nil {
-		c.viewCache.put(maxLamport, flat, view.dim)
+		// Cache the full scaffolding (shallow: versions[:hi:hi] slices and the
+		// immutable sparse/bm25/matryoshka values) so the next hit is O(1).
+		c.viewCache.putEntry(viewEntry{
+			clock:      maxLamport,
+			index:      flat,
+			dim:        view.dim,
+			bm25:       view.bm25,
+			sparseSet:  view.sparseSet,
+			matryoshka: view.matryoshka,
+			history:    view.history,
+		})
 	}
 	c.mu.RUnlock()
 
@@ -1682,28 +2104,46 @@ func (v *CollectionView) SearchVector(query []float32, k int, filters ...FilterO
 				flat.mu.RUnlock()
 				return nil, nil
 			}
-			pq := flat.quantizer.PrepareQuery(query)
 			var hits []ScoredHit
-			if v.matryoshka != nil {
-				var filterBits *roaringBitset
-				if len(filters) > 0 && flat.metaIdx != nil {
-					filterBits, _ = flat.metaIdx.Match(filters)
+			var filterBits *roaringBitset
+			var viewTotalLive int
+			if len(filters) > 0 && flat.metaIdx != nil {
+				filterBits, viewTotalLive = flat.metaIdx.Match(filters)
+				if filterBits.Count() == 0 {
+					flat.mu.RUnlock()
+					return nil, nil
 				}
+			}
+			if v.matryoshka != nil {
 				if mh, err := v.matryoshka.search(flat, query, kEff, filterBits); err == nil {
 					hits = mh
 				}
 			}
 			if hits == nil {
-				corpus := liveEntryCorpus{entries: flat.entries}
-				accept := func(row int) bool {
-					entry := &flat.entries[row]
-					if entry.child || entry.dead {
-						return false
-					}
-					return matchesFilters(entry.metadata, filters)
-				}
 				ds := newDefaultScorer(flat.quantizer)
-				hits = ds.scoreTopKOver(corpus, pq, kEff, accept)
+				pqPtr := flat.prepareQueryPooled(query)
+				defer flat.releasePreparedQuery(pqPtr)
+				pq := *pqPtr
+				if filterBits != nil {
+					// Filtered: FastScan over the metadata bitset when available.
+					if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, filterBits, viewTotalLive); ok {
+						hits = fsHits
+					} else {
+						hits = ds.scoreTopKFilteredBitset(liveEntryCorpus{entries: flat.entries}, pq, kEff, filterBits, viewTotalLive)
+					}
+				} else if fsHits, ok := ds.scoreFastScanParallel(flat, query, pq, kEff, nil, 0); ok {
+					hits = fsHits
+				} else {
+					corpus := liveEntryCorpus{entries: flat.entries}
+					accept := func(row int) bool {
+						entry := &flat.entries[row]
+						if entry.child || entry.dead {
+							return false
+						}
+						return matchesFilters(entry.metadata, filters)
+					}
+					hits = ds.scoreTopKOver(corpus, pq, kEff, accept)
+				}
 			}
 			cands := make([]candidate, 0, len(hits))
 			for _, h := range hits {
@@ -1833,12 +2273,7 @@ func (v *CollectionView) History(id string) ([]Version, error) {
 	if v.remote != nil {
 		return v.remote.History(v.name, id, v.useAt, v.atClock, false)
 	}
-	versions := v.history[id]
-	out := make([]Version, len(versions))
-	for i := range versions {
-		out[i] = cloneVersion(versions[i])
-	}
-	return out, nil
+	return cloneVersionsSlab(v.history[id]), nil
 }
 
 // RebuildIndex rebuilds the collection's vector index using the target algorithm.
@@ -2105,21 +2540,9 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 	// Rebuild the live index at new params — mirror RebuildIndex's re-add loop
 	// but using the new (bitWidth, seed) quantizer embedded in a fresh index.
 	if c.index != nil && c.dim > 0 {
-		newIdx := newIndexWithQuantizer(newQ)
-		for _, id := range ids {
-			versions := c.history[id]
-			if len(versions) == 0 {
-				continue
-			}
-			latest := versions[len(versions)-1]
-			if latest.Tombstone || latest.Quantized == nil {
-				continue
-			}
-			newIdx.addQuantized(id, *latest.Quantized, latest.Text, latest.Metadata, latest.LamportClock)
-		}
-		// If the current index is HNSW, replace the flat underlying index but
-		// keep the outer HNSW type so indexType is preserved; however since HNSW
-		// graph arcs are keyed to old codes, we need to rebuild the HNSW too.
+		// Build the rebuilt index only for the variant that consumes it: an HNSW
+		// index rebuilds its own graph from the same codes, so the throwaway flat
+		// pass is skipped for that case.
 		switch idx := c.index.(type) {
 		case *hnswIndex:
 			params := c.hnsw
@@ -2141,6 +2564,18 @@ func (c *Collection) ReQuantize(bitWidth int, seed int64, opts ...ReQuantizeOpti
 			_ = idx
 			c.index = hw
 		default:
+			newIdx := newIndexWithQuantizer(newQ)
+			for _, id := range ids {
+				versions := c.history[id]
+				if len(versions) == 0 {
+					continue
+				}
+				latest := versions[len(versions)-1]
+				if latest.Tombstone || latest.Quantized == nil {
+					continue
+				}
+				newIdx.addQuantized(id, *latest.Quantized, latest.Text, latest.Metadata, latest.LamportClock)
+			}
 			c.index = newIdx
 		}
 	}
@@ -2188,6 +2623,24 @@ func (c *Collection) usable() error {
 }
 
 func (c *Collection) putVector(id string, vector []float32, text string, metadata map[string]string, sparse *SparseVector, federated bool) error {
+	// Phase 1 (lock-free): quantize and persist the raw blob outside c.mu so
+	// concurrent readers and writers are not serialized behind the hot-tier
+	// quantization or the raw-store fsync. Codes are re-derived under the lock
+	// below if ReQuantize changed (bitWidth, seed) in the meantime.
+	c.mu.RLock()
+	qBit, qSeed, rawOn := c.bitWidth, c.seed, c.rawStoreEnabled
+	c.mu.RUnlock()
+	q, _, _ := c.getOrCreateQuantizer(len(vector))
+	qv := q.Quantize(vector)
+	var rawHash []byte
+	if rawOn {
+		hash, err := c.rawStore.Put(rawFloat32Bytes(vector))
+		if err != nil {
+			return err
+		}
+		rawHash = hash
+	}
+
 	c.mu.Lock()
 	locked := true
 	defer func() {
@@ -2214,6 +2667,11 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 	if err := c.validateRawVectorLocked(vector); err != nil {
 		return err
 	}
+	// If ReQuantize moved (bitWidth, seed) between phase 1 and now, re-quantize
+	// under the lock so the stored codes match the collection parameters.
+	if c.bitWidth != qBit || c.seed != qSeed {
+		qv = c.quantizerLocked(len(vector)).Quantize(vector)
+	}
 	version := Version{
 		Text:         text,
 		Metadata:     cloneMetadata(metadata),
@@ -2221,20 +2679,12 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 		ActorID:      c.clock.ActorID(),
 		WallClock:    time.Now().UTC(),
 	}
-	// Codes are always present (the hot tier), using the cached quantizer.
-	qv := c.quantizerLocked(len(vector)).Quantize(vector)
 	version.Quantized = &qv
 	version.dim = len(vector)
 	version.Sparse = cloneSparseVector(sparse)
-	// Raw blob is fsynced BEFORE the WAL append below (cold tier).
+	// Raw blob was made durable BEFORE the WAL append (cold tier).
 	// For coldRecompute, rawStoreEnabled is false and RawHash stays nil.
-	if c.rawStoreEnabled {
-		hash, err := c.rawStore.Put(rawFloat32Bytes(vector))
-		if err != nil {
-			return err
-		}
-		version.RawHash = hash
-	}
+	version.RawHash = rawHash
 	if err := c.validateVersionLocked(version); err != nil {
 		return err
 	}
@@ -2275,16 +2725,20 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 }
 
 func (c *Collection) validateVersionLocked(version Version) error {
+	return c.validateVersionForDimLocked(version, c.dim)
+}
+
+func (c *Collection) validateVersionForDimLocked(version Version, collectionDim int) error {
 	if version.Tombstone {
 		return nil
 	}
-	if c.dim == 0 && version.dim == 0 {
+	if collectionDim == 0 && version.dim == 0 {
 		return errors.New("corkscrewdb: collection dimension is required for dense versions")
 	}
-	if c.dim != 0 && version.dim != 0 && version.dim != c.dim {
-		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", version.dim, c.dim)
+	if collectionDim != 0 && version.dim != 0 && version.dim != collectionDim {
+		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", version.dim, collectionDim)
 	}
-	dim := c.dim
+	dim := collectionDim
 	if dim == 0 {
 		dim = version.dim
 	}
@@ -2353,6 +2807,9 @@ func (c *Collection) applyVersionLocked(id string, version Version, markDirty bo
 	// `c.index != nil` guard, so a tombstone or sparse-less replacement always
 	// drops the stale sparse channel even when the dense index is absent.
 	delete(c.sparseSet, id)
+	if c.sparseIdx != nil {
+		c.sparseIdx.Delete(id)
+	}
 
 	if c.index != nil {
 		c.index.Remove(id)
@@ -2409,6 +2866,9 @@ func (c *Collection) applyVersionLocked(id string, version Version, markDirty bo
 			c.sparseSet = make(map[string]*SparseVector)
 		}
 		c.sparseSet[id] = latest.Sparse
+		if c.sparseIdx != nil {
+			c.sparseIdx.Upsert(id, latest.Sparse)
+		}
 	}
 	if c.autoBM25 && c.bm25 != nil {
 		if latest.Tombstone {
@@ -2722,7 +3182,12 @@ func (c *Collection) writeCachesBestEffort() {
 	if idxType == IndexHNSW && hw != nil {
 		_ = saveHNSWFile(hnswPath, hw) // best-effort; swallowed
 	}
-	_ = saveIndexFile(indexPath, idx, maxLamport, rawStore, sparse) // best-effort
+	// quantized.tqi is only needed as the lamport authority for HNSW graph caches
+	// (graph.hnsw is option-(i) stale without a sibling .tqi). A flat collection
+	// rebuilds its index from the snapshot+WAL, so skip the unused write.
+	if idxType == IndexHNSW {
+		_ = saveIndexFile(indexPath, idx, maxLamport, rawStore, sparse) // best-effort
+	}
 	if mat != nil {
 		_ = saveMatryoshkaFile(c.db.collectionMatryoshkaPath(c.name), mat, maxLamport) // best-effort
 	}
@@ -2774,19 +3239,23 @@ func (c *Collection) persistSnapshot() error {
 	for _, id := range ids {
 		record := snap.Record{ID: id, Versions: make([]snap.Version, 0, len(c.history[id]))}
 		for _, version := range c.history[id] {
+			// Version payloads are immutable once stored, and the snapshot is
+			// encoded before c.mu is released-and-reacquired, so the Metadata
+			// map and sparse/quantized payloads are shared rather than cloned.
 			snapVersion := snap.Version{
 				Quantized:    toSnapshotQuantized(version.Quantized),
 				Sparse:       toSnapshotSparse(version.Sparse),
 				Children:     toSnapshotChildren(version.Children),
 				Text:         version.Text,
-				Metadata:     cloneMetadata(version.Metadata),
+				Metadata:     version.Metadata,
 				LamportClock: version.LamportClock,
 				ActorID:      version.ActorID,
 				WallClock:    version.WallClock,
 				Tombstone:    version.Tombstone,
 			}
 			if c.rawStoreEnabled && len(version.RawHash) == 32 {
-				snapVersion.RawHash = append([]byte(nil), version.RawHash...)
+				// RawHash is immutable once stored (see comment above); share it.
+				snapVersion.RawHash = version.RawHash
 			}
 			record.Versions = append(record.Versions, snapVersion)
 		}
@@ -2806,36 +3275,38 @@ func (c *Collection) persistSnapshot() error {
 		return c.db.pruneSnapshots(c.name, path)
 	}
 	// The snapshot is the durable full-state copy after pruning. Keep writers
-	// blocked between this clock check and the raw-store GC + WAL reset.
+	// blocked between this clock check and the WAL reset + raw-store GC.
+	if err := c.pruneWALLocked(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	if c.rawStoreEnabled && c.rawStore != nil {
 		// reachable = union(history RawHashes, post-snapshot-WAL RawHashes).
 		// Phase 1: single-writer under c.mu, MaxLamport == c.clock.Current(), so the
 		// post-snapshot-WAL term is empty and reachable == the history RawHash set.
 		// (Distribution phase, which adds concurrent/streamed writes, must restore the
 		// second term of the union here.)
-		reachable := c.reachableRawHashesLocked()
-		if err := c.rawStore.GC(reachable); err != nil {
+		reachable := c.reachableRawHashSetLocked()
+		if err := c.rawStore.GCSet(reachable); err != nil {
 			c.mu.Unlock()
 			return err
 		}
-	}
-	if err := c.pruneWALLocked(); err != nil {
-		c.mu.Unlock()
-		return err
 	}
 	c.dirty = false
 	c.mu.Unlock()
 	return c.db.pruneSnapshots(c.name, path)
 }
 
-// reachableRawHashesLocked returns the set of raw-store keys referenced by the
-// current in-memory history. Caller must hold c.mu.
-func (c *Collection) reachableRawHashesLocked() map[string]struct{} {
-	reachable := make(map[string]struct{})
+// reachableRawHashSetLocked returns the fixed-size blake3 keys referenced by the
+// current in-memory history, for rawstore.GCSet. Caller must hold c.mu.
+func (c *Collection) reachableRawHashSetLocked() map[[32]byte]struct{} {
+	reachable := make(map[[32]byte]struct{})
 	for _, versions := range c.history {
 		for _, version := range versions {
 			if len(version.RawHash) == 32 {
-				reachable[string(version.RawHash)] = struct{}{}
+				var k [32]byte
+				copy(k[:], version.RawHash)
+				reachable[k] = struct{}{}
 			}
 		}
 	}
@@ -2868,4 +3339,491 @@ func (c *Collection) pruneWALLocked() error {
 		return nil
 	}
 	return c.wal.PruneAndReset()
+}
+
+// parallelFor runs fn(i) for i in [0,n), splitting the index range across
+// GOMAXPROCS workers when n is large enough to amortize goroutine startup.
+func parallelFor(n int, fn func(i int)) {
+	workers := runtime.GOMAXPROCS(0)
+	if n < 8 || workers <= 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	if workers > n {
+		workers = n
+	}
+	chunk := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		lo := w * chunk
+		if lo >= n {
+			break
+		}
+		hi := lo + chunk
+		if hi > n {
+			hi = n
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for i := lo; i < hi; i++ {
+				fn(i)
+			}
+		}(lo, hi)
+	}
+	wg.Wait()
+}
+
+// vectorScanOpts controls per-scan behaviour of searchVectorLocalOpts.
+type vectorScanOpts struct {
+	cloneMeta bool
+}
+
+// searchVectorLocalOpts is searchVectorLocal with explicit scan options.
+func (c *Collection) searchVectorLocalOpts(query []float32, k int, filters []FilterOption, opts vectorScanOpts) ([]SearchResult, error) {
+	return c.searchVectorLocalCore(query, k, filters, opts.cloneMeta)
+}
+
+// importedItem is one version to load during batched rebalance/replication import.
+type importedItem struct {
+	id string
+	v  Version
+}
+
+// loadImportedVersions applies a batch of imported versions durably under a
+// single c.mu acquisition with one WAL group commit (wal.AppendBatch). Each item
+// is validated and deduplicated against history before the batch is written, so
+// already-present versions are skipped exactly as loadImportedVersion would.
+// The first validation error aborts the batch before anything is written.
+func (c *Collection) loadImportedVersions(items []importedItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			c.mu.Unlock()
+		}
+	}()
+
+	// Phase 1: validate and dedup. Items that duplicate an existing version, or
+	// an earlier item in this same batch, are skipped (no WAL, no apply).
+	pending := make([]importedItem, 0, len(items))
+	batchDim := c.dim
+	for _, it := range items {
+		if !it.v.Tombstone && it.v.dim != 0 {
+			if batchDim == 0 {
+				batchDim = it.v.dim
+			} else if it.v.dim != batchDim {
+				return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", it.v.dim, batchDim)
+			}
+		}
+		if err := c.validateVersionForDimLocked(it.v, batchDim); err != nil {
+			return err
+		}
+	}
+	seen := make(map[string]map[[2]string]struct{})
+	for _, it := range items {
+		if c.importedVersionPresentLocked(it.id, it.v) {
+			continue
+		}
+		key := [2]string{strconv.FormatUint(it.v.LamportClock, 10), it.v.ActorID}
+		ids := seen[it.id]
+		if ids == nil {
+			ids = make(map[[2]string]struct{})
+			seen[it.id] = ids
+		}
+		if _, dup := ids[key]; dup {
+			continue
+		}
+		ids[key] = struct{}{}
+		pending = append(pending, it)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	// Phase 2: one WAL group commit for every new entry, then stream.
+	walEntries := make([]walpkg.Entry, 0, len(pending))
+	for _, it := range pending {
+		kind := walpkg.EntryPut
+		if it.v.Tombstone {
+			kind = walpkg.EntryTombstone
+		}
+		walEntries = append(walEntries, walpkg.Entry{
+			Kind:         kind,
+			CollectionID: c.name,
+			VectorID:     it.id,
+			Quantized:    toWALQuantized(it.v.Quantized),
+			Dim:          it.v.dim,
+			RawHash:      append([]byte(nil), it.v.RawHash...),
+			Sparse:       toWALSparse(it.v.Sparse),
+			Children:     toWALChildren(it.v.Children),
+			Text:         it.v.Text,
+			Metadata:     cloneMetadata(it.v.Metadata),
+			LamportClock: it.v.LamportClock,
+			ActorID:      it.v.ActorID,
+			WallClock:    it.v.WallClock,
+		})
+	}
+	if c.wal != nil {
+		if err := c.wal.AppendBatch(walEntries); err != nil {
+			return err
+		}
+	}
+	if c.db != nil && c.db.streamer != nil {
+		c.db.streamer.RecordBatch(c.name, toReplicaEntries(walEntries))
+	}
+
+	// Phase 3: apply in memory and invalidate matryoshka caches.
+	createdDim := false
+	for _, it := range pending {
+		created, err := c.applyVersionLocked(it.id, it.v, true)
+		if err != nil {
+			return err
+		}
+		createdDim = createdDim || created
+		if c.matryoshka != nil && !it.v.Tombstone {
+			c.matryoshka.invalidateCodes(it.id)
+			c.matryoshka.markDirty()
+		}
+	}
+	if createdDim {
+		meta := c.snapshotMetaLocked()
+		locked = false
+		c.mu.Unlock()
+		return c.db.persistCollectionMeta(c.name, meta)
+	}
+	return nil
+}
+
+// loadSnapshotVersions applies a batch of snapshot versions in memory only,
+// under a single c.mu acquisition.
+func (c *Collection) loadSnapshotVersions(items []importedItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			c.mu.Unlock()
+		}
+	}()
+	batchDim := c.dim
+	for _, it := range items {
+		if !it.v.Tombstone && it.v.dim != 0 {
+			if batchDim == 0 {
+				batchDim = it.v.dim
+			} else if it.v.dim != batchDim {
+				return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", it.v.dim, batchDim)
+			}
+		}
+		if err := c.validateVersionForDimLocked(it.v, batchDim); err != nil {
+			return err
+		}
+	}
+	if len(c.history) == 0 {
+		c.history = make(map[string][]Version, len(items))
+	}
+	createdDim := false
+	for _, it := range items {
+		created, err := c.applyVersionLocked(it.id, it.v, false)
+		if err != nil {
+			return err
+		}
+		createdDim = createdDim || created
+		if c.matryoshka != nil && !it.v.Tombstone {
+			c.matryoshka.invalidateCodes(it.id)
+			c.matryoshka.markDirty()
+		}
+	}
+	if createdDim {
+		meta := c.snapshotMetaLocked()
+		locked = false
+		c.mu.Unlock()
+		return c.db.persistCollectionMeta(c.name, meta)
+	}
+	return nil
+}
+
+// Checkpoint durably persists a snapshot and resets the WAL for this collection.
+func (c *Collection) Checkpoint() error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	if err := c.usable(); err != nil {
+		return err
+	}
+	return c.persistSnapshot()
+}
+
+// Get returns the latest non-tombstone version of id. ok is false when the id
+// is absent or deleted.
+func (c *Collection) Get(id string) (*Version, bool, error) {
+	if err := c.usable(); err != nil {
+		return nil, false, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	versions := c.history[id]
+	if len(versions) == 0 {
+		return nil, false, nil
+	}
+	latest := versions[len(versions)-1]
+	if latest.Tombstone {
+		return nil, false, nil
+	}
+	v := cloneVersion(latest)
+	return &v, true, nil
+}
+
+// GetBatch returns the latest live versions for ids, skipping absent or deleted
+// ids. The result preserves input order.
+func (c *Collection) GetBatch(ids []string) ([]Version, error) {
+	if err := c.usable(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]Version, 0, len(ids))
+	for _, id := range ids {
+		versions := c.history[id]
+		if len(versions) == 0 {
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if latest.Tombstone {
+			continue
+		}
+		out = append(out, cloneVersion(latest))
+	}
+	return out, nil
+}
+
+// Count returns the number of live entries whose latest version matches all
+// filters (no filters counts every live entry).
+func (c *Collection) Count(filters ...FilterOption) (int, error) {
+	if err := c.usable(); err != nil {
+		return 0, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	n := 0
+	for _, versions := range c.history {
+		if len(versions) == 0 {
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if latest.Tombstone {
+			continue
+		}
+		if len(filters) > 0 && !matchesFilters(latest.Metadata, filters) {
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
+// SearchVectorBatch runs SearchVector for each query vector.
+func (c *Collection) SearchVectorBatch(queries [][]float32, k int, filters ...FilterOption) ([][]SearchResult, error) {
+	out := make([][]SearchResult, len(queries))
+	for i, q := range queries {
+		res, err := c.SearchVector(q, k, filters...)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// SearchBatch runs Search for each query string.
+func (c *Collection) SearchBatch(queries []string, k int, filters ...FilterOption) ([][]SearchResult, error) {
+	out := make([][]SearchResult, len(queries))
+	for i, q := range queries {
+		res, err := c.Search(q, k, filters...)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// DeleteBatch tombstones every id in one WAL commit.
+func (c *Collection) DeleteBatch(ids []string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return c.deleteBatch(ids)
+}
+
+// DeleteByFilter tombstones every live entry whose latest metadata matches all
+// filters and returns the number removed.
+func (c *Collection) DeleteByFilter(filters ...FilterOption) (int, error) {
+	if c.readOnly {
+		return 0, ErrReadOnly
+	}
+	if err := c.usable(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := make([]string, 0)
+	for id, versions := range c.history {
+		if len(versions) == 0 {
+			continue
+		}
+		latest := versions[len(versions)-1]
+		if latest.Tombstone {
+			continue
+		}
+		if len(filters) > 0 && !matchesFilters(latest.Metadata, filters) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	walEntries := make([]walpkg.Entry, 0, len(ids))
+	versions := make([]Version, 0, len(ids))
+	for _, id := range ids {
+		if c.db != nil && c.db.isFrozenKey(c.name, id) {
+			return 0, ErrRebalanceInProgress
+		}
+		latest := c.history[id][len(c.history[id])-1]
+		version := Version{
+			Text:         latest.Text,
+			Metadata:     cloneMetadata(latest.Metadata),
+			LamportClock: c.clock.Now(),
+			ActorID:      c.clock.ActorID(),
+			WallClock:    time.Now().UTC(),
+			Tombstone:    true,
+		}
+		versions = append(versions, version)
+		walEntries = append(walEntries, walpkg.Entry{
+			Kind:         walpkg.EntryTombstone,
+			CollectionID: c.name,
+			VectorID:     id,
+			Text:         version.Text,
+			Metadata:     cloneMetadata(version.Metadata),
+			LamportClock: version.LamportClock,
+			ActorID:      version.ActorID,
+			WallClock:    version.WallClock,
+		})
+	}
+	if c.wal != nil {
+		if err := c.wal.AppendBatch(walEntries); err != nil {
+			return 0, err
+		}
+	}
+	if c.db != nil && c.db.streamer != nil {
+		c.db.streamer.RecordBatch(c.name, toReplicaEntries(walEntries))
+	}
+	for i, id := range ids {
+		if _, err := c.applyVersionLocked(id, versions[i], true); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
+}
+
+// SearchOptions controls SearchVectorWithOptions / SearchWithOptions.
+type SearchOptions struct {
+	Filters      []FilterOption
+	Offset       int
+	HasMinScore  bool
+	MinScore     float32
+	OmitText     bool
+	OmitMetadata bool
+}
+
+func applySearchOptions(res []SearchResult, opts SearchOptions) []SearchResult {
+	out := make([]SearchResult, 0, len(res))
+	for _, r := range res {
+		if opts.HasMinScore && r.Score < opts.MinScore {
+			continue
+		}
+		if opts.OmitText {
+			r.Text = ""
+		}
+		if opts.OmitMetadata {
+			r.Metadata = nil
+		}
+		out = append(out, r)
+	}
+	if opts.Offset > 0 {
+		if opts.Offset >= len(out) {
+			return nil
+		}
+		out = out[opts.Offset:]
+	}
+	return out
+}
+
+// SearchWithOptions runs Search with offset, score threshold, and projection options.
+// k is applied before offset, so the window returned is results[Offset:k].
+func (c *Collection) SearchWithOptions(query string, k int, opts SearchOptions) ([]SearchResult, error) {
+	res, err := c.Search(query, k+opts.Offset, opts.Filters...)
+	if err != nil {
+		return nil, err
+	}
+	return applySearchOptions(res, opts), nil
+}
+
+// SearchVectorWithOptions runs SearchVector with offset, score threshold, and projection options.
+func (c *Collection) SearchVectorWithOptions(query []float32, k int, opts SearchOptions) ([]SearchResult, error) {
+	res, err := c.SearchVector(query, k+opts.Offset, opts.Filters...)
+	if err != nil {
+		return nil, err
+	}
+	return applySearchOptions(res, opts), nil
+}
+
+// CompactHistory drops superseded versions per id, keeping the newest
+// keepPerID versions (minimum 1) and any versions newer than sinceClock. It
+// returns the number of versions removed. Persisting the result is left to the
+// next checkpoint.
+func (c *Collection) CompactHistory(keepPerID int, sinceClock uint64) (int, error) {
+	if c.readOnly {
+		return 0, ErrReadOnly
+	}
+	if err := c.usable(); err != nil {
+		return 0, err
+	}
+	if keepPerID < 1 {
+		keepPerID = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	removed := 0
+	for id, versions := range c.history {
+		if len(versions) <= keepPerID {
+			continue
+		}
+		cut := len(versions) - keepPerID
+		kept := make([]Version, 0, len(versions)-cut)
+		for i, v := range versions {
+			if i < cut && v.LamportClock <= sinceClock {
+				removed++
+				continue
+			}
+			kept = append(kept, v)
+		}
+		c.history[id] = kept
+	}
+	if removed > 0 {
+		c.dirty = true
+	}
+	return removed, nil
 }

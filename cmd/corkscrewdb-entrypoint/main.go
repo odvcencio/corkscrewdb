@@ -31,6 +31,19 @@ func buildArgs(hostname, token, peers, replicateCollections string) []string {
 	return args
 }
 
+func redactArgsForLog(argv []string) []string {
+	redacted := append([]string(nil), argv...)
+	for i := 0; i < len(redacted); i++ {
+		if strings.HasPrefix(redacted[i], "-token=") {
+			redacted[i] = "-token=[REDACTED]"
+		} else if redacted[i] == "-token" && i+1 < len(redacted) {
+			i++
+			redacted[i] = "[REDACTED]"
+		}
+	}
+	return redacted
+}
+
 func main() {
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -42,7 +55,7 @@ func main() {
 	replicateCollections := os.Getenv("REPLICATE_COLLECTIONS")
 	args := buildArgs(hostname, token, peers, replicateCollections)
 	argv := append([]string{corkscrewdbBinary}, args...)
-	fmt.Fprintf(os.Stderr, "corkscrewdb-entrypoint: exec %v\n", argv)
+	fmt.Fprintf(os.Stderr, "corkscrewdb-entrypoint: exec %v\\n", redactArgsForLog(argv))
 	if err := syscall.Exec(corkscrewdbBinary, argv, os.Environ()); err != nil {
 		fmt.Fprintf(os.Stderr, "corkscrewdb-entrypoint: exec: %v\n", err)
 		os.Exit(1)

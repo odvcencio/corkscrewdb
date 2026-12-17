@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -129,6 +130,42 @@ func TestHNSWFileV2NodeIDsRoundTrip(t *testing.T) {
 	results := loaded.Search(randVec(rng, dim), 3, nil)
 	if len(results) == 0 {
 		t.Fatal("expected non-empty search results after v2 round-trip")
+	}
+}
+
+func TestHNSWFileRejectsMalformedLayerData(t *testing.T) {
+	hw := newHNSWIndex(8, 2, 1, defaultHNSWParams())
+	hw.Add("a", make([]float32, 8), "", nil, 1)
+	hw.Add("b", make([]float32, 8), "", nil, 2)
+	data, err := marshalHNSWFile(hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two one-byte IDs: header and IDs occupy 39 bytes; layer node
+	// count is at offset 43 and its first neighbor at offset 51.
+	for _, tc := range []struct {
+		name string
+		off  int
+		val  int32
+	}{
+		{"too many layer nodes", 43, 3},
+		{"negative neighbor", 51, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := append([]byte(nil), data...)
+			binary.LittleEndian.PutUint32(bad[tc.off:tc.off+4], uint32(tc.val))
+			binary.LittleEndian.PutUint32(bad[len(bad)-4:], crc32.ChecksumIEEE(bad[:len(bad)-4]))
+			path := filepath.Join(t.TempDir(), "bad.hnsw")
+			if err := os.WriteFile(path, bad, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := saveIndexFile(filepath.Join(t.TempDir(), "flat.tqi"), hw.flat, 1, false, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadHNSWFile(path, hw.flat, defaultHNSWParams()); err == nil {
+				t.Fatal("expected malformed graph error")
+			}
+		})
 	}
 }
 

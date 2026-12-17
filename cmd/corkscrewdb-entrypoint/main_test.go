@@ -5,6 +5,14 @@ import (
 	"testing"
 )
 
+func TestRedactArgsForLog(t *testing.T) {
+	got := redactArgsForLog([]string{"/corkscrewdb", "-token=secret", "-token", "split-secret", "-peers=x"})
+	want := []string{"/corkscrewdb", "-token=[REDACTED]", "-token", "[REDACTED]", "-peers=x"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
 func TestBuildArgs(t *testing.T) {
 	base := []string{"-data=/var/lib/corkscrewdb", "-addr=0.0.0.0:4040"}
 	peers := "corkscrewdb-0.corkscrewdb.m31labs.svc.cluster.local:4040,corkscrewdb-1.corkscrewdb.m31labs.svc.cluster.local:4040"

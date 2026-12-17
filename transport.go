@@ -1,9 +1,13 @@
 package corkscrewdb
 
 import (
+	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,25 +42,25 @@ type RPCCollectionInfo struct {
 type RPCEmpty struct{}
 
 type RPCEnsureCollectionRequest struct {
-	Token                    string
-	Name                     string
-	BitWidth                 int
-	Seed                     int64
-	AutoBM25                 bool
-	SparseEnabled            bool
-	IndexType                string
-	WithoutRawStore          bool
-	RecomputeRawFromText     bool
-	RerankDepth              int
-	AutoMatryoshka           bool
-	MatryoshkaShortlist      int
-	MatryoshkaBandDims       []int
-	MatryoshkaBandBits       []int
-	MatryoshkaUniformBits    int
-	MatryoshkaRounds         int
-	HNSWM                    int
-	HNSWEfConstruction     int
-	HNSWEfSearch           int
+	Token                 string
+	Name                  string
+	BitWidth              int
+	Seed                  int64
+	AutoBM25              bool
+	SparseEnabled         bool
+	IndexType             string
+	WithoutRawStore       bool
+	RecomputeRawFromText  bool
+	RerankDepth           int
+	AutoMatryoshka        bool
+	MatryoshkaShortlist   int
+	MatryoshkaBandDims    []int
+	MatryoshkaBandBits    []int
+	MatryoshkaUniformBits int
+	MatryoshkaRounds      int
+	HNSWM                 int
+	HNSWEfConstruction    int
+	HNSWEfSearch          int
 }
 
 type RPCPutBatchRequest struct {
@@ -287,6 +291,22 @@ func (db *DB) Serve(listener net.Listener) error {
 	return serveGRPC(db, listener)
 }
 
+// ServeContext exposes the DB over gRPC and drains in-flight RPCs with a
+// bounded graceful stop when ctx is canceled.
+func (db *DB) ServeContext(ctx context.Context, listener net.Listener) error {
+	if db == nil {
+		return errors.New("corkscrewdb: nil database")
+	}
+	if db.remote != nil {
+		return errors.New("corkscrewdb: remote clients cannot serve")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db.registerServeAddr(listener.Addr().String())
+	return serveGRPCContext(ctx, db, listener)
+}
+
 // ListenAndServe binds a TCP listener and serves requests until the listener closes.
 func (db *DB) ListenAndServe(addr string) error {
 	listener, err := net.Listen("tcp", addr)
@@ -334,15 +354,14 @@ func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collectio
 		}
 	}
 
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if existing, ok := db.collections[name]; ok {
-		if cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth {
-			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
-		}
+	// needEnsure reports whether the cached collection's ensured config
+	// differs from cfg in a way the server must be (re-)told about.
+	// Callers must hold db.mu (read or write); the predicate reads
+	// existing.* and existing.remoteEnsured.* which the slow path below
+	// mutates under db.mu.Lock.
+	needEnsure := func(existing *Collection) bool {
 		ensured := existing.remoteEnsured
-		needEnsure := ensured == nil ||
+		return ensured == nil ||
 			(cfg.bitWidth != 0 && existing.bitWidth == 0) ||
 			(cfg.seed != 0 && cfg.seed != ensured.seed) ||
 			(cfg.rawStoreSet && (!ensured.rawStoreSet || cfg.rawStore != ensured.rawStore)) ||
@@ -353,61 +372,91 @@ func (db *DB) remoteCollection(name string, opts ...CollectionOption) *Collectio
 			(cfg.rerankDepth > 1 && cfg.rerankDepth != ensured.rerankDepth) ||
 			(cfg.autoMatryoshka && !existing.autoMatryoshka && !ensured.matryoshkaEnabled) ||
 			(cfg.matryoshkaEnabled && (!ensured.matryoshkaEnabled || !matryoshkaSpecsEqual(cfg.matryoshkaSpec, ensured.matryoshkaSpec)))
-		if needEnsure {
-			if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
-				return &Collection{db: db, name: name, remote: db.remote, err: err}
+	}
+	bitWidthMismatch := func(existing *Collection) bool {
+		return cfg.bitWidth != 0 && existing.bitWidth != 0 && cfg.bitWidth != existing.bitWidth
+	}
+
+	// Fast path: a cached collection that is already ensured with a
+	// compatible config needs no RPC at all. db.mu.RLock lets concurrent
+	// readers share this check instead of serializing on the exclusive lock.
+	db.mu.RLock()
+	if existing, ok := db.collections[name]; ok {
+		if bitWidthMismatch(existing) {
+			db.mu.RUnlock()
+			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
+		}
+		if !needEnsure(existing) {
+			db.mu.RUnlock()
+			return existing
+		}
+	}
+	db.mu.RUnlock()
+
+	// Slow path: EnsureCollection is a blocking RPC, so it runs with no
+	// db.mu held. Holding the lock across it would stall every other
+	// collection lookup (and RemoteInfo/DropCollection) for the RPC's
+	// duration and risk lock-order stalls against the server side.
+	// Ensure is idempotent, so racing goroutines for the same collection
+	// may both RPC; the install/merge below re-checks under db.mu.Lock.
+	if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
+		return &Collection{db: db, name: name, remote: db.remote, err: err}
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if existing, ok := db.collections[name]; ok {
+		if bitWidthMismatch(existing) {
+			return &Collection{db: db, name: name, remote: db.remote, err: fmt.Errorf("corkscrewdb: collection %q already exists with bit width %d", name, existing.bitWidth)}
+		}
+		if existing.remoteEnsured == nil {
+			copyCfg := cfg
+			existing.remoteEnsured = &copyCfg
+		} else {
+			if cfg.bitWidth != 0 && existing.bitWidth == 0 {
+				existing.bitWidth = cfg.bitWidth
+				existing.remoteEnsured.bitWidth = cfg.bitWidth
 			}
-			if existing.remoteEnsured == nil {
-				copyCfg := cfg
-				existing.remoteEnsured = &copyCfg
-			} else {
-				if cfg.bitWidth != 0 && existing.bitWidth == 0 {
-					existing.bitWidth = cfg.bitWidth
-					existing.remoteEnsured.bitWidth = cfg.bitWidth
-				}
-				if cfg.seed != 0 {
-					existing.remoteEnsured.seed = cfg.seed
-				}
-				if cfg.rawStoreSet {
-					existing.remoteEnsured.rawStoreSet = true
-					existing.remoteEnsured.rawStore = cfg.rawStore
-				}
-				if cfg.coldTierSet {
-					existing.remoteEnsured.coldTierSet = true
-					existing.remoteEnsured.coldTier = cfg.coldTier
-				}
-				if cfg.sparseEnabled {
-					existing.sparseEnabled = true
-					existing.remoteEnsured.sparseEnabled = true
-				}
-				if cfg.autoBM25 {
-					existing.autoBM25 = true
-					existing.remoteEnsured.autoBM25 = true
-				}
-				if cfg.indexTypeSet {
-					existing.indexType = cfg.indexType
-					existing.remoteEnsured.indexTypeSet = true
-					existing.remoteEnsured.indexType = cfg.indexType
-				}
-				if cfg.rerankDepth > 1 {
-					existing.remoteEnsured.rerankDepth = cfg.rerankDepth
-				}
-				if cfg.autoMatryoshka {
-					existing.autoMatryoshka = true
-					existing.remoteEnsured.autoMatryoshka = true
-				}
-				if cfg.matryoshkaEnabled {
-					existing.remoteEnsured.matryoshkaEnabled = true
-					existing.remoteEnsured.matryoshkaSpec = cfg.matryoshkaSpec
-				}
+			if cfg.seed != 0 {
+				existing.remoteEnsured.seed = cfg.seed
+			}
+			if cfg.rawStoreSet {
+				existing.remoteEnsured.rawStoreSet = true
+				existing.remoteEnsured.rawStore = cfg.rawStore
+			}
+			if cfg.coldTierSet {
+				existing.remoteEnsured.coldTierSet = true
+				existing.remoteEnsured.coldTier = cfg.coldTier
+			}
+			if cfg.sparseEnabled {
+				existing.sparseEnabled = true
+				existing.remoteEnsured.sparseEnabled = true
+			}
+			if cfg.autoBM25 {
+				existing.autoBM25 = true
+				existing.remoteEnsured.autoBM25 = true
+			}
+			if cfg.indexTypeSet {
+				existing.indexType = cfg.indexType
+				existing.remoteEnsured.indexTypeSet = true
+				existing.remoteEnsured.indexType = cfg.indexType
+			}
+			if cfg.rerankDepth > 1 {
+				existing.remoteEnsured.rerankDepth = cfg.rerankDepth
+			}
+			if cfg.autoMatryoshka {
+				existing.autoMatryoshka = true
+				existing.remoteEnsured.autoMatryoshka = true
+			}
+			if cfg.matryoshkaEnabled {
+				existing.remoteEnsured.matryoshkaEnabled = true
+				existing.remoteEnsured.matryoshkaSpec = cfg.matryoshkaSpec
 			}
 		}
 		return existing
 	}
 
-	if err := db.remote.EnsureCollection(ensureReqFromCollectionConfig(name, cfg)); err != nil {
-		return &Collection{db: db, name: name, remote: db.remote, err: err}
-	}
 	ensuredCopy := cfg
 	coll := &Collection{
 		db:             db,
@@ -805,7 +854,16 @@ func (s *transportServer) History(req RPCHistoryRequest, resp *RPCHistoryRespons
 	}
 	coll := s.db.Collection(req.Collection)
 	if req.UseAt {
-		versions, err := coll.At(req.AtLamport).History(req.ID)
+		// Preserve the sticky-error contract of At().History (a view over
+		// a failed collection reports coll.err) without building the
+		// full point-in-time CollectionView: historyAt binary-searches
+		// the version slice under coll.mu.RLock and caps the result to
+		// its length, so the returned slice aliases immutable history
+		// and is only read by the proto conversion below.
+		if err := coll.Err(); err != nil {
+			return err
+		}
+		versions, err := coll.historyAt(req.ID, req.AtLamport)
 		resp.Versions = versions
 		return err
 	}
@@ -831,7 +889,7 @@ func (s *transportServer) authorize(token string) error {
 	if s.db.token == "" {
 		return nil
 	}
-	if token != s.db.token {
+	if subtle.ConstantTimeCompare([]byte(token), []byte(s.db.token)) != 1 {
 		return ErrUnauthorized
 	}
 	return nil
@@ -852,6 +910,25 @@ func toRPCFilters(filters []FilterOption) []RPCFilter {
 			HasMin: filter.hasMin,
 			HasMax: filter.hasMax,
 		}
+		// Numeric range bounds have no dedicated RPCFilter fields, so
+		// they ride the existing Value (min) / MaxVal (max) string
+		// fields with HasMin/HasMax set. FilterExists /
+		// FilterNotExists / FilterNotIn need no extra fields: their
+		// op (and Values, for NotIn) already round-trip above, and
+		// the proto layer (toProtoRPCFilters/fromProtoRPCFilters)
+		// copies Op+Values+Value+MaxValue verbatim.
+		switch filter.op {
+		case filterRangeFloat:
+			out[i].Value = strconv.FormatFloat(filter.fMin, 'g', -1, 64)
+			out[i].MaxVal = strconv.FormatFloat(filter.fMax, 'g', -1, 64)
+			out[i].HasMin = true
+			out[i].HasMax = true
+		case filterRangeInt:
+			out[i].Value = strconv.FormatInt(filter.iMin, 10)
+			out[i].MaxVal = strconv.FormatInt(filter.iMax, 10)
+			out[i].HasMin = true
+			out[i].HasMax = true
+		}
 	}
 	return out
 }
@@ -867,6 +944,12 @@ func fromRPCFilters(filters []RPCFilter) []FilterOption {
 			out[i] = FilterNotEqual(filter.Key, filter.Value)
 		case filterIn:
 			out[i] = FilterIn(filter.Key, filter.Values...)
+		case filterNotIn:
+			out[i] = FilterNotIn(filter.Key, filter.Values...)
+		case filterExists:
+			out[i] = FilterExists(filter.Key)
+		case filterNotExists:
+			out[i] = FilterNotExists(filter.Key)
 		case filterPrefix:
 			out[i] = FilterPrefix(filter.Key, filter.Value)
 		case filterRange:
@@ -879,6 +962,36 @@ func fromRPCFilters(filters []RPCFilter) []FilterOption {
 				maxBound = ""
 			}
 			out[i] = FilterRange(filter.Key, minBound, maxBound)
+		case filterRangeFloat:
+			// Bounds ride Value/MaxVal (see toRPCFilters); a missing
+			// bound is open-ended.
+			fMin := math.Inf(-1)
+			if filter.HasMin {
+				if v, err := strconv.ParseFloat(filter.Value, 64); err == nil {
+					fMin = v
+				}
+			}
+			fMax := math.Inf(1)
+			if filter.HasMax {
+				if v, err := strconv.ParseFloat(filter.MaxVal, 64); err == nil {
+					fMax = v
+				}
+			}
+			out[i] = FilterRangeFloat(filter.Key, fMin, fMax)
+		case filterRangeInt:
+			iMin := int64(math.MinInt64)
+			if filter.HasMin {
+				if v, err := strconv.ParseInt(filter.Value, 10, 64); err == nil {
+					iMin = v
+				}
+			}
+			iMax := int64(math.MaxInt64)
+			if filter.HasMax {
+				if v, err := strconv.ParseInt(filter.MaxVal, 10, 64); err == nil {
+					iMax = v
+				}
+			}
+			out[i] = FilterRangeInt(filter.Key, iMin, iMax)
 		default:
 			out[i] = Filter(filter.Key, filter.Value)
 		}
@@ -1022,17 +1135,32 @@ func (s *transportServer) pullEntries(req RPCPullEntriesRequest) (RPCPullEntries
 		return RPCPullEntriesResponse{}, errStreamerUnavailable
 	}
 	pr := s.db.streamer.Pull(req.Collection, req.SinceClock, req.MaxEntries)
+	if pr.Err != nil {
+		return RPCPullEntriesResponse{}, pr.Err
+	}
+	if pr.TooOld {
+		return RPCPullEntriesResponse{}, replica.ErrPullTooOld
+	}
 	return toRPCPullEntriesResponse(pr), nil
 }
 
-func (s *transportServer) pullEntriesBlocking(req RPCPullEntriesRequest, wait time.Duration) (RPCPullEntriesResponse, error) {
+func (s *transportServer) pullEntriesBlocking(ctx context.Context, req RPCPullEntriesRequest, wait time.Duration) (RPCPullEntriesResponse, error) {
 	if err := s.authorize(req.Token); err != nil {
 		return RPCPullEntriesResponse{}, err
 	}
 	if s.db.streamer == nil {
 		return RPCPullEntriesResponse{}, errStreamerUnavailable
 	}
-	pr := s.db.streamer.PullBlocking(req.Collection, req.SinceClock, req.MaxEntries, wait)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pr := s.db.streamer.PullBlockingContext(ctx, req.Collection, req.SinceClock, req.MaxEntries, wait)
+	if pr.Err != nil {
+		return RPCPullEntriesResponse{}, pr.Err
+	}
+	if pr.TooOld {
+		return RPCPullEntriesResponse{}, replica.ErrPullTooOld
+	}
 	return toRPCPullEntriesResponse(pr), nil
 }
 

@@ -3,7 +3,7 @@ package corkscrewdb
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,10 +26,11 @@ func unpackHLC(hlc uint64) (physMs, logical uint64) {
 
 // HLC is a Hybrid Logical Clock that packs wall-clock milliseconds and a
 // logical counter into a single uint64, providing both monotonicity and
-// physical-time correlation.
+// physical-time correlation. The packed clock is held in an atomic.Uint64
+// and advanced with compare-and-swap loops, so Now/Witness/Current are
+// lock-free and safe for concurrent use without a mutex.
 type HLC struct {
-	mu      sync.Mutex
-	clock   uint64
+	clock   atomic.Uint64
 	actorID string
 }
 
@@ -48,54 +49,76 @@ var wallNow = func() uint64 {
 // If the logical counter overflows 20 bits, the physical component advances
 // by 1 and the logical counter resets to 0.
 func (h *HLC) Now() uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+	// Sample the wall clock once; CAS retries reuse this sample rather than
+	// re-reading the clock on every contention retry.
 	nowMs := wallNow()
-	prevPhys, prevLogical := unpackHLC(h.clock)
+	for {
+		prev := h.clock.Load()
+		prevPhys, prevLogical := unpackHLC(prev)
 
-	var physMs, logical uint64
-	if nowMs > prevPhys {
-		// Wall clock advanced: use it, reset logical.
-		physMs = nowMs
-		logical = 0
-	} else {
-		// Wall clock hasn't advanced (or went backward): stay on prevPhys.
-		physMs = prevPhys
-		logical = prevLogical + 1
-		if logical > hlcLogicalMask {
-			// Logical overflow: advance physical by 1, reset logical.
-			physMs++
+		var physMs, logical uint64
+		if nowMs > prevPhys {
+			// Wall clock advanced: use it, reset logical.
+			physMs = nowMs
 			logical = 0
+		} else {
+			// Wall clock hasn't advanced (or went backward): stay on prevPhys.
+			physMs = prevPhys
+			logical = prevLogical + 1
+			if logical > hlcLogicalMask {
+				// Logical overflow: advance physical by 1, reset logical.
+				physMs++
+				logical = 0
+			}
+		}
+
+		next := packHLC(physMs, logical)
+		if h.clock.CompareAndSwap(prev, next) {
+			return next
 		}
 	}
-
-	h.clock = packHLC(physMs, logical)
-	return h.clock
 }
 
 // Witness merges a remote HLC value into this clock, rejecting any remote whose
 // physical component exceeds local wall-clock by more than witnessMaxSkewMs,
 // so one peer cannot poison the cluster's physical clock arbitrarily.
 func (h *HLC) Witness(remote uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.witnessWithMaxPhys(remote, wallNow()+witnessMaxSkewMs)
+}
+
+// WitnessBatchMax witnesses the maximum remote clock observed across a batch
+// (e.g. a WAL replay segment or a replicated batch) in a single CAS update.
+// The wall clock is sampled exactly once and the witnessMaxSkewMs guard is
+// applied once to maxRemote: witnessing the packed maximum dominates every
+// other remote in the batch, so if the maximum is inside the skew window all
+// batch members are, and if it is beyond the window the batch is rejected
+// with no partial witness (no clock movement).
+func (h *HLC) WitnessBatchMax(maxRemote uint64) {
+	h.witnessWithMaxPhys(maxRemote, wallNow()+witnessMaxSkewMs)
+}
+
+// witnessWithMaxPhys is the shared lock-free max-witness core for Witness and
+// WitnessBatchMax. maxPhys is the caller-hoisted wallNow()+witnessMaxSkewMs
+// bound, sampled once by the caller.
+func (h *HLC) witnessWithMaxPhys(remote, maxPhys uint64) {
 	remotePhys, _ := unpackHLC(remote)
-	maxPhys := wallNow() + witnessMaxSkewMs
 	if remotePhys > maxPhys {
 		return // reject: too far in the future
 	}
-	if remote > h.clock {
-		h.clock = remote
+	for {
+		cur := h.clock.Load()
+		if remote <= cur {
+			return
+		}
+		if h.clock.CompareAndSwap(cur, remote) {
+			return
+		}
 	}
 }
 
 // Current returns the last HLC value without advancing the clock.
 func (h *HLC) Current() uint64 {
-	h.mu.Lock()
-	v := h.clock
-	h.mu.Unlock()
-	return v
+	return h.clock.Load()
 }
 
 // ActorID returns the actor identifier for this clock.

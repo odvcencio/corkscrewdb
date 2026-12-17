@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"sync"
 
 	"m31labs.dev/corkscrewdb/rawstore"
 	"m31labs.dev/turboquant"
@@ -165,10 +166,10 @@ type liveRerankCtx struct {
 	quantizer   *turboquant.IPQuantizer
 }
 
-func (l *liveRerankCtx) rerankColdTier() coldTierMode            { return l.coldTier }
-func (l *liveRerankCtx) rerankDim() int                          { return l.dim }
-func (l *liveRerankCtx) rerankBitWidth() int                     { return l.bitWidth }
-func (l *liveRerankCtx) rerankSeed() int64                       { return l.seed }
+func (l *liveRerankCtx) rerankColdTier() coldTierMode             { return l.coldTier }
+func (l *liveRerankCtx) rerankDim() int                           { return l.dim }
+func (l *liveRerankCtx) rerankBitWidth() int                      { return l.bitWidth }
+func (l *liveRerankCtx) rerankSeed() int64                        { return l.seed }
 func (l *liveRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return l.quantizer }
 func (l *liveRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 	return coldFloatsCollection(l.c, cands)
@@ -191,10 +192,10 @@ type viewRerankCtx struct {
 	rawStoreEnabled bool
 }
 
-func (v *viewRerankCtx) rerankColdTier() coldTierMode            { return v.coldTier }
-func (v *viewRerankCtx) rerankDim() int                          { return v.dim }
-func (v *viewRerankCtx) rerankBitWidth() int                     { return v.bitWidth }
-func (v *viewRerankCtx) rerankSeed() int64                       { return v.seed }
+func (v *viewRerankCtx) rerankColdTier() coldTierMode             { return v.coldTier }
+func (v *viewRerankCtx) rerankDim() int                           { return v.dim }
+func (v *viewRerankCtx) rerankBitWidth() int                      { return v.bitWidth }
+func (v *viewRerankCtx) rerankSeed() int64                        { return v.seed }
 func (v *viewRerankCtx) rerankQuantizer() *turboquant.IPQuantizer { return v.quantizer }
 
 func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
@@ -223,10 +224,21 @@ func (v *viewRerankCtx) rerankFloats(cands []candidate) ([][]float32, error) {
 }
 
 func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, store *rawstore.Store) ([][]float32, error) {
+	hashes := latestRawHashesForCandidates(cands, history)
+	return fetchRawVectors(cands, hashes, store), nil
+}
+
+// latestRawHashesForCandidates resolves each candidate's RawHash by walking the
+// candidate's history BACKWARDS (latest-first), matching the exact LamportClock.
+// Candidates are almost always the newest version, so the scan usually stops on
+// the first probe. Tombstoned versions are skipped. Caller must hold c.mu (or own
+// the history snapshot).
+func latestRawHashesForCandidates(cands []candidate, history map[string][]Version) [][]byte {
 	hashes := make([][]byte, len(cands))
 	for i, cand := range cands {
 		versions := history[cand.id]
-		for _, v := range versions {
+		for j := len(versions) - 1; j >= 0; j-- {
+			v := versions[j]
 			if v.Tombstone {
 				continue
 			}
@@ -236,22 +248,62 @@ func lookupRawCandidateVectors(cands []candidate, history map[string][]Version, 
 			}
 		}
 	}
+	return hashes
+}
+
+// rawFetchParallelMin is the candidate count at which raw-store lookups fan out
+// across goroutines. Below it the goroutine overhead outweighs the pread cost.
+const rawFetchParallelMin = 16
+
+// rawFetchBufPool recycles the byte buffers that GetInto decodes raw blobs into,
+// so a rerank pass does not allocate one fresh frame buffer per candidate.
+var rawFetchBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 4096)
+	return &b
+}}
+
+// fetchRawVectors reads and decodes the raw float32 vectors for the resolved
+// hashes. Missing or undecodable blobs leave a nil entry (quantized fallback).
+// For len(cands) >= rawFetchParallelMin the lookups run concurrently.
+func fetchRawVectors(cands []candidate, hashes [][]byte, store *rawstore.Store) [][]float32 {
 	out := make([][]float32, len(cands))
+	fetch := func(i int, hash []byte) {
+		bp := rawFetchBufPool.Get().(*[]byte)
+		raw, err := store.GetInto(hash, (*bp)[:0])
+		if err == nil {
+			if vec, derr := decodeRawFloat32(raw); derr == nil {
+				out[i] = vec
+			}
+		}
+		// Keep the (possibly grown) buffer for reuse; decodeRawFloat32 copies out,
+		// so the pooled slice is never aliased by a returned vector.
+		if cap(raw) > 0 {
+			*bp = raw[:0]
+		}
+		rawFetchBufPool.Put(bp)
+	}
+	if len(cands) >= rawFetchParallelMin {
+		var wg sync.WaitGroup
+		for i, hash := range hashes {
+			if len(hash) == 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(i int, hash []byte) {
+				defer wg.Done()
+				fetch(i, hash)
+			}(i, hash)
+		}
+		wg.Wait()
+		return out
+	}
 	for i, hash := range hashes {
 		if len(hash) == 0 {
 			continue
 		}
-		raw, err := store.Get(hash)
-		if err != nil {
-			continue
-		}
-		vec, err := decodeRawFloat32(raw)
-		if err != nil {
-			continue
-		}
-		out[i] = vec
+		fetch(i, hash)
 	}
-	return out, nil
+	return out
 }
 
 // coldFloatsCollection derives raw float32 vectors for the given candidates from a
@@ -286,45 +338,16 @@ func coldFloatsCollection(c *Collection, cands []candidate) ([][]float32, error)
 		return encoded, nil
 
 	case coldRaw:
-		// Read raw blobs for each candidate by looking up their version's RawHash
-		// from the collection history (by ID+lamport clock). Best-effort per-candidate;
-		// missing blobs result in nil entries (caller treats as quantized-score fallback).
-		//
-		// All c.history map reads are done UNDER c.mu.RLock() to avoid a data race
-		// with writers that do c.history[id]=... under c.mu.Lock(). We collect all
-		// hashes first, then release the lock before doing any I/O.
-		hashes := make([][]byte, len(cands))
+		// Resolve hashes under c.mu.RLock (latest-first history walk), then release
+		// the lock before any raw-store I/O. Missing blobs yield nil entries, which
+		// the caller treats as a quantized-score fallback.
 		c.mu.RLock()
-		for i, cand := range cands {
-			versions := c.history[cand.id]
-			for _, v := range versions {
-				if v.Tombstone {
-					continue
-				}
-				if v.LamportClock == cand.version && len(v.RawHash) > 0 {
-					hashes[i] = v.RawHash
-					break
-				}
-			}
-		}
+		hashes := latestRawHashesForCandidates(cands, c.history)
 		c.mu.RUnlock()
-
-		out := make([][]float32, len(cands))
-		for i, hash := range hashes {
-			if len(hash) == 0 {
-				continue
-			}
-			raw, err := c.getRaw(hash)
-			if err != nil {
-				continue
-			}
-			vec, err := decodeRawFloat32(raw)
-			if err != nil {
-				continue
-			}
-			out[i] = vec
+		if !c.rawStoreEnabled || c.rawStore == nil {
+			return nil, ErrRawStoreRequired
 		}
-		return out, nil
+		return fetchRawVectors(cands, hashes, c.rawStore), nil
 
 	default:
 		return nil, errors.New("corkscrewdb: cold-tier mode does not support raw floats")
@@ -333,6 +356,15 @@ func coldFloatsCollection(c *Collection, cands []candidate) ([][]float32, error)
 
 // decodeRawFloat32 decodes a little-endian byte slice back to a float32 slice.
 // Inverse of rawFloat32Bytes in vector_storage.go.
+// l2Norm returns the Euclidean norm of v, used as a cheap drift pre-check.
+func l2Norm(v []float32) float32 {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	return float32(math.Sqrt(sum))
+}
+
 func decodeRawFloat32(raw []byte) ([]float32, error) {
 	if len(raw)%4 != 0 {
 		return nil, errors.New("corkscrewdb: raw blob length is not a multiple of 4")
@@ -426,8 +458,14 @@ func rerankExact(ctx rerankContext, cands []candidate, qvec []float32, k int) []
 		// Drift-check: requantize the recomputed raw and compare byte-for-byte.
 		// Guard: an empty storedCode (zero MSE/Signs) means no stored code is
 		// available — treat as MISMATCH / fallback, not a spurious MATCH.
+		// Cheap pre-check: the stored Norm must equal the raw vector's L2 norm
+		// bit-for-bit before paying for a full requantization.
+		if len(cand.storedCode.MSE) == 0 || math.Float32bits(l2Norm(raw)) != math.Float32bits(cand.storedCode.Norm) {
+			scores[i] = cand.quantizedScore
+			continue
+		}
 		recomputed := q.Quantize(raw)
-		if len(cand.storedCode.MSE) == 0 || !byteEqualQuantized(&recomputed, &cand.storedCode) {
+		if !byteEqualQuantized(&recomputed, &cand.storedCode) {
 			// MISMATCH — fallback.
 			scores[i] = cand.quantizedScore
 			continue

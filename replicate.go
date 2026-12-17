@@ -56,6 +56,9 @@ func (p *RPCPuller) PullEntries(req replica.PullRequest) (replica.PullResponse, 
 		MaxEntries: req.MaxEntries,
 	})
 	if err != nil {
+		if errors.Is(err, replica.ErrPullTooOld) {
+			return replica.PullResponse{Err: replica.ErrPullTooOld, TooOld: true}, nil
+		}
 		return replica.PullResponse{}, err
 	}
 	entries := make([]replica.Entry, len(resp.Entries))
@@ -112,7 +115,7 @@ func (p *RPCPuller) PullSnapshot(req replica.SnapshotRequest) (replica.SnapshotR
 }
 
 func (p *RPCPuller) StreamEntries(ctx context.Context, req replica.PullRequest, handle func(replica.PullResponse) error) error {
-	return p.remote.StreamEntries(ctx, RPCPullEntriesRequest{
+	err := p.remote.StreamEntries(ctx, RPCPullEntriesRequest{
 		Token:      req.Token,
 		Collection: req.Collection,
 		SinceClock: req.SinceClock,
@@ -128,6 +131,10 @@ func (p *RPCPuller) StreamEntries(ctx context.Context, req replica.PullRequest, 
 			HasMore:     resp.HasMore,
 		})
 	})
+	if errors.Is(err, replica.ErrPullTooOld) {
+		return handle(replica.PullResponse{Err: replica.ErrPullTooOld, TooOld: true})
+	}
+	return err
 }
 
 // DBApplier adapts a local DB to the replica.Applier interface for receiving
@@ -169,7 +176,8 @@ func (a *DBApplier) ApplyReplicatedEntry(collection string, entry replica.Entry)
 	// non-sparse, so a mixed stream into an existing non-sparse collection does
 	// not trip the WithSparse mismatch error.
 	var opts []CollectionOption
-	if fromWALSparse(entry.Sparse) != nil && a.db.collectionSparseCompatible(collection) {
+	sparse := fromWALSparse(entry.Sparse)
+	if sparse != nil && a.db.collectionSparseCompatible(collection) {
 		opts = append(opts, WithSparse())
 	}
 	coll := a.db.Collection(collection, opts...)
@@ -180,7 +188,7 @@ func (a *DBApplier) ApplyReplicatedEntry(collection string, entry replica.Entry)
 		Quantized:    fromWALQuantized(entry.Quantized),
 		dim:          entry.Dim,
 		RawHash:      append([]byte(nil), entry.RawHash...),
-		Sparse:       fromWALSparse(entry.Sparse),
+		Sparse:       sparse,
 		Children:     fromWALChildren(entry.Children),
 		Text:         entry.Text,
 		Metadata:     cloneMetadata(entry.Metadata),
@@ -240,9 +248,10 @@ func (a *DBApplier) ApplySnapshot(data replica.SnapshotData) error {
 	if data.Seed != 0 {
 		coll.pinQuantizerSeed(data.Seed)
 	}
+	items := make([]importedItem, 0, len(data.Entries))
 	for _, record := range data.Entries {
 		for _, v := range record.Versions {
-			if err := coll.loadVersion(record.ID, Version{
+			items = append(items, importedItem{id: record.ID, v: Version{
 				Quantized:    fromWALQuantized(v.Quantized),
 				dim:          v.Dim,
 				RawHash:      append([]byte(nil), v.RawHash...),
@@ -254,12 +263,13 @@ func (a *DBApplier) ApplySnapshot(data replica.SnapshotData) error {
 				ActorID:      v.ActorID,
 				WallClock:    v.WallClock,
 				Tombstone:    v.Tombstone,
-			}); err != nil {
-				return err
-			}
+			}})
 		}
 	}
-	return nil
+	// Batched under one collection lock. Applied in-memory only (no WAL write):
+	// the follower re-pulls from its primary on restart. applyVersionLocked
+	// dedups on (LamportClock, ActorID), so a re-sent snapshot is idempotent.
+	return coll.loadSnapshotVersions(items)
 }
 
 // rawSources returns the remote clients fetchRawByHash will try, in order: the
@@ -295,6 +305,16 @@ func (db *DB) rawSources() []remoteClient {
 // ErrRawUnavailable; transient/integrity failures are returned as-is so the
 // caller may retry.
 func (db *DB) fetchRawByHash(collection string, hash []byte) ([]byte, error) {
+	return db.fetchRawByHashFrom(collection, hash, nil)
+}
+
+// fetchRawByHashFrom is fetchRawByHash with a preferred source: when the
+// caller already holds the peer that owns the blob (rebalance pull), that
+// client is tried first — one GetRaw + blake3 verify + local store — instead
+// of dialing every known peer via rawSources. Any preferred-source failure
+// (error or hash mismatch) falls through to the full source loop, preserving
+// the original terminal/retriable error semantics.
+func (db *DB) fetchRawByHashFrom(collection string, hash []byte, preferred remoteClient) ([]byte, error) {
 	if len(hash) != 32 {
 		return nil, fmt.Errorf("corkscrewdb: raw hash must be 32 bytes, got %d", len(hash))
 	}
@@ -305,6 +325,20 @@ func (db *DB) fetchRawByHash(collection string, hash []byte) ([]byte, error) {
 	// Already local? Serve from the local store.
 	if local, err := coll.getRaw(hash); err == nil {
 		return local, nil
+	}
+
+	if preferred != nil {
+		if raw, err := preferred.GetRaw(collection, hash); err == nil {
+			sum := blake3.Sum256(raw)
+			if bytes.Equal(sum[:], hash) {
+				if _, err := coll.putRaw(raw); err != nil {
+					return nil, err
+				}
+				return raw, nil
+			}
+			// Hash mismatch: reject + do not store; fall through to the
+			// source loop (retriable), matching fetchRawByHash semantics.
+		}
 	}
 
 	sources := db.rawSources()

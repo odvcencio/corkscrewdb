@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"container/list"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -198,5 +199,126 @@ func TestPutCodeFileAndHybridSearch(t *testing.T) {
 	}
 	if len(hits) == 0 || !strings.Contains(hits[0].ID, "ParseHTTPRequest") {
 		t.Fatalf("expected top hit for ParseHTTPRequest, got %+v", hits)
+	}
+}
+
+func TestEntityLockFenceTokenMonotonic(t *testing.T) {
+	mgr := NewEntityLockManager()
+	var last uint64
+	for i, name := range []string{"HandleHealth", "ParseHTTPRequest", "*"} {
+		file := "pkg/fence.go"
+		if name == "*" {
+			file = "pkg/fence_whole.go"
+		}
+		lease, err := mgr.Acquire(EntityLockRequest{
+			FilePath: file,
+			Entity:   name,
+			Source:   []byte(sampleGoLockSource),
+			Owner:    "agent-" + string(rune('a'+i)),
+			TTL:      time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("Acquire(%s): %v", name, err)
+		}
+		if lease.FenceToken <= last {
+			t.Fatalf("FenceToken not monotonic: %d after %d", lease.FenceToken, last)
+		}
+		last = lease.FenceToken
+	}
+}
+
+func TestExtractCodeEntitiesASTCacheHit(t *testing.T) {
+	src := []byte(sampleGoLockSource)
+	first, err := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := astCacheKey("pkg/cache_hit.go", src)
+	if _, ok := astCacheGet(key); !ok {
+		t.Fatal("expected AST cache entry after first extraction")
+	}
+	second, err := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) == 0 || len(first) != len(second) {
+		t.Fatalf("cache hit mismatch: %d vs %d entities", len(first), len(second))
+	}
+	for i := range first {
+		if first[i] != second[i] {
+			t.Fatalf("entity %d differs on cache hit: %+v vs %+v", i, first[i], second[i])
+		}
+	}
+	// Mutating a returned slice must not corrupt the cache.
+	second[0].Name = "mutated"
+	third, _ := extractCodeEntities("pkg/cache_hit.go", src, true)
+	if third[0].Name == "mutated" {
+		t.Fatal("cache returned shared slice to caller")
+	}
+}
+
+func TestExtractCodeEntitiesASTCachePreservesSource(t *testing.T) {
+	src := []byte(sampleGoLockSource)
+	withoutSrc, err := extractCodeEntities("pkg/cache_source_order.go", src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withoutSrc) < 3 {
+		t.Fatalf("expected >= 3 entities without source, got %d", len(withoutSrc))
+	}
+	for i, e := range withoutSrc {
+		if e.Source != "" {
+			t.Fatalf("expected empty Source when includeSource=false at %d, got %q", i, e.Source)
+		}
+	}
+	withSrc, err := extractCodeEntities("pkg/cache_source_order.go", src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withSrc) < 3 {
+		t.Fatalf("expected >= 3 entities with source, got %d", len(withSrc))
+	}
+	for i, e := range withSrc {
+		if strings.TrimSpace(e.Source) == "" {
+			t.Fatalf("expected non-empty Source when includeSource=true at %d", i)
+		}
+	}
+}
+
+func TestASTCacheByteBudgetEvictsLeastRecentlyUsed(t *testing.T) {
+	astCache.Lock()
+	oldList, oldItems, oldBytes := astCache.ll, astCache.items, astCache.bytes
+	astCache.ll = list.New()
+	astCache.items = make(map[[32]byte]*list.Element)
+	astCache.bytes = 0
+	astCache.Unlock()
+	t.Cleanup(func() {
+		astCache.Lock()
+		astCache.ll, astCache.items, astCache.bytes = oldList, oldItems, oldBytes
+		astCache.Unlock()
+	})
+
+	// Four near-limit entries fit; adding a fifth exceeds the byte budget.
+	source := strings.Repeat("x", astCacheMaxBytes/4-256)
+	var keys [5][32]byte
+	for i := 0; i < 4; i++ {
+		keys[i][0] = byte(i + 1)
+		astCachePut(keys[i], []CodeEntity{{Source: source}})
+	}
+	if _, ok := astCacheGet(keys[0]); !ok {
+		t.Fatal("expected oldest entry to exist before refreshing its LRU position")
+	}
+	keys[4][0] = 5
+	astCachePut(keys[4], []CodeEntity{{Source: source}})
+	if _, ok := astCacheGet(keys[0]); !ok {
+		t.Fatal("recently used entry was evicted instead of the least-recently-used entry")
+	}
+	if _, ok := astCacheGet(keys[1]); ok {
+		t.Fatal("least-recently-used entry survived byte-budget eviction")
+	}
+	astCache.Lock()
+	defer astCache.Unlock()
+	if astCache.bytes > astCacheMaxBytes {
+		t.Fatalf("cache byte size = %d, exceeds budget %d", astCache.bytes, astCacheMaxBytes)
 	}
 }

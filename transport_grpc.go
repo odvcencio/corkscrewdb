@@ -13,18 +13,37 @@ import (
 	grpcgo "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	grpcapi "m31labs.dev/corkscrewdb/grpc"
 	"m31labs.dev/corkscrewdb/rawstore"
+	"m31labs.dev/corkscrewdb/replica"
 	walpkg "m31labs.dev/corkscrewdb/wal"
 )
 
 const (
 	defaultGRPCDialTimeout        = 5 * time.Second
+	defaultGRPCUnaryTimeout       = 30 * time.Second
 	defaultGRPCMaxMessage         = 256 << 20
 	defaultReplicaStreamHeartbeat = 2 * time.Second
+	// HTTP/2 flow-control windows: larger than the gRPC defaults
+	// (64 KiB stream / 64 KiB connection) so bulk Put/PullSnapshot and
+	// replication streams do not stall on window updates, without
+	// letting a single connection buffer unboundedly.
+	grpcInitialWindowSize     = 2 << 20 // 2 MiB per stream
+	grpcInitialConnWindowSize = 4 << 20 // 4 MiB per connection
+	// Keepalive ping cadence shared by client and server below.
+	grpcKeepaliveTime    = 30 * time.Second
+	grpcKeepaliveTimeout = 10 * time.Second
+	// Bound on GracefulStop draining in-flight RPCs during shutdown;
+	// after this the server is force-stopped (see serveGRPC).
+	defaultGRPCGracefulStopTimeout = 5 * time.Second
 )
+
+func unaryCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), defaultGRPCUnaryTimeout)
+}
 
 type grpcClient struct {
 	conn   *grpcgo.ClientConn
@@ -41,6 +60,13 @@ func newGRPCClient(addr, token string) (*grpcClient, error) {
 		addr,
 		grpcgo.WithBlock(),
 		grpcgo.WithTransportCredentials(insecure.NewCredentials()),
+		grpcgo.WithInitialWindowSize(grpcInitialWindowSize),
+		grpcgo.WithInitialConnWindowSize(grpcInitialConnWindowSize),
+		grpcgo.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                grpcKeepaliveTime,
+			Timeout:             grpcKeepaliveTimeout,
+			PermitWithoutStream: true,
+		}),
 		grpcgo.WithDefaultCallOptions(
 			grpcgo.MaxCallRecvMsgSize(defaultGRPCMaxMessage),
 			grpcgo.MaxCallSendMsgSize(defaultGRPCMaxMessage),
@@ -162,9 +188,11 @@ func (c *grpcClient) PutVector(collection, id string, vector []float32, text str
 		Internal:   internal,
 		Collection: collection,
 		Id:         id,
-		Vector:     cloneVector(vector),
-		Text:       text,
-		Metadata:   cloneMetadata(metadata),
+		// Read-only marshal: the RPC encodes synchronously and retains
+		// neither slice nor map after the call, so no defensive copy.
+		Vector:   vector,
+		Text:     text,
+		Metadata: metadata,
 	})
 	return normalizeTransportError(err)
 }
@@ -199,7 +227,7 @@ func (c *grpcClient) SearchVector(collection string, query []float32, k int, fil
 		Token:      c.token,
 		Internal:   internal,
 		Collection: collection,
-		Query:      cloneVector(query),
+		Query:      query, // read-only marshal; see PutVector
 		K:          limit,
 		Filters:    toProtoRPCFilters(toRPCFilters(filters)),
 		UseAt:      useAt,
@@ -246,7 +274,7 @@ func (c *grpcClient) SearchPrefixVector(collection string, queryPrefix []float32
 		Token:       c.token,
 		Internal:    internal,
 		Collection:  collection,
-		QueryPrefix: cloneVector(queryPrefix),
+		QueryPrefix: queryPrefix, // read-only marshal; see PutVector
 		K:           limit,
 		Filters:     toProtoRPCFilters(toRPCFilters(filters)),
 		UseAt:       useAt,
@@ -268,7 +296,7 @@ func (c *grpcClient) SearchMulti(req RPCSearchMultiRequest) ([]SearchResult, err
 		Internal:          req.Internal,
 		Collection:        req.Collection,
 		Text:              req.Text,
-		Dense:             cloneVector(req.Dense),
+		Dense:             req.Dense, // read-only marshal; see PutVector
 		Sparse:            toProtoSparseBlock(toWALSparse(req.Sparse)),
 		Filters:           toProtoRPCFilters(req.Filters),
 		Fusion:            toProtoFusionConfig(req.Fusion),
@@ -513,15 +541,19 @@ func (c *grpcClient) PruneRebalance(shards []ShardAssignment, epoch uint64) erro
 }
 
 func (c *grpcClient) GetRaw(collection string, hash []byte) ([]byte, error) {
+	// No defensive copies (either direction): the request is encoded
+	// synchronously by the RPC and the response is a fresh per-call
+	// object nobody else retains, so returning its slice directly is
+	// safe — the caller now exclusively owns the returned bytes.
 	resp, err := c.client.GetRaw(context.Background(), &grpcapi.GetRawRequest{
 		Token:      c.token,
 		Collection: collection,
-		Hash:       append([]byte(nil), hash...),
+		Hash:       hash,
 	})
 	if err != nil {
 		return nil, classifyGetRawError(err)
 	}
-	return append([]byte(nil), resp.GetRaw()...), nil
+	return resp.GetRaw(), nil
 }
 
 // classifyGetRawError maps the GetRaw gRPC status code back to a retry policy:
@@ -608,11 +640,40 @@ type grpcServer struct {
 }
 
 func serveGRPC(db *DB, listener net.Listener) error {
+	return serveGRPCContext(context.Background(), db, listener)
+}
+
+func serveGRPCContext(ctx context.Context, db *DB, listener net.Listener) error {
 	server := grpcgo.NewServer(
 		grpcgo.MaxRecvMsgSize(defaultGRPCMaxMessage),
 		grpcgo.MaxSendMsgSize(defaultGRPCMaxMessage),
+		grpcgo.InitialWindowSize(grpcInitialWindowSize),
+		grpcgo.InitialConnWindowSize(grpcInitialConnWindowSize),
+		grpcgo.KeepaliveParams(keepalive.ServerParameters{
+			Time:    grpcKeepaliveTime,
+			Timeout: grpcKeepaliveTimeout,
+		}),
 	)
-	defer server.Stop()
+
+	// Differentiate orderly context shutdown from direct listener.Close():
+	// closing the listener directly (including test failure injection like
+	// TestHealthHandlers_ReadyzRespectsTimeout) must stop active connections
+	// immediately, whereas context cancellation drains in-flight RPCs with a
+	// bounded timeout before force-stopping.
+	serveDone := make(chan struct{})
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				gracefulStopGRPCServer(server, defaultGRPCGracefulStopTimeout)
+			case <-serveDone:
+			}
+		}()
+	}
+	defer func() {
+		close(serveDone)
+		server.Stop()
+	}()
 
 	grpcapi.RegisterCorkScrewDBServer(server, &grpcServer{
 		handler: &transportServer{db: db},
@@ -623,6 +684,31 @@ func serveGRPC(db *DB, listener net.Listener) error {
 		return nil
 	}
 	return err
+}
+
+// gracefulStopGRPCServer drains in-flight RPCs via GracefulStop, falling
+// back to an immediate Stop if draining takes longer than timeout (plus a
+// short grace for Stop itself to unblock GracefulStop). It never blocks
+// indefinitely.
+func gracefulStopGRPCServer(server *grpcgo.Server, timeout time.Duration) {
+	stopped := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(stopped)
+	}()
+	if timeout <= 0 {
+		timeout = defaultGRPCGracefulStopTimeout
+	}
+	select {
+	case <-stopped:
+		return
+	case <-time.After(timeout):
+	}
+	server.Stop()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+	}
 }
 
 func (s *grpcServer) Info(_ context.Context, req *grpcapi.InfoRequest) (*grpcapi.InfoResponse, error) {
@@ -671,13 +757,17 @@ func (s *grpcServer) EnsureCollection(_ context.Context, req *grpcapi.EnsureColl
 func (s *grpcServer) PutBatch(_ context.Context, req *grpcapi.PutBatchRequest) (*grpcapi.Empty, error) {
 	entries := make([]BatchEntry, len(req.GetEntries()))
 	for i, pb := range req.GetEntries() {
-		ent := fromProtoEntry(pb.GetEntry())
+		// No defensive clone of Vector/Metadata: the proto request is
+		// unmarshaled fresh for this call and owned exclusively by
+		// this handler, so the entries may borrow its slices/map
+		// directly (fromProtoEntry's clones would be redundant here).
+		protoEntry := pb.GetEntry()
 		entries[i] = BatchEntry{
 			ID:       pb.GetId(),
-			Text:     ent.Text,
-			Vector:   ent.Vector,
-			Metadata: ent.Metadata,
-			Sparse:   ent.Sparse,
+			Text:     protoEntry.GetText(),
+			Vector:   protoEntry.GetVector(),
+			Metadata: protoEntry.GetMetadata(),
+			Sparse:   fromWALSparse(fromProtoSparseBlock(protoEntry.GetSparse())),
 		}
 	}
 	if err := s.handler.PutBatch(RPCPutBatchRequest{
@@ -720,9 +810,12 @@ func (s *grpcServer) PutVector(_ context.Context, req *grpcapi.PutVectorRequest)
 		Internal:   req.GetInternal(),
 		Collection: req.GetCollection(),
 		ID:         req.GetId(),
-		Vector:     cloneVector(req.GetVector()),
-		Text:       req.GetText(),
-		Metadata:   cloneMetadata(req.GetMetadata()),
+		// req is owned by this RPC and discarded on return, and the
+		// downstream put path clones vector/metadata before retaining
+		// them, so passing them through uncloned is safe.
+		Vector:   req.GetVector(),
+		Text:     req.GetText(),
+		Metadata: req.GetMetadata(),
 	}, &RPCEmpty{}); err != nil {
 		return nil, grpcStatusError(err)
 	}
@@ -752,7 +845,7 @@ func (s *grpcServer) SearchVector(_ context.Context, req *grpcapi.SearchVectorRe
 		Token:      req.GetToken(),
 		Internal:   req.GetInternal(),
 		Collection: req.GetCollection(),
-		Query:      cloneVector(req.GetQuery()),
+		Query:      req.GetQuery(), // read-only during the search; see PutVector
 		K:          int(req.GetK()),
 		Filters:    fromProtoRPCFilters(req.GetFilters()),
 		UseAt:      req.GetUseAt(),
@@ -787,7 +880,7 @@ func (s *grpcServer) SearchPrefixVector(_ context.Context, req *grpcapi.SearchPr
 		Token:       req.GetToken(),
 		Internal:    req.GetInternal(),
 		Collection:  req.GetCollection(),
-		QueryPrefix: cloneVector(req.GetQueryPrefix()),
+		QueryPrefix: req.GetQueryPrefix(), // read-only during the search; see PutVector
 		K:           int(req.GetK()),
 		Filters:     fromProtoRPCFilters(req.GetFilters()),
 		UseAt:       req.GetUseAt(),
@@ -805,7 +898,7 @@ func (s *grpcServer) SearchMulti(_ context.Context, req *grpcapi.SearchMultiRequ
 		Internal:          req.GetInternal(),
 		Collection:        req.GetCollection(),
 		Text:              req.GetText(),
-		Dense:             cloneVector(req.GetDense()),
+		Dense:             req.GetDense(), // read-only during the search; see PutVector
 		Sparse:            fromWALSparse(fromProtoSparseBlock(req.GetSparse())),
 		Filters:           fromProtoRPCFilters(req.GetFilters()),
 		Fusion:            fromProtoFusionConfig(req.GetFusion()),
@@ -937,7 +1030,7 @@ func (s *grpcServer) PullEntries(_ context.Context, req *grpcapi.PullEntriesRequ
 func (s *grpcServer) StreamEntries(req *grpcapi.PullEntriesRequest, stream grpcapi.CorkScrewDB_StreamEntriesServer) error {
 	current := req.GetSinceClock()
 	for {
-		resp, err := s.handler.pullEntriesBlocking(RPCPullEntriesRequest{
+		resp, err := s.handler.pullEntriesBlocking(stream.Context(), RPCPullEntriesRequest{
 			Token:      req.GetToken(),
 			Collection: req.GetCollection(),
 			SinceClock: current,
@@ -1004,15 +1097,19 @@ func (s *grpcServer) PruneRebalance(_ context.Context, req *grpcapi.RebalanceReq
 }
 
 func (s *grpcServer) GetRaw(_ context.Context, req *grpcapi.GetRawRequest) (*grpcapi.GetRawResponse, error) {
+	// No defensive copies (either direction): the raw store hashes the
+	// key into an array and does not retain the request slice, its Get
+	// returns a freshly-read buffer, and the response is only marshaled
+	// (a read-only operation) before being discarded.
 	var resp RPCGetRawResponse
 	if err := s.handler.GetRaw(RPCGetRawRequest{
 		Token:      req.GetToken(),
 		Collection: req.GetCollection(),
-		Hash:       append([]byte(nil), req.GetHash()...),
+		Hash:       req.GetHash(),
 	}, &resp); err != nil {
 		return nil, grpcStatusError(err)
 	}
-	return &grpcapi.GetRawResponse{Raw: append([]byte(nil), resp.Raw...)}, nil
+	return &grpcapi.GetRawResponse{Raw: resp.Raw}, nil
 }
 
 func (s *grpcServer) FreezeRebalance(_ context.Context, req *grpcapi.FreezeRebalanceRequest) (*grpcapi.Empty, error) {
@@ -1065,6 +1162,9 @@ func grpcStatusError(err error) error {
 	if errors.Is(err, ErrUnauthorized) {
 		return status.Error(codes.Unauthenticated, ErrUnauthorized.Error())
 	}
+	if errors.Is(err, replica.ErrPullTooOld) {
+		return status.Error(codes.OutOfRange, replica.ErrPullTooOld.Error())
+	}
 	// Raw-store failure modes carry distinct retry semantics for the follower:
 	// not-found is terminal (codes.NotFound), integrity-mismatch is retriable
 	// (codes.DataLoss).
@@ -1111,6 +1211,11 @@ func normalizeTransportError(err error) error {
 		return nil
 	case codes.Unauthenticated:
 		return ErrUnauthorized
+	case codes.OutOfRange:
+		if strings.Contains(strings.ToLower(st.Message()), "pull too old") {
+			return replica.ErrPullTooOld
+		}
+		return errors.New(st.Message())
 	case codes.FailedPrecondition:
 		return fmt.Errorf("%w: %s", ErrStaleEpoch, st.Message())
 	case codes.AlreadyExists:
@@ -1137,10 +1242,14 @@ func isClosedListenerError(err error) bool {
 }
 
 func toProtoEntry(entry Entry) *grpcapi.Entry {
+	// Vector/Metadata are aliased, not cloned: every caller marshals
+	// the returned Entry synchronously as part of an RPC and retains
+	// nothing of the proto afterwards, so the marshal's read-only
+	// access cannot race the caller's later reuse of its own slices.
 	return &grpcapi.Entry{
 		Text:     entry.Text,
-		Vector:   cloneVector(entry.Vector),
-		Metadata: cloneMetadata(entry.Metadata),
+		Vector:   entry.Vector,
+		Metadata: entry.Metadata,
 		Sparse:   toProtoSparseBlock(toWALSparse(entry.Sparse)),
 	}
 }
@@ -1373,11 +1482,14 @@ func toProtoSearchResults(results []SearchResult) []*grpcapi.SearchResult {
 	}
 	out := make([]*grpcapi.SearchResult, len(results))
 	for i, result := range results {
+		// Metadata is aliased, not cloned: the proto response is only
+		// marshaled (read-only) by gRPC and then discarded, while the
+		// SearchResults were freshly built for this call.
 		out[i] = &grpcapi.SearchResult{
 			Id:       result.ID,
 			Score:    result.Score,
 			Text:     result.Text,
-			Metadata: cloneMetadata(result.Metadata),
+			Metadata: result.Metadata,
 			Version:  result.Version,
 		}
 	}
@@ -1390,11 +1502,16 @@ func fromProtoSearchResults(results []*grpcapi.SearchResult) []SearchResult {
 	}
 	out := make([]SearchResult, len(results))
 	for i, result := range results {
+		// Metadata is aliased, not cloned: results come from a fresh
+		// per-call response that is discarded after conversion, so the
+		// returned SearchResult exclusively owns the map (callers may
+		// mutate it without corrupting any shared state). A nil/empty
+		// wire map stays nil/empty exactly as cloneMetadata produced.
 		out[i] = SearchResult{
 			ID:       result.GetId(),
 			Score:    result.GetScore(),
 			Text:     result.GetText(),
-			Metadata: cloneMetadata(result.GetMetadata()),
+			Metadata: result.GetMetadata(),
 			Version:  result.GetVersion(),
 		}
 	}

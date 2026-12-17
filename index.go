@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"m31labs.dev/turboquant"
 )
@@ -41,21 +42,40 @@ type indexEntry struct {
 
 const fastScanMinRows = 256
 
+type fastScanState struct {
+	gen       uint64
+	corpus    *turboquant.FastScanCorpus
+	rowToSlot []int
+}
+
 type index struct {
-	mu          sync.RWMutex
-	quantizer   *turboquant.IPQuantizer
-	entries     []indexEntry
-	idIndex     map[string]int
-	metaIdx     *metaIndex
-	mutationGen uint64 // incremented under mu.Lock() on every mutation
+	mu               sync.RWMutex
+	quantizer        *turboquant.IPQuantizer
+	entries          []indexEntry
+	idIndex          map[string]int
+	metaIdx          *metaIndex
+	mutationGen      uint64 // incremented under mu.Lock() on every mutation
+	liveCount        int    // number of entries with !dead (Len is O(1))
+	childCount       int    // number of child entries (dead or live)
+	childrenByParent map[string][]string
 
 	// Lazily packed 32-vector transposed FastScanCorpus for SIMD ADC scans.
 	// Lock order invariant: always idx.mu -> idx.fsMu (never reversed).
-	fsMu        sync.Mutex
-	fsGen       uint64
-	fsCorpus    *turboquant.FastScanCorpus
-	fsRowToSlot []int
-	fsScorePool sync.Pool
+	// fsState is published via atomic.Pointer for lock-free reads; fsRebuildGen
+	// is bumped only on update/remove (not pure appends, which Append incrementally).
+	fsMu              sync.Mutex
+	fsState           atomic.Pointer[fastScanState]
+	fsRebuildGen      uint64
+	fsBuiltRebuildGen uint64
+	fsScorePool       sync.Pool
+	pqPool            sync.Pool
+	fqPool            sync.Pool
+
+	// rowToEntry/liveCount cache for corpusRowMapLocked, keyed by mutationGen.
+	// Guarded by idx.mu (write-held when refreshed, see corpusRowMapLocked).
+	rowToEntry  []int
+	rowMapGen   uint64
+	rowMapValid bool
 }
 
 func (idx *index) ensureFastScanLocked() (*turboquant.FastScanCorpus, []int) {
@@ -64,23 +84,22 @@ func (idx *index) ensureFastScanLocked() (*turboquant.FastScanCorpus, []int) {
 	}
 	idx.fsMu.Lock()
 	defer idx.fsMu.Unlock()
-	if idx.fsCorpus != nil && idx.fsGen == idx.mutationGen {
-		return idx.fsCorpus, idx.fsRowToSlot
+	if cur := idx.fsState.Load(); cur != nil && cur.gen == idx.mutationGen && idx.fsBuiltRebuildGen == idx.fsRebuildGen {
+		return cur.corpus, cur.rowToSlot
 	}
-	liveCount := 0
+	live := 0
 	for i := range idx.entries {
 		if !idx.entries[i].child && !idx.entries[i].dead {
-			liveCount++
+			live++
 		}
 	}
-	if liveCount < fastScanMinRows {
-		idx.fsCorpus = nil
-		idx.fsRowToSlot = nil
-		idx.fsGen = idx.mutationGen
+	if live < fastScanMinRows {
+		idx.fsState.Store(&fastScanState{gen: idx.mutationGen})
+		idx.fsBuiltRebuildGen = idx.fsRebuildGen
 		return nil, nil
 	}
-	fs := turboquant.NewFastScanCorpusCap(idx.quantizer, liveCount)
-	rowToSlot := make([]int, 0, liveCount)
+	fs := turboquant.NewFastScanCorpusCap(idx.quantizer, live)
+	rowToSlot := make([]int, 0, live)
 	for i := range idx.entries {
 		e := &idx.entries[i]
 		if e.child || e.dead {
@@ -89,10 +108,131 @@ func (idx *index) ensureFastScanLocked() (*turboquant.FastScanCorpus, []int) {
 		fs.Append(e.qv)
 		rowToSlot = append(rowToSlot, i)
 	}
-	idx.fsCorpus = fs
-	idx.fsRowToSlot = rowToSlot
-	idx.fsGen = idx.mutationGen
+	idx.fsState.Store(&fastScanState{gen: idx.mutationGen, corpus: fs, rowToSlot: rowToSlot})
+	idx.fsBuiltRebuildGen = idx.fsRebuildGen
 	return fs, rowToSlot
+}
+
+// fastScanBumpRebuildLocked marks the cached FastScan corpus stale. Caller holds mu.Lock.
+func (idx *index) fastScanBumpRebuildLocked() { idx.fsRebuildGen++ }
+
+// fastScanAppendLocked incrementally appends one row to the cached FastScan
+// corpus on a pure-append write. No-op when no corpus is built or a rebuild
+// is pending. Caller holds mu.Lock and has already bumped mutationGen.
+func (idx *index) fastScanAppendLocked(qv turboquant.IPQuantized, slot int) {
+	if idx.quantizer == nil || idx.quantizer.BitWidth() > 5 {
+		return
+	}
+	idx.fsMu.Lock()
+	defer idx.fsMu.Unlock()
+	cur := idx.fsState.Load()
+	if cur == nil || cur.corpus == nil || idx.fsBuiltRebuildGen != idx.fsRebuildGen {
+		return
+	}
+	cur.corpus.Append(qv)
+	// Amortized O(1): append in place. cur.rowToSlot is only read under fsMu
+	// (via ensureFastScanLocked) and under idx.mu, and writers hold idx.mu.Lock.
+	rowToSlot := append(cur.rowToSlot, slot)
+	idx.fsState.Store(&fastScanState{gen: idx.mutationGen, corpus: cur.corpus, rowToSlot: rowToSlot})
+}
+
+// fastScanAppendBatchLocked appends many rows to the cached FastScan corpus in
+// one pass (single state publish). Caller holds mu.Lock.
+func (idx *index) fastScanAppendBatchLocked(qvs []turboquant.IPQuantized, slots []int) {
+	if len(qvs) == 0 || idx.quantizer == nil || idx.quantizer.BitWidth() > 5 {
+		return
+	}
+	idx.fsMu.Lock()
+	defer idx.fsMu.Unlock()
+	cur := idx.fsState.Load()
+	if cur == nil || cur.corpus == nil || idx.fsBuiltRebuildGen != idx.fsRebuildGen {
+		return
+	}
+	for i := range qvs {
+		cur.corpus.Append(qvs[i])
+	}
+	rowToSlot := append(cur.rowToSlot, slots...)
+	idx.fsState.Store(&fastScanState{gen: idx.mutationGen, corpus: cur.corpus, rowToSlot: rowToSlot})
+}
+
+// corpusRowMapLocked returns the cached row->entry-slot map and live (non-child,
+// non-dead) row count, keyed by mutationGen. Caller holds idx.mu (R or W).
+// The cache is refreshed lazily; callers can skip the O(N) corpusSnapshotLocked
+// copy whenever mutationGen has not changed.
+func (idx *index) corpusRowMapLocked() ([]int, int) {
+	if idx.rowMapGen == idx.mutationGen && idx.rowMapValid {
+		return idx.rowToEntry, idx.liveCount
+	}
+	rows := make([]int, 0, idx.liveCount)
+	for i := range idx.entries {
+		if idx.entries[i].child || idx.entries[i].dead {
+			continue
+		}
+		rows = append(rows, i)
+	}
+	idx.rowToEntry = rows
+	idx.rowMapGen = idx.mutationGen
+	idx.rowMapValid = true
+	return rows, len(rows)
+}
+
+func (idx *index) prepareQueryPooled(query []float32) *turboquant.PreparedQuery {
+	var pq *turboquant.PreparedQuery
+	if v := idx.pqPool.Get(); v != nil {
+		pq = v.(*turboquant.PreparedQuery)
+	} else {
+		p := idx.quantizer.AllocPreparedQuery()
+		pq = &p
+	}
+	idx.quantizer.PrepareQueryTo(pq, query)
+	return pq
+}
+
+func (idx *index) releasePreparedQuery(pq *turboquant.PreparedQuery) {
+	if pq != nil {
+		idx.pqPool.Put(pq)
+	}
+}
+
+func (idx *index) prepareFastScanQueryPooled(query []float32) *turboquant.FastScanQuery {
+	var fq *turboquant.FastScanQuery
+	if v := idx.fqPool.Get(); v != nil {
+		fq = v.(*turboquant.FastScanQuery)
+	} else {
+		f := idx.quantizer.AllocFastScanQuery()
+		fq = &f
+	}
+	idx.quantizer.PrepareFastScanQueryTo(fq, query)
+	return fq
+}
+
+func (idx *index) releaseFastScanQuery(fq *turboquant.FastScanQuery) {
+	if fq != nil {
+		idx.fqPool.Put(fq)
+	}
+}
+
+func (idx *index) childTrackAddLocked(parentID, entryID string) {
+	if idx.childrenByParent == nil {
+		idx.childrenByParent = make(map[string][]string)
+	}
+	idx.childrenByParent[parentID] = append(idx.childrenByParent[parentID], entryID)
+	idx.childCount++
+}
+
+func (idx *index) childTrackRemoveLocked(parentID, entryID string) {
+	list := idx.childrenByParent[parentID]
+	for i, id := range list {
+		if id == entryID {
+			list[i] = list[len(list)-1]
+			idx.childrenByParent[parentID] = list[:len(list)-1]
+			if len(list)-1 == 0 {
+				delete(idx.childrenByParent, parentID)
+			}
+			break
+		}
+	}
+	idx.childCount--
 }
 
 func (idx *index) acquireScoreBuf(n int) []float32 {
@@ -117,10 +257,11 @@ func newIndex(dim, bitWidth int, seed int64) *index {
 
 func newIndexWithQuantizer(q *turboquant.IPQuantizer) *index {
 	return &index{
-		quantizer: q,
-		entries:   make([]indexEntry, 0),
-		idIndex:   make(map[string]int),
-		metaIdx:   newMetaIndex(),
+		quantizer:        q,
+		entries:          make([]indexEntry, 0),
+		idIndex:          make(map[string]int),
+		metaIdx:          newMetaIndex(),
+		childrenByParent: make(map[string][]string),
 	}
 }
 
@@ -139,6 +280,8 @@ func (idx *index) AddBatch(ids []string, vecs [][]float32, texts []string, metas
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	var appQVs []turboquant.IPQuantized
+	var appSlots []int
 	for i, id := range ids {
 		entry := indexEntry{
 			id:       id,
@@ -151,16 +294,31 @@ func (idx *index) AddBatch(ids []string, vecs [][]float32, texts []string, metas
 			if !idx.entries[pos].child && !idx.entries[pos].dead {
 				idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
 			}
+			if idx.entries[pos].child {
+				idx.childTrackRemoveLocked(idx.entries[pos].parentID, idx.entries[pos].id)
+			}
+			if idx.entries[pos].dead {
+				idx.liveCount++
+			}
 			idx.entries[pos] = entry
 			idx.metaIdx.SetSlot(pos, entry.metadata)
+			idx.mutationGen++
+			idx.fastScanBumpRebuildLocked()
 			continue
 		}
 		pos := len(idx.entries)
 		idx.idIndex[id] = pos
 		idx.entries = append(idx.entries, entry)
+		idx.liveCount++
 		idx.metaIdx.SetSlot(pos, entry.metadata)
+		idx.mutationGen++
+		appQVs = append(appQVs, entry.qv)
+		appSlots = append(appSlots, pos)
 	}
-	idx.mutationGen++
+	// Batch-append new rows into the cached FastScan corpus once. Updates to
+	// existing slots bump the rebuild generation inside the loop above, which
+	// makes this a no-op so the cache is rebuilt lazily instead.
+	idx.fastScanAppendBatchLocked(appQVs, appSlots)
 }
 
 func (idx *index) Remove(id string) bool {
@@ -177,20 +335,30 @@ func (idx *index) Remove(id string) bool {
 func (idx *index) removePackedChildren(parentID string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	for i := 0; i < len(idx.entries); {
-		if idx.entries[i].child && idx.entries[i].parentID == parentID {
-			idx.removeAtLocked(i)
-			continue
+	if idx.childCount == 0 {
+		return
+	}
+	childIDs := append([]string(nil), idx.childrenByParent[parentID]...)
+	delete(idx.childrenByParent, parentID)
+	for _, cid := range childIDs {
+		if pos, ok := idx.idIndex[cid]; ok {
+			idx.removeAtLocked(pos)
 		}
-		i++
 	}
 }
 
 func (idx *index) removeAtLocked(pos int) {
 	last := len(idx.entries) - 1
-	removedID := idx.entries[pos].id
-	if !idx.entries[pos].child && !idx.entries[pos].dead {
-		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+	removed := idx.entries[pos]
+	removedID := removed.id
+	if removed.child {
+		idx.childTrackRemoveLocked(removed.parentID, removed.id)
+	}
+	if !removed.dead {
+		idx.liveCount--
+	}
+	if !removed.child && !removed.dead {
+		idx.metaIdx.ClearSlot(pos, removed.metadata)
 	}
 	if pos != last {
 		if !idx.entries[last].child && !idx.entries[last].dead {
@@ -205,6 +373,7 @@ func (idx *index) removeAtLocked(pos int) {
 	idx.entries = idx.entries[:last]
 	delete(idx.idIndex, removedID)
 	idx.mutationGen++
+	idx.fastScanBumpRebuildLocked()
 }
 
 func (idx *index) addQuantized(id string, qv turboquant.IPQuantized, text string, metadata map[string]string, version uint64) {
@@ -221,16 +390,25 @@ func (idx *index) addQuantized(id string, qv turboquant.IPQuantized, text string
 		if !idx.entries[pos].child && !idx.entries[pos].dead {
 			idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
 		}
+		if idx.entries[pos].child {
+			idx.childTrackRemoveLocked(idx.entries[pos].parentID, idx.entries[pos].id)
+		}
+		if idx.entries[pos].dead {
+			idx.liveCount++
+		}
 		idx.entries[pos] = entry
 		idx.metaIdx.SetSlot(pos, entry.metadata)
 		idx.mutationGen++
+		idx.fastScanBumpRebuildLocked()
 		return
 	}
 	pos := len(idx.entries)
 	idx.idIndex[id] = pos
 	idx.entries = append(idx.entries, entry)
+	idx.liveCount++
 	idx.metaIdx.SetSlot(pos, entry.metadata)
 	idx.mutationGen++
+	idx.fastScanAppendLocked(entry.qv, pos)
 }
 
 func (idx *index) addPackedChild(parentID string, parent Version, child ChildVector) {
@@ -255,11 +433,22 @@ func (idx *index) addPackedChild(parentID string, parent Version, child ChildVec
 		child:          true,
 	}
 	if pos, ok := idx.idIndex[id]; ok {
+		if !idx.entries[pos].child {
+			idx.childTrackAddLocked(parentID, id)
+		} else if idx.entries[pos].parentID != parentID {
+			idx.childTrackRemoveLocked(idx.entries[pos].parentID, idx.entries[pos].id)
+			idx.childTrackAddLocked(parentID, id)
+		}
+		if idx.entries[pos].dead {
+			idx.liveCount++
+		}
 		idx.entries[pos] = entry
 		return
 	}
 	idx.idIndex[id] = len(idx.entries)
 	idx.entries = append(idx.entries, entry)
+	idx.liveCount++
+	idx.childTrackAddLocked(parentID, id)
 }
 
 func packedChildIndexID(parentID, childID string) string {
@@ -352,7 +541,9 @@ func (idx *index) Search(query []float32, k int, filters []FilterOption) []Searc
 		idx.mu.RUnlock()
 		return nil
 	}
-	pq := idx.quantizer.PrepareQuery(query)
+	pqPtr := idx.prepareQueryPooled(query)
+	defer idx.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
 	ds := newDefaultScorer(idx.quantizer)
 	corpus := liveEntryCorpus{entries: idx.entries}
 	var hits []ScoredHit
@@ -399,13 +590,19 @@ func (idx *index) SearchParents(query []float32, k int, cfg parentSearchConfig) 
 		return nil, errors.New("corkscrewdb: WithChildOverfetch is unsupported for exact flat parent search in v1")
 	}
 	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	n := len(idx.entries)
 	if n == 0 {
-		idx.mu.RUnlock()
 		return nil, nil
 	}
-	pq := idx.quantizer.PrepareQuery(query)
-	best := make(map[string]ParentSearchResult)
+	pqPtr := idx.prepareQueryPooled(query)
+	defer idx.releasePreparedQuery(pqPtr)
+	pq := *pqPtr
+	type cand struct {
+		slot  int
+		score float32
+	}
+	best := make(map[string]cand)
 	for i := 0; i < n; i++ {
 		entry := idx.entries[i]
 		if !entry.child || entry.dead {
@@ -414,32 +611,44 @@ func (idx *index) SearchParents(query []float32, k int, cfg parentSearchConfig) 
 		if !matchesFilters(entry.parentMetadata, cfg.parentFilters) || !matchesFilters(entry.childMetadata, cfg.childFilters) {
 			continue
 		}
-		score := idx.quantizer.InnerProductPrepared(entry.qv, pq)
-		result := ParentSearchResult{
-			ID:            entry.parentID,
-			Score:         score,
-			Text:          entry.parentText,
-			Metadata:      cloneMetadata(entry.parentMetadata),
-			Version:       entry.version,
-			ChildID:       entry.childID,
-			ChildScore:    score,
-			ChildText:     entry.childText,
-			ChildMetadata: cloneMetadata(entry.childMetadata),
+		if cur, ok := best[entry.parentID]; ok {
+			if bound, prunable := pq.ScoreUpperBound(entry.qv.Norm, entry.qv.ResNorm); prunable && bound < cur.score {
+				continue
+			}
 		}
-		current, ok := best[entry.parentID]
-		if !ok || parentResultLess(current, result) {
-			best[entry.parentID] = result
+		var score float32
+		if len(entry.qv.MSE) > 0 || len(entry.qv.Signs) > 0 {
+			score = idx.quantizer.InnerProductPreparedTrusted(entry.qv, pq)
+		} else {
+			score = idx.quantizer.InnerProductPrepared(entry.qv, pq)
+		}
+		cur, ok := best[entry.parentID]
+		if !ok || score > cur.score || (score == cur.score && entry.childID < idx.entries[cur.slot].childID) {
+			best[entry.parentID] = cand{slot: i, score: score}
 		}
 	}
-	idx.mu.RUnlock()
-
-	results := make([]ParentSearchResult, 0, len(best))
-	for _, result := range best {
-		results = append(results, result)
+	type pair struct {
+		res  ParentSearchResult
+		slot int
 	}
-	sortParentSearchResults(results)
-	if len(results) > k {
-		results = results[:k]
+	pairs := make([]pair, 0, len(best))
+	for parentID, c := range best {
+		pairs = append(pairs, pair{res: ParentSearchResult{ID: parentID, Score: c.score, ChildID: idx.entries[c.slot].childID, ChildScore: c.score}, slot: c.slot})
+	}
+	sort.Slice(pairs, func(i, j int) bool { return parentResultLess(pairs[j].res, pairs[i].res) })
+	if len(pairs) > k {
+		pairs = pairs[:k]
+	}
+	results := make([]ParentSearchResult, 0, len(pairs))
+	for _, p := range pairs {
+		entry := &idx.entries[p.slot]
+		r := p.res
+		r.Text = entry.parentText
+		r.Metadata = cloneMetadata(entry.parentMetadata)
+		r.Version = entry.version
+		r.ChildText = entry.childText
+		r.ChildMetadata = cloneMetadata(entry.childMetadata)
+		results = append(results, r)
 	}
 	return results, nil
 }
@@ -463,13 +672,7 @@ func parentResultLess(a, b ParentSearchResult) bool {
 func (idx *index) Len() int {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	n := 0
-	for i := range idx.entries {
-		if !idx.entries[i].dead {
-			n++
-		}
-	}
-	return n
+	return idx.liveCount
 }
 
 // putAt writes a quantized row at an explicit slot, growing the entries slice as
@@ -482,10 +685,17 @@ func (idx *index) putAt(pos int, id string, qv turboquant.IPQuantized, text stri
 	for len(idx.entries) <= pos {
 		idx.entries = append(idx.entries, indexEntry{dead: true})
 	}
-	if !idx.entries[pos].child && !idx.entries[pos].dead {
-		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
+	oldEntry := idx.entries[pos]
+	if !oldEntry.child && !oldEntry.dead {
+		idx.metaIdx.ClearSlot(pos, oldEntry.metadata)
 	}
-	if old := idx.entries[pos].id; old != "" {
+	if oldEntry.child {
+		idx.childTrackRemoveLocked(oldEntry.parentID, oldEntry.id)
+	}
+	if !oldEntry.dead {
+		idx.liveCount--
+	}
+	if old := oldEntry.id; old != "" {
 		if p, ok := idx.idIndex[old]; ok && p == pos {
 			delete(idx.idIndex, old)
 		}
@@ -497,9 +707,11 @@ func (idx *index) putAt(pos int, id string, qv turboquant.IPQuantized, text stri
 		metadata: cloneMetadata(metadata),
 		version:  version,
 	}
+	idx.liveCount++
 	idx.idIndex[id] = pos
 	idx.metaIdx.SetSlot(pos, idx.entries[pos].metadata)
 	idx.mutationGen++
+	idx.fastScanBumpRebuildLocked()
 }
 
 // tombstoneAt marks the slot at pos dead and removes its id from idIndex. The row
@@ -513,12 +725,16 @@ func (idx *index) tombstoneAt(pos int) {
 	if !idx.entries[pos].child && !idx.entries[pos].dead {
 		idx.metaIdx.ClearSlot(pos, idx.entries[pos].metadata)
 	}
+	if !idx.entries[pos].dead {
+		idx.liveCount--
+	}
 	id := idx.entries[pos].id
 	if p, ok := idx.idIndex[id]; ok && p == pos {
 		delete(idx.idIndex, id)
 	}
 	idx.entries[pos].dead = true
 	idx.mutationGen++
+	idx.fastScanBumpRebuildLocked()
 }
 
 type searchHeap []SearchResult

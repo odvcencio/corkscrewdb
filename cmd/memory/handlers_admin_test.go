@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"m31labs.dev/corkscrewdb"
@@ -172,6 +173,33 @@ func TestAdmin_CreateCollectionOK(t *testing.T) {
 	first, _ := colls[0].(map[string]any)
 	if first["name"] != "agent-memory" {
 		t.Errorf("list[0].name=%v want agent-memory", first["name"])
+	}
+}
+
+func TestAdmin_ConcurrentConflictingCreate(t *testing.T) {
+	h := newAdminHandler(t)
+	statuses := make(chan int, 2)
+	var wg sync.WaitGroup
+	for _, width := range []int{2, 4} {
+		wg.Add(1)
+		go func(width int) {
+			defer wg.Done()
+			var body bytes.Buffer
+			_ = json.NewEncoder(&body).Encode(map[string]any{"name": "concurrent", "bit_width": width, "retention": "keep-all"})
+			req := withAdminCtx(httptest.NewRequest(http.MethodPost, "/admin/collections", &body), true)
+			resp := httptest.NewRecorder()
+			h.handleCreateCollection(resp, req)
+			statuses <- resp.Code
+		}(width)
+	}
+	wg.Wait()
+	close(statuses)
+	counts := map[int]int{}
+	for status := range statuses {
+		counts[status]++
+	}
+	if counts[http.StatusOK] != 1 || counts[http.StatusConflict] != 1 {
+		t.Fatalf("concurrent conflicting create statuses: %v, want one 200 and one 409", counts)
 	}
 }
 

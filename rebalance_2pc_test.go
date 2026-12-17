@@ -588,6 +588,52 @@ func injectFailingPeer(t *testing.T, db *DB, addr, failOn string, failAfter int,
 	return fc
 }
 
+type blockingFreezeClient struct {
+	remoteClient
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (b *blockingFreezeClient) FreezeRebalance(shards []ShardAssignment, epoch uint64, coordinator string) error {
+	close(b.entered)
+	<-b.release
+	return b.remoteClient.FreezeRebalance(shards, epoch, coordinator)
+}
+
+func TestOrchestrateRebalanceRejectsConcurrentCall(t *testing.T) {
+	a, b, l1, _ := twoNode2PC(t)
+	inner, err := a.db.peerClient(b.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFn()
+	a.db.mu.Lock()
+	a.db.peerClients[b.addr] = &blockingFreezeClient{remoteClient: inner, entered: entered, release: release}
+	a.db.mu.Unlock()
+	first := make(chan error, 1)
+	go func() { first <- a.db.OrchestrateRebalance(l1...) }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first rebalance did not reach the blocked freeze")
+	}
+	if err := a.db.OrchestrateRebalance(l1...); !errors.Is(err, ErrRebalanceInProgress) {
+		t.Fatalf("concurrent OrchestrateRebalance error = %v, want ErrRebalanceInProgress", err)
+	}
+	releaseFn()
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("first OrchestrateRebalance error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first rebalance did not finish after releasing freeze")
+	}
+}
+
 func TestFreezeFailAborts(t *testing.T) {
 	a, b, l1, movingID := twoNode2PC(t)
 
@@ -1391,4 +1437,70 @@ func TestPureGainerPersistsCoordinatorAndRecovers(t *testing.T) {
 		t.Fatalf("post-recovery write to gained key err = %v, want nil (unfrozen)", err)
 	}
 	_ = movingID
+}
+
+type abortProbeClient struct {
+	remoteClient
+	failFreeze bool
+	mu         sync.Mutex
+	freezes    int
+	aborts     int
+}
+
+func (*abortProbeClient) Close() error { return nil }
+
+func (p *abortProbeClient) FreezeRebalance(_ []ShardAssignment, _ uint64, _ string) error {
+	p.mu.Lock()
+	p.freezes++
+	fail := p.failFreeze
+	p.mu.Unlock()
+	if fail {
+		return errors.New("injected freeze failure")
+	}
+	return nil
+}
+
+func (p *abortProbeClient) AbortRebalance(uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.aborts++
+	return nil
+}
+
+func TestFreezeFailureAbortsEveryCandidateLoser(t *testing.T) {
+	maxKey := ^uint64(0)
+	addrB, addrC, addrA := reservePort(t), reservePort(t), reservePort(t)
+	one, two := maxKey/3, (maxKey/3)*2
+	old := []ShardAssignment{
+		{ID: "a", Owner: LocalShardOwner, Start: 0, End: one},
+		{ID: "b", Owner: addrB, Start: one + 1, End: two},
+		{ID: "c", Owner: addrC, Start: two + 1, End: maxKey},
+	}
+	db, err := Open(filepath.Join(t.TempDir(), "all-loser-abort.csdb"), WithProvider(&mockProvider{dim: 16}), WithPeers(addrB, addrC), WithShards(old...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.registerServeAddr(addrA)
+	successful, failing := &abortProbeClient{}, &abortProbeClient{failFreeze: true}
+	db.mu.Lock()
+	db.peerClients[addrB], db.peerClients[addrC] = successful, failing
+	db.mu.Unlock()
+	if err := db.OrchestrateRebalance(ShardAssignment{ID: "all", Owner: LocalShardOwner, Start: 0, End: maxKey}); err == nil {
+		t.Fatal("OrchestrateRebalance succeeded despite a candidate loser freeze failure")
+	}
+	for target, probe := range map[string]*abortProbeClient{addrB: successful, addrC: failing} {
+		probe.mu.Lock()
+		freezes, aborts := probe.freezes, probe.aborts
+		probe.mu.Unlock()
+		if freezes != 1 {
+			t.Errorf("candidate loser %q freeze calls = %d, want 1", target, freezes)
+		}
+		if aborts != 1 {
+			t.Errorf("candidate loser %q abort calls = %d, want 1 even when freeze failed", target, aborts)
+		}
+	}
+	if phase := db.rebalanceSnapshot().phase; phase != phaseIdle {
+		t.Fatalf("coordinator phase after freeze failure = %v, want IDLE", phase)
+	}
 }

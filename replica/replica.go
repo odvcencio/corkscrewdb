@@ -3,6 +3,8 @@ package replica
 import (
 	"context"
 	"errors"
+	"math/rand"
+	"sort"
 	"sync"
 	"time"
 
@@ -60,7 +62,22 @@ type PullResponse struct {
 	Entries     []Entry
 	LatestClock uint64
 	HasMore     bool
+	// Err is non-nil when the pull cannot be served from the retained
+	// window (see ErrPullTooOld). When Err is set, Entries is empty and
+	// callers should fall back to a snapshot (Follower.CatchUp) rather
+	// than applying a partial tail. Backward compatible: nil on success.
+	Err error
+	// TooOld mirrors errors.Is(Err, ErrPullTooOld) for callers that prefer
+	// a plain boolean check.
+	TooOld bool
 }
+
+// ErrPullTooOld indicates a pull whose SinceClock predates the streamer's
+// retained window: entries the follower has not yet applied were evicted
+// by SetMaxEntriesPerCollection, so the gap cannot be served incrementally
+// and a snapshot catch-up is required. It is never returned when retention
+// is unlimited (the default).
+var ErrPullTooOld = errors.New("replica: pull too old: entries evicted, snapshot required")
 
 // SnapshotRequest asks for a full collection snapshot.
 type SnapshotRequest struct {
@@ -80,28 +97,187 @@ type Applier interface {
 }
 
 // Streamer reads WAL entries from a collection's history for replication.
+// Entries per collection are kept sorted by LamportClock ascending
+// (stable for equal clocks); see insertSorted.
+//
+// Locking: the map lock s.mu is held only to look up or insert a
+// collection's state. All per-collection data is guarded by that
+// collection's own lock, so writers to one collection never block readers
+// of another.
 type Streamer struct {
+	mu    sync.Mutex
+	colls map[string]*collState
+	// maxEntries bounds retained entries per collection; 0 = unlimited.
+	// Guarded by s.mu (read by trimming under each collection lock via
+	// MaxEntriesPerCollection-style snapshots).
+	maxEntries int
+}
+
+// collState is one collection's replication state. Guarded by mu.
+type collState struct {
 	mu      sync.RWMutex
-	entries map[string][]Entry // collection -> sorted entries
-	signals map[string]chan struct{}
+	entries []Entry       // sorted ascending by LamportClock
+	signal  chan struct{} // closed and replaced on every write; nil until first waiter/write
+	// evictedThrough is the highest LamportClock ever evicted by retention
+	// trimming. A pull with sinceClock < evictedThrough has missed entries
+	// and is too old.
+	evictedThrough uint64
 }
 
 // NewStreamer creates a new replication streamer.
 func NewStreamer() *Streamer {
-	return &Streamer{
-		entries: make(map[string][]Entry),
-		signals: make(map[string]chan struct{}),
+	return &Streamer{colls: make(map[string]*collState)}
+}
+
+// getColl returns the state for collection, creating it when create is set.
+// The map lock is held only for the lookup/insert.
+func (s *Streamer) getColl(collection string, create bool) *collState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.colls[collection]
+	if c == nil && create {
+		c = &collState{}
+		s.colls[collection] = c
 	}
+	return c
+}
+
+// allColls returns a snapshot of all collection states. The map lock is
+// released before the caller locks any collection.
+func (s *Streamer) allColls() []*collState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*collState, 0, len(s.colls))
+	for _, c := range s.colls {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *Streamer) retention() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxEntries
+}
+
+// SetMaxEntriesPerCollection bounds how many entries are retained per
+// collection. A max <= 0 means unlimited (the default, backward
+// compatible). When set, the oldest entries are evicted (on Record,
+// RecordBatch and immediately for already-buffered collections) and a
+// subsequent Pull whose sinceClock predates the retained window reports
+// ErrPullTooOld instead of silently skipping the evicted gap.
+func (s *Streamer) SetMaxEntriesPerCollection(max int) {
+	if max < 0 {
+		max = 0
+	}
+	s.mu.Lock()
+	s.maxEntries = max
+	s.mu.Unlock()
+	if max == 0 {
+		return
+	}
+	for _, c := range s.allColls() {
+		c.mu.Lock()
+		trimLocked(c, max)
+		c.mu.Unlock()
+	}
+}
+
+// MaxEntriesPerCollection returns the current per-collection retention
+// bound (0 = unlimited).
+func (s *Streamer) MaxEntriesPerCollection() int {
+	return s.retention()
+}
+
+// insertSorted inserts e into all (sorted ascending by LamportClock)
+// preserving order. Fast path: O(1) append when e is not older than the
+// last entry (the common in-order case). Otherwise binary-searches for
+// the first entry with a strictly greater clock so equal-clock entries
+// stay in insertion (stable) order, then shifts the tail once.
+func insertSorted(all []Entry, e Entry) []Entry {
+	if len(all) == 0 || e.LamportClock >= all[len(all)-1].LamportClock {
+		return append(all, e)
+	}
+	idx := sort.Search(len(all), func(i int) bool {
+		return all[i].LamportClock > e.LamportClock
+	})
+	all = append(all, Entry{})
+	copy(all[idx+1:], all[idx:])
+	all[idx] = e
+	return all
+}
+
+func entriesNonDecreasing(entries []Entry) bool {
+	for i := 1; i < len(entries); i++ {
+		if entries[i].LamportClock < entries[i-1].LamportClock {
+			return false
+		}
+	}
+	return true
+}
+
+// trimLocked evicts oldest entries beyond max. Caller holds c.mu (write).
+// Evicted slots are zeroed so their payloads can be GC'd; reslicing keeps
+// trimming O(excess) amortized. Evicted clocks are remembered in
+// evictedThrough for ErrPullTooOld detection.
+func trimLocked(c *collState, max int) {
+	if max <= 0 || len(c.entries) <= max {
+		return
+	}
+	excess := len(c.entries) - max
+	// Sorted ascending: entries[excess-1] is the highest evicted clock.
+	if last := c.entries[excess-1].LamportClock; last > c.evictedThrough {
+		c.evictedThrough = last
+	}
+	for i := 0; i < excess; i++ {
+		c.entries[i] = Entry{}
+	}
+	c.entries = c.entries[excess:]
+}
+
+// wakeLocked closes the current signal channel and installs a fresh one
+// for the next waiters. Caller holds c.mu (write).
+func (c *collState) wakeLocked() {
+	if c.signal != nil {
+		close(c.signal)
+	}
+	c.signal = make(chan struct{})
+}
+
+// signalLocked returns the current signal channel, creating it if needed.
+// Caller holds c.mu for writing.
+func (c *collState) signalLocked() chan struct{} {
+	if c.signal == nil {
+		c.signal = make(chan struct{})
+	}
+	return c.signal
 }
 
 // Record adds a WAL entry to the streamer's buffer for a collection.
 func (s *Streamer) Record(collection string, walEntry walpkg.Entry) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.entries[collection] = append(s.entries[collection], Entry{Entry: walEntry})
-	ch := s.signalLocked(collection)
-	close(ch)
-	s.signals[collection] = make(chan struct{})
+	s.RecordBatch(collection, []Entry{{Entry: walEntry}})
+}
+
+// RecordBatch adds entries to the streamer's buffer for a collection and
+// wakes waiting followers exactly once, after the whole batch is visible.
+// An empty batch is a no-op (no wake).
+func (s *Streamer) RecordBatch(collection string, entries []Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	c := s.getColl(collection, true)
+	max := s.retention()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entriesNonDecreasing(entries) && (len(c.entries) == 0 || entries[0].LamportClock >= c.entries[len(c.entries)-1].LamportClock) {
+		c.entries = append(c.entries, entries...)
+	} else {
+		for _, e := range entries {
+			c.entries = insertSorted(c.entries, e)
+		}
+	}
+	trimLocked(c, max)
+	c.wakeLocked()
 }
 
 // Pull returns entries for a collection after sinceClock, up to maxEntries.
@@ -109,16 +285,28 @@ func (s *Streamer) Pull(collection string, sinceClock uint64, maxEntries int) Pu
 	if maxEntries <= 0 {
 		maxEntries = 1000
 	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.pullLocked(collection, sinceClock, maxEntries)
+	c := s.getColl(collection, false)
+	if c == nil {
+		return PullResponse{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return pullLocked(c, sinceClock, maxEntries)
 }
 
 // PullBlocking waits up to wait for new entries after sinceClock.
+// A too-old pull (ErrPullTooOld) returns immediately instead of waiting:
+// no future Record can fill an evicted gap.
 func (s *Streamer) PullBlocking(collection string, sinceClock uint64, maxEntries int, wait time.Duration) PullResponse {
+	return s.PullBlockingContext(context.Background(), collection, sinceClock, maxEntries, wait)
+}
+
+// PullBlockingContext is PullBlocking that also returns immediately when
+// ctx is cancelled (e.g. on follower shutdown), so a stopping stream never
+// sleeps through the full wait.
+func (s *Streamer) PullBlockingContext(ctx context.Context, collection string, sinceClock uint64, maxEntries int, wait time.Duration) PullResponse {
 	resp, ch := s.pullState(collection, sinceClock, maxEntries)
-	if len(resp.Entries) > 0 || wait <= 0 {
+	if len(resp.Entries) > 0 || wait <= 0 || resp.Err != nil {
 		return resp
 	}
 
@@ -128,40 +316,49 @@ func (s *Streamer) PullBlocking(collection string, sinceClock uint64, maxEntries
 	select {
 	case <-ch:
 		return s.Pull(collection, sinceClock, maxEntries)
+	case <-ctx.Done():
+		return PullResponse{LatestClock: s.LatestClock(collection)}
 	case <-timer.C:
 		return PullResponse{LatestClock: s.LatestClock(collection)}
 	}
 }
 
+// pullState returns the current pull response together with the signal
+// channel that the next write to the collection will close.
 func (s *Streamer) pullState(collection string, sinceClock uint64, maxEntries int) (PullResponse, chan struct{}) {
 	if maxEntries <= 0 {
 		maxEntries = 1000
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pullLocked(collection, sinceClock, maxEntries), s.signalLocked(collection)
+	c := s.getColl(collection, true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return pullLocked(c, sinceClock, maxEntries), c.signalLocked()
 }
 
-func (s *Streamer) signalLocked(collection string) chan struct{} {
-	ch := s.signals[collection]
-	if ch == nil {
-		ch = make(chan struct{})
-		s.signals[collection] = ch
-	}
-	return ch
-}
-
-func (s *Streamer) pullLocked(collection string, sinceClock uint64, maxEntries int) PullResponse {
-	all := s.entries[collection]
+func pullLocked(c *collState, sinceClock uint64, maxEntries int) PullResponse {
+	all := c.entries
 	if len(all) == 0 {
+		if c.evictedThrough > sinceClock {
+			return PullResponse{LatestClock: c.evictedThrough, Err: ErrPullTooOld, TooOld: true}
+		}
 		return PullResponse{}
 	}
 
-	// Binary search for the first entry after sinceClock.
-	start := 0
-	for start < len(all) && all[start].LamportClock <= sinceClock {
-		start++
+	// Retention gap: entries after sinceClock were evicted, so serving
+	// the retained tail would silently skip unseen entries. Report the
+	// sentinel (with the newest retained clock) so the caller snapshots.
+	if c.evictedThrough > sinceClock {
+		return PullResponse{
+			LatestClock: all[len(all)-1].LamportClock,
+			Err:         ErrPullTooOld,
+			TooOld:      true,
+		}
 	}
+
+	// Binary search (O(log N)) for the first entry after sinceClock.
+	start := sort.Search(len(all), func(i int) bool {
+		return all[i].LamportClock > sinceClock
+	})
 	if start >= len(all) {
 		return PullResponse{LatestClock: all[len(all)-1].LamportClock}
 	}
@@ -185,26 +382,33 @@ func (s *Streamer) pullLocked(collection string, sinceClock uint64, maxEntries i
 
 // LatestClock returns the highest Lamport clock seen for a collection.
 func (s *Streamer) LatestClock(collection string) uint64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	all := s.entries[collection]
-	if len(all) == 0 {
+	c := s.getColl(collection, false)
+	if c == nil {
 		return 0
 	}
-	return all[len(all)-1].LamportClock
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.entries) == 0 {
+		return 0
+	}
+	return c.entries[len(c.entries)-1].LamportClock
 }
 
 // Follower polls a remote primary for new WAL entries and applies them locally.
 type Follower struct {
-	mu         sync.Mutex
-	collection string
-	lastClock  uint64
-	applier    Applier
-	puller     Puller
-	interval   time.Duration
-	stopCh     chan struct{}
-	doneCh     chan struct{}
-	running    bool
+	mu          sync.Mutex
+	collection  string
+	lastClock   uint64
+	applier     Applier
+	puller      Puller
+	interval    time.Duration
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	running     bool
+	stopOnce    sync.Once
+	tooOld      uint64
+	catchUps    uint64
+	catchUpErrs uint64
 }
 
 // Puller is the interface for pulling entries from a remote primary.
@@ -273,7 +477,7 @@ func (f *Follower) Stop() {
 		return
 	}
 	f.mu.Unlock()
-	close(f.stopCh)
+	f.stopOnce.Do(func() { close(f.stopCh) })
 	<-f.doneCh
 }
 
@@ -351,7 +555,92 @@ func (f *Follower) streamLoop(streamer StreamPuller) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		time.Sleep(retryDelay)
+		if errors.Is(err, ErrPullTooOld) {
+			// The gap was evicted from the primary's retained window; fall
+			// back to a snapshot catch-up with jittered exponential backoff.
+			f.recordTooOld()
+			if !f.catchUpWithBackoff(streamer) {
+				return
+			}
+			continue
+		}
+		// Retry after a delay, but wake immediately on Stop instead of
+		// sleeping through the full retryDelay (time.Sleep could not be
+		// interrupted, delaying Stop by up to retryDelay).
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-f.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// FollowerStats is a point-in-time view of a follower's replication state.
+type FollowerStats struct {
+	Collection  string
+	LastClock   uint64
+	TooOld      uint64 // ErrPullTooOld observations
+	CatchUps    uint64 // successful snapshot catch-ups triggered by TooOld
+	CatchUpErrs uint64 // failed catch-up attempts
+}
+
+// Stats returns a snapshot of the follower's counters.
+func (f *Follower) Stats() FollowerStats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return FollowerStats{
+		Collection:  f.collection,
+		LastClock:   f.lastClock,
+		TooOld:      f.tooOld,
+		CatchUps:    f.catchUps,
+		CatchUpErrs: f.catchUpErrs,
+	}
+}
+
+func (f *Follower) recordTooOld() {
+	f.mu.Lock()
+	f.tooOld++
+	f.mu.Unlock()
+}
+
+// catchUpWithBackoff performs CatchUp after ErrPullTooOld, retrying with
+// jittered exponential backoff until success or Stop. It returns false if
+// the follower was stopped.
+func (f *Follower) catchUpWithBackoff(_ StreamPuller) bool {
+	const (
+		baseDelay = 50 * time.Millisecond
+		maxDelay  = 2 * time.Second
+	)
+	delay := baseDelay
+	for {
+		if f.stopped() {
+			return false
+		}
+		err := f.CatchUp("")
+		if err == nil {
+			f.mu.Lock()
+			f.catchUps++
+			f.mu.Unlock()
+			return true
+		}
+		f.mu.Lock()
+		f.catchUpErrs++
+		f.mu.Unlock()
+		// Jitter in [delay/2, delay) to avoid synchronized retries.
+		wait := delay/2 + time.Duration(rand.Int63n(int64(delay/2)+1))
+		timer := time.NewTimer(wait)
+		select {
+		case <-f.stopCh:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
 	}
 }
 
@@ -365,6 +654,15 @@ func (f *Follower) stopped() bool {
 }
 
 func (f *Follower) applyPullResponse(resp PullResponse) error {
+	// A too-old pull must not apply a partial tail or advance the clock
+	// past the evicted gap; surface the sentinel so the caller can fall
+	// back to CatchUp (snapshot) instead.
+	if resp.Err != nil {
+		return resp.Err
+	}
+	if resp.TooOld {
+		return ErrPullTooOld
+	}
 	for _, entry := range resp.Entries {
 		if err := f.applier.ApplyReplicatedEntry(f.collection, entry); err != nil {
 			return err

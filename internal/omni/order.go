@@ -26,6 +26,24 @@ type orderPool struct {
 	kind                                 [][3]float64
 	relative                             []float64
 	continuation                         []bool
+	// Predecoded packed rows, built once in readOrder (during Decode) when
+	// bits==1 && width==512. nil falls back to decoding packed on demand.
+	signRows []signRow
+	// Per-model tokenizer tables, built in readOrder.
+	tok *tokTables
+	// Fixed MLP arrays mirroring net exactly; netFixed gates their use so
+	// hand-built pools that only set net keep the slice path.
+	netFixed                  bool
+	netWidth, netHidden       int
+	netW                      [10][20]float64
+	netHiddenBias, netOutBias [10]float64
+	netFinal                  float64
+	// Cue bitsets: unigram IDs in 8192 bits, bigram codes in a 128-slot
+	// open-addressing table (at most 64 codes). hasCueBits gates their use;
+	// cues map is retained for compatibility and fallback.
+	cueUni     [128]uint64
+	cueBigram  [128]int32
+	hasCueBits bool
 }
 
 func readOrder(data []byte, model *Model, rows []byte) (*orderPool, error) {
@@ -64,6 +82,8 @@ func readOrder(data []byte, model *Model, rows []byte) (*orderPool, error) {
 	if median == 0 {
 		return nil, fmt.Errorf("invalid omni median scale")
 	}
+	p.initSignRows(model)
+	p.tok = buildTokTables(model.vocab)
 	if p.mix == 0 {
 		return p, nil
 	}
@@ -77,6 +97,22 @@ func readOrder(data []byte, model *Model, rows []byte) (*orderPool, error) {
 		if h&0x8000 != 0 {
 			p.net[i] = -p.net[i]
 		}
+	}
+	switch len(p.net) {
+	case 113: // 12 -> 8 -> 1
+		p.netWidth, p.netHidden = 12, 8
+	case 221: // 20 -> 10 -> 1
+		p.netWidth, p.netHidden = 20, 10
+	}
+	if p.netWidth > 0 {
+		base := p.netWidth * p.netHidden
+		for i := 0; i < p.netHidden; i++ {
+			p.netHiddenBias[i] = p.net[base+i]
+			p.netOutBias[i] = p.net[base+p.netHidden+i]
+			copy(p.netW[i][:p.netWidth], p.net[i*p.netWidth:][:p.netWidth])
+		}
+		p.netFinal = p.net[len(p.net)-1]
+		p.netFixed = true
 	}
 	p.relative = make([]float64, len(model.scales))
 	p.continuation = make([]bool, len(model.scales))
@@ -97,7 +133,27 @@ func readOrder(data []byte, model *Model, rows []byte) (*orderPool, error) {
 
 type signRow [8]uint64
 
+func (p *orderPool) initSignRows(m *Model) {
+	if m.bits != 1 || m.width != 512 {
+		return
+	}
+	rows := len(m.scales)
+	if len(m.packed) != rows*64 {
+		return
+	}
+	p.signRows = make([]signRow, rows)
+	for id := range p.signRows {
+		b := m.packed[id*64:][:64]
+		for k := range p.signRows[id] {
+			p.signRows[id][k] = binary.LittleEndian.Uint64(b[k*8:])
+		}
+	}
+}
+
 func (m *Model) signs(id int) (r signRow) {
+	if m.order != nil && id >= 0 && id < len(m.order.signRows) {
+		return m.order.signRows[id]
+	}
 	b := m.packed[id*64:][:64]
 	for k := range r {
 		r[k] = binary.LittleEndian.Uint64(b[k*8:])
@@ -106,15 +162,29 @@ func (m *Model) signs(id int) (r signRow) {
 }
 
 // Four times the dot product of two unit Q1 rows, directly from packed bits.
+// Four times the dot product of two unit Q1 rows, directly from packed bits.
 func agreement(a, b *signRow) float64 {
-	d := 0
-	for i, x := range a {
-		d += bits.OnesCount64(x ^ b[i])
-	}
+	d := bits.OnesCount64(a[0]^b[0]) + bits.OnesCount64(a[1]^b[1]) +
+		bits.OnesCount64(a[2]^b[2]) + bits.OnesCount64(a[3]^b[3]) +
+		bits.OnesCount64(a[4]^b[4]) + bits.OnesCount64(a[5]^b[5]) +
+		bits.OnesCount64(a[6]^b[6]) + bits.OnesCount64(a[7]^b[7])
 	return 4 - float64(d)/64
 }
 
 func (p *orderPool) adjust(x *[20]float64) float64 {
+	if p.netFixed {
+		width, hidden := p.netWidth, p.netHidden
+		y := p.netFinal
+		for i := 0; i < hidden; i++ {
+			v := p.netHiddenBias[i]
+			row := &p.netW[i]
+			for j := 0; j < width; j++ {
+				v += row[j] * x[j]
+			}
+			y += p.netOutBias[i] * math.Tanh(v)
+		}
+		return 1 + .75*p.mix*math.Tanh(y)
+	}
 	width, hidden := 12, 8
 	if p.idf != nil {
 		width, hidden = 20, 10
@@ -202,9 +272,29 @@ func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 		return out
 	}
 	p := m.order
-	freq := make(map[int]int, min(n, 64))
+	s := focusScratchPool.Get().(*focusScratch)
+	defer func() { s.reset(); focusScratchPool.Put(s) }()
+	var freqMap map[int]int
+	useMap := false
 	for _, id := range ids {
-		freq[id]++
+		if id < 0 || id >= 8192 {
+			useMap = true
+			break
+		}
+	}
+	if useMap {
+		freqMap = make(map[int]int, min(n, 64))
+		for _, id := range ids {
+			freqMap[id]++
+		}
+	} else {
+		for _, id := range ids {
+			if s.freq[id] == 0 {
+				s.uniq[s.nuniq] = id
+				s.nuniq++
+			}
+			s.freq[id]++
+		}
 	}
 	ramp := min(1., max(0., (float64(n)-8)/24))
 	u, v := float64(n)/p.tfLength, float64(n)/p.orderLength
@@ -215,16 +305,31 @@ func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 	var cosine map[int]float64
 	var length, lead float64
 	if p.idf != nil {
-		cosine = m.coherence(freq)
+		if useMap {
+			cosine = m.coherence(freqMap)
+		} else {
+			m.coherenceScratch(s)
+		}
 		length = min(math.Log2(float64(n)), 10)/5 - 1
 		lead = min(1., max(0., float64(n-5)/15))
 	}
 	for i, id := range ids {
-		s := float64(m.scales[id])
+		sc := float64(m.scales[id])
 		row := m.signs(id)
 		z := float64(n-1-2*i) / float64(max(1, n-1))
-		rep := 1/math.Sqrt(float64(freq[id])) - 1
-		weight := s * (1 + p.repeat*tf*rep + p.front*z*ramp)
+		var cnt int
+		if useMap {
+			cnt = freqMap[id]
+		} else {
+			cnt = s.freq[id]
+		}
+		var rep float64
+		if cnt > 0 && cnt < 256 {
+			rep = invSqrtRep[cnt]
+		} else {
+			rep = 1/math.Sqrt(float64(cnt)) - 1
+		}
+		weight := sc * (1 + p.repeat*tf*rep + p.front*z*ramp)
 		if p.mix != 0 {
 			x := [20]float64{z, z * ramp, 0, tf, rep, p.relative[id], 0, 0, 0, 0, sim, 0}
 			if i < 16 {
@@ -247,7 +352,13 @@ func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 			}
 			sim = x[11]
 			if p.idf != nil {
-				x[12], x[13], x[15] = cosine[id]*3, p.idf[id], length
+				var cosv float64
+				if useMap {
+					cosv = cosine[id]
+				} else {
+					cosv = s.cos[id]
+				}
+				x[12], x[13], x[15] = cosv*3, p.idf[id], length
 				if i > 0 {
 					x[14] += .5 * p.idf[ids[i-1]]
 				}
@@ -264,16 +375,16 @@ func (m *Model) poolOrdered(ids []int, terms *termBuilder) []float32 {
 		if terms != nil {
 			terms.add(id, p.continuation[id], weight, p.idf[id])
 		}
-		if s != 0 {
+		if sc != 0 {
 			role := 0.
 			if z != 0 {
-				role = math.Copysign(atten*p.role*s, z)
+				role = math.Copysign(atten*p.role*sc, z)
 			}
-			weightedRow(&sum, &row, &prev, &prev2, weight, atten*p.position*s*z, role,
-				atten*p.next*math.Sqrt(scale1*s), atten*p.skip*math.Sqrt(scale2*s))
+			weightedRow(&sum, &row, &prev, &prev2, weight, atten*p.position*sc*z, role,
+				atten*p.next*math.Sqrt(scale1*sc), atten*p.skip*math.Sqrt(scale2*sc))
 		}
 		prev2, prev = prev, row
-		scale2, scale1 = scale1, s
+		scale2, scale1 = scale1, sc
 	}
 	if p.angle != 0 {
 		p.rotate(&sum, ids)

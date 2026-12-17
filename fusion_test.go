@@ -29,10 +29,10 @@ func TestRRFFusion(t *testing.T) {
 
 	// Hand-computed fused scores.
 	want := map[string]float64{
-		"a": 1.0 / (60 + 1),               // dense rank 1
-		"b": 1.0/(60+2) + 1.0/(60+1),      // dense rank 2 + sparse rank 1
-		"c": 1.0/(60+3) + 1.0/(60+2),      // dense rank 3 + sparse rank 2
-		"d": 1.0 / (60 + 3),               // sparse rank 3
+		"a": 1.0 / (60 + 1),          // dense rank 1
+		"b": 1.0/(60+2) + 1.0/(60+1), // dense rank 2 + sparse rank 1
+		"c": 1.0/(60+3) + 1.0/(60+2), // dense rank 3 + sparse rank 2
+		"d": 1.0 / (60 + 3),          // sparse rank 3
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d results, want %d", len(got), len(want))
@@ -107,9 +107,9 @@ func TestWeightedFusionMinMax(t *testing.T) {
 	}
 	got := WeightedFusion{Dense: 1, Sparse: 1}.fuse(dense, sparse)
 	want := map[string]float64{
-		"a": 1*1.0 + 1*0.0,  // dense norm 1, not in sparse
-		"b": 1*0.5 + 1*1.0,  // dense norm 0.5, sparse norm 1
-		"c": 1*0.0 + 1*0.0,  // dense norm 0, sparse norm 0
+		"a": 1*1.0 + 1*0.0, // dense norm 1, not in sparse
+		"b": 1*0.5 + 1*1.0, // dense norm 0.5, sparse norm 1
+		"c": 1*0.0 + 1*0.0, // dense norm 0, sparse norm 0
 	}
 	if len(got) != 3 {
 		t.Fatalf("got %d, want 3", len(got))

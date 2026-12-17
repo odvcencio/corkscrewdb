@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -53,6 +54,11 @@ func LoadConfig() (Config, error) {
 	}
 	if len(cfg.AgentTokens) == 0 {
 		return Config{}, fmt.Errorf("MEMORY_AGENT_TOKENS must declare at least one agent")
+	}
+	for _, token := range cfg.AgentTokens {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.AdminToken)) == 1 {
+			return Config{}, fmt.Errorf("MEMORY_AGENT_TOKENS must not reuse MEMORY_ADMIN_TOKEN")
+		}
 	}
 	return cfg, nil
 }

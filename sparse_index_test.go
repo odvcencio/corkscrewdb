@@ -222,3 +222,53 @@ func TestSparseSearchReopenRoundTrip(t *testing.T) {
 		t.Fatalf("reopen sparseSearch = %v, want top hit a", results)
 	}
 }
+
+func TestSparseInvertedIndexIncremental(t *testing.T) {
+	idx := newSparseInvertedIndex(nil)
+	accept := func(string) bool { return true }
+	hydrate := func(string) (string, map[string]string, uint64) { return "", nil, 0 }
+
+	idx.Upsert("a", &SparseVector{Indices: []uint32{1, 2}, Values: []float32{1, 1}})
+	idx.Upsert("b", &SparseVector{Indices: []uint32{2}, Values: []float32{3}})
+	res := idx.search(&SparseVector{Indices: []uint32{2}, Values: []float32{1}}, 2, accept, hydrate)
+	if len(res) != 2 || res[0].ID != "b" || res[1].ID != "a" {
+		t.Fatalf("after insert: got %v", res)
+	}
+
+	// Replace a: its old term 2 must be gone, new term 9 present.
+	idx.Upsert("a", &SparseVector{Indices: []uint32{9}, Values: []float32{5}})
+	res = idx.search(&SparseVector{Indices: []uint32{2}, Values: []float32{1}}, 1, accept, hydrate)
+	if len(res) != 1 || res[0].ID != "b" || res[0].Score != 3 {
+		t.Fatalf("after replace: got %v", res)
+	}
+	res = idx.search(&SparseVector{Indices: []uint32{9}, Values: []float32{1}}, 1, accept, hydrate)
+	if len(res) != 1 || res[0].ID != "a" || res[0].Score != 5 {
+		t.Fatalf("replaced term lookup: got %v", res)
+	}
+
+	idx.Delete("b")
+	if len(idx.ids) != 1 || idx.ids[0] != "a" {
+		t.Fatalf("ids after delete = %v", idx.ids)
+	}
+	res = idx.search(&SparseVector{Indices: []uint32{2}, Values: []float32{1}}, 5, accept, hydrate)
+	if len(res) != 1 || res[0].ID != "a" || res[0].Score != 0 {
+		t.Fatalf("after delete: got %v", res)
+	}
+	idx.Delete("missing") // no-op
+	idx.Delete("a")
+	if len(idx.ids) != 0 || len(idx.postings) != 0 {
+		t.Fatalf("expected empty index, ids=%v postings=%d", idx.ids, len(idx.postings))
+	}
+}
+
+func TestSparseSearchNilAcceptAllowsAll(t *testing.T) {
+	set := map[string]*SparseVector{
+		"x": {Indices: []uint32{1}, Values: []float32{1}},
+		"y": nil,
+	}
+	res := sparseSearch(set, &SparseVector{Indices: []uint32{1}, Values: []float32{1}}, 5, nil,
+		func(string) (string, map[string]string, uint64) { return "", nil, 0 })
+	if len(res) != 2 {
+		t.Fatalf("nil accept: got %d results, want 2", len(res))
+	}
+}

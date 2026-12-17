@@ -52,9 +52,9 @@ type releaseLockRequest struct {
 }
 
 type lockConflictResponse struct {
-	Error           string                 `json:"error"`
-	RequestedFile   string                 `json:"requested_file"`
-	RequestedEntity string                 `json:"requested_entity"`
+	Error           string                  `json:"error"`
+	RequestedFile   string                  `json:"requested_file"`
+	RequestedEntity string                  `json:"requested_entity"`
 	Holder          corkscrewdb.EntityLease `json:"holder"`
 }
 

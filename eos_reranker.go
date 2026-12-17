@@ -3,6 +3,7 @@ package corkscrewdb
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 
@@ -72,25 +73,88 @@ func (r *EosCrossEncoderReranker) Rerank(query string, candidates []SearchResult
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	texts := make([]string, len(candidates))
+	// Deduplicate identical candidate texts (in first-occurrence order)
+	// before scoring: BERT cross-encoding is by far the expensive part, and
+	// byte-identical texts under the same query necessarily score
+	// identically. Candidates are deliberately NOT scored in parallel
+	// across texts: the Eos BERT layers already parallelize internally.
+	uniqueTexts := make([]string, 0, len(candidates))
+	uniqueOf := make([]int, len(candidates))
+	representative := make([]int, 0, len(candidates))
+	indexByText := make(map[string]int, len(candidates))
+	hasDuplicates := false
 	for i, candidate := range candidates {
-		texts[i] = candidate.Text
+		if ui, ok := indexByText[candidate.Text]; ok {
+			uniqueOf[i] = ui
+			hasDuplicates = true
+			continue
+		}
+		ui := len(uniqueTexts)
+		indexByText[candidate.Text] = ui
+		uniqueOf[i] = ui
+		representative = append(representative, i)
+		uniqueTexts = append(uniqueTexts, candidate.Text)
 	}
-	ranking, err := r.model.Rerank(query, texts)
+	ranking, err := r.model.Rerank(query, uniqueTexts)
 	if err != nil {
 		return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder rerank: %w", err)
 	}
-	results := make([]SearchResult, len(ranking))
-	for i, rank := range ranking {
+	if !hasDuplicates {
+		// Unique texts are in candidate order, so ranking indices map
+		// directly back to candidates, exactly as before deduplication.
+		results := make([]SearchResult, len(ranking))
+		for i, rank := range ranking {
+			score := rank.Score
+			if r.probabilityScores {
+				score = rank.Probability
+			}
+			if math.Abs(score) > math.MaxFloat32 {
+				return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder score for candidate %d exceeds float32 range", rank.Index)
+			}
+			results[i] = candidates[rank.Index]
+			results[i].Score = float32(score)
+		}
+		return results, nil
+	}
+	// Duplicate path: collect the deduplicated scores, then expand back to
+	// every candidate, ordering by score descending with the original
+	// candidate index as the tie-breaker. That reproduces the model's
+	// stable tie-breaking exactly: equal scores (including every copy of a
+	// duplicated text) keep their input order, even when copies of one
+	// text are interleaved with other equally-scored candidates.
+	// Ranking always uses the raw classifier scores (even when probability
+	// scores are reported, per WithEosRerankerProbabilityScores); distinct
+	// raw scores can saturate to the same probability, so ordering by the
+	// display score could reorder candidates the model ranked apart.
+	scores := make([]float64, len(uniqueTexts))
+	rawScores := make([]float64, len(uniqueTexts))
+	for _, rank := range ranking {
 		score := rank.Score
 		if r.probabilityScores {
 			score = rank.Probability
 		}
 		if math.Abs(score) > math.MaxFloat32 {
-			return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder score for candidate %d exceeds float32 range", rank.Index)
+			return nil, fmt.Errorf("corkscrewdb: Eos cross-encoder score for candidate %d exceeds float32 range", representative[rank.Index])
 		}
-		results[i] = candidates[rank.Index]
-		results[i].Score = float32(score)
+		scores[rank.Index] = score
+		rawScores[rank.Index] = rank.Score
+	}
+	order := make([]int, len(candidates))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		ia, ib := order[a], order[b]
+		sa, sb := rawScores[uniqueOf[ia]], rawScores[uniqueOf[ib]]
+		if sa != sb {
+			return sa > sb
+		}
+		return ia < ib
+	})
+	results := make([]SearchResult, len(order))
+	for i, idx := range order {
+		results[i] = candidates[idx]
+		results[i].Score = float32(scores[uniqueOf[idx]])
 	}
 	return results, nil
 }

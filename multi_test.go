@@ -2,8 +2,10 @@ package corkscrewdb
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -338,5 +340,95 @@ func TestCollectionViewSearchMulti(t *testing.T) {
 	want := RRFFusion{K: 60}.fuse(denseRanking, sparseRanking)
 	if fused[0].Score != want[0].Score {
 		t.Fatalf("view fused score = %v, want %v (fused convention)", fused[0].Score, want[0].Score)
+	}
+}
+
+func TestCollectionViewSearchMultiConcurrentSparseInitialization(t *testing.T) {
+	db, coll := hybridColl(t, 4)
+	defer db.Close()
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("id-%d", i)
+		if err := coll.Put(id, Entry{
+			Vector: []float32{1, 0, 0, 0},
+			Sparse: &SparseVector{Indices: []uint32{uint32(i % 2)}, Values: []float32{1}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := coll.At(coll.clock.Current())
+	query := MultiQuery{Sparse: &SparseVector{Indices: []uint32{0}, Values: []float32{1}}}
+	const workers = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := view.SearchMulti(query, 4)
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("view SearchMulti: %v", err)
+	}
+}
+
+type mutatingMetadataReranker struct{}
+
+func (mutatingMetadataReranker) Rerank(_ string, candidates []SearchResult) ([]SearchResult, error) {
+	for i := range candidates {
+		candidates[i].Metadata["group"] = "mutated"
+	}
+	return candidates, nil
+}
+
+func TestSearchMultiMutatingRerankerDoesNotMutateStoredMetadata(t *testing.T) {
+	db, coll := hybridColl(t, 4)
+	defer db.Close()
+	if err := coll.Put("doc", Entry{
+		Vector:   []float32{1, 0, 0, 0},
+		Metadata: map[string]string{"group": "original"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 24
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := coll.SearchMulti(MultiQuery{
+				Text: "rerank query", Dense: []float32{1, 0, 0, 0}, Reranker: mutatingMetadataReranker{},
+			}, 1)
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < workers; i++ {
+			version, ok, err := coll.Get("doc")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !ok || version.Metadata["group"] != "original" {
+				errs <- fmt.Errorf("stored metadata changed: version=%+v ok=%v", version, ok)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent search/read: %v", err)
 	}
 }

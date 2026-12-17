@@ -353,3 +353,74 @@ func TestGRPCParityClientAndServerReranker(t *testing.T) {
 	require.Len(t, cliRes, 2)
 	require.Equal(t, "good", cliRes[0].ID)
 }
+
+// TestGRPCParityNewFilterOps covers the filter ops added after the
+// original five (Exists/NotExists/NotIn/RangeFloat/RangeInt)
+// round-tripping over gRPC via the existing Op+Values wire fields.
+func TestGRPCParityNewFilterOps(t *testing.T) {
+	_, clientDB := startGRPCParityServer(t, "grpc-new-filters-token")
+	coll := clientDB.Collection("new-filters", WithBitWidth(4))
+
+	info, err := clientDB.RemoteInfo()
+	require.NoError(t, err)
+	dim := info.Embedding.Dim
+	vA := make([]float32, dim)
+	vB := make([]float32, dim)
+	vC := make([]float32, dim)
+	vA[0] = 1
+	vB[0] = 0.9
+	vB[1] = 0.1
+	vC[0] = 0.8
+	vC[2] = 0.2
+
+	require.NoError(t, coll.PutBatch([]BatchEntry{
+		{ID: "a", Vector: vA, Text: "alpha doc", Metadata: map[string]string{
+			"env": "prod", "tier": "gold", "score": "1.5", "count": "10", "region": "eu",
+		}},
+		{ID: "b", Vector: vB, Text: "beta doc", Metadata: map[string]string{
+			"env": "staging", "tier": "silver", "score": "2.5", "count": "20",
+		}},
+		{ID: "c", Vector: vC, Text: "gamma doc", Metadata: map[string]string{
+			"env": "prod", "tier": "bronze", "score": "3.5", "count": "30", "region": "us",
+		}},
+	}))
+
+	ids := func(results []SearchResult) []string {
+		out := make([]string, len(results))
+		for i, r := range results {
+			out[i] = r.ID
+		}
+		return out
+	}
+
+	resExists, err := coll.SearchVector(vA, 5, FilterExists("region"))
+	require.NoError(t, err)
+	require.Len(t, resExists, 2)
+	require.NotContains(t, ids(resExists), "b")
+
+	resNotExists, err := coll.SearchVector(vA, 5, FilterNotExists("region"))
+	require.NoError(t, err)
+	require.Len(t, resNotExists, 1)
+	require.Equal(t, "b", resNotExists[0].ID)
+
+	resNotIn, err := coll.SearchVector(vA, 5, FilterNotIn("tier", "gold", "bronze"))
+	require.NoError(t, err)
+	require.Len(t, resNotIn, 1)
+	require.Equal(t, "b", resNotIn[0].ID)
+
+	resRangeFloat, err := coll.SearchVector(vA, 5, FilterRangeFloat("score", 2.0, 3.0))
+	require.NoError(t, err)
+	require.Len(t, resRangeFloat, 1)
+	require.Equal(t, "b", resRangeFloat[0].ID)
+
+	resRangeInt, err := coll.SearchVector(vA, 5, FilterRangeInt("count", 15, 25))
+	require.NoError(t, err)
+	require.Len(t, resRangeInt, 1)
+	require.Equal(t, "b", resRangeInt[0].ID)
+
+	// The text Search path carries the same filters over gRPC.
+	resSearchExists, err := coll.Search("doc", 5, FilterExists("region"))
+	require.NoError(t, err)
+	require.Len(t, resSearchExists, 2)
+	require.NotContains(t, ids(resSearchExists), "b")
+}

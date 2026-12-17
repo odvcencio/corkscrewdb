@@ -11,7 +11,9 @@ import (
 	"io"
 	"iter"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
 )
 
 // Index stores Q4 vectors or Q3 vectors and term hashes. The caller owns the
@@ -71,6 +73,22 @@ var nibblePairs = func() (table [256]struct {
 	}
 	return
 }()
+
+// score4f is score4 with the query pre-converted to float64 once outside
+// the row loop. float64(float32) conversion is exact, so results match.
+func score4f(q []float64, row []byte) float64 {
+	var dot float64
+	var norm int
+	for i, v := range row {
+		p := &nibblePairs[v]
+		dot += q[2*i]*p.lo + q[2*i+1]*p.hi
+		norm += p.norm
+	}
+	if norm == 0 {
+		return 0
+	}
+	return max(-1, min(1, dot/math.Sqrt(float64(norm))))
+}
 
 // Embeddings from Model.Embed are already normalized.
 func score4(q []float32, row []byte) float64 {
@@ -136,28 +154,86 @@ func (m *Model) writeIndex(w io.Writer, docs iter.Seq2[string, error], hybrid bo
 	if _, err := checked.Write(m.indexHeader(hybrid)); err != nil {
 		return 0, err
 	}
-	row := make([]byte, m.width/2)
+	rowBytes := m.width / 2
+
+	// Rows are embedded in parallel batches but written strictly in input
+	// order, so the output is byte-identical to the sequential path. Each
+	// batch slot owns its own row buffer; the model is read-only here.
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	batchSize := 4 * workers
+	if batchSize < 8 {
+		batchSize = 8
+	}
+	texts := make([]string, 0, batchSize)
+	rows := make([][]byte, batchSize)
+	for i := range rows {
+		rows[i] = make([]byte, rowBytes)
+	}
 	var count int64
+
+	flush := func() error {
+		if len(texts) == 0 {
+			return nil
+		}
+		var wg sync.WaitGroup
+		// Reuse-mapped rows read from prior and are done serially to keep
+		// ReadAt access ordered and avoid concurrent use of prior.src.
+		sem := make(chan struct{}, workers)
+		for i, text := range texts {
+			ordinal := count + int64(i)
+			if _, ok := reuse[ordinal]; ok {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, text string) {
+				defer func() { <-sem; wg.Done() }()
+				if hybrid {
+					m.hybridRow(rows[i], text)
+				} else {
+					quantize4(rows[i], m.Embed(text))
+				}
+			}(i, text)
+		}
+		wg.Wait()
+		for i := range texts {
+			ordinal := count + int64(i)
+			if from, ok := reuse[ordinal]; ok {
+				if from < 0 || from >= prior.count {
+					return fmt.Errorf("invalid source row %d", from)
+				}
+				if _, err := prior.src.ReadAt(rows[i], indexHeaderSize+from*int64(rowBytes)); err != nil {
+					return err
+				}
+			}
+			if _, err := checked.Write(rows[i]); err != nil {
+				return err
+			}
+		}
+		count += int64(len(texts))
+		texts = texts[:0]
+		return nil
+	}
+
 	for text, err := range docs {
 		if err != nil {
+			if ferr := flush(); ferr != nil {
+				return count, ferr
+			}
 			return count, err
 		}
-		if from, ok := reuse[count]; ok {
-			if from < 0 || from >= prior.count {
-				return count, fmt.Errorf("invalid source row %d", from)
-			}
-			if _, err := prior.src.ReadAt(row, indexHeaderSize+from*int64(len(row))); err != nil {
+		texts = append(texts, text)
+		if len(texts) == batchSize {
+			if err := flush(); err != nil {
 				return count, err
 			}
-		} else if hybrid {
-			m.hybridRow(row, text)
-		} else {
-			quantize4(row, m.Embed(text))
 		}
-		if _, err := checked.Write(row); err != nil {
-			return count, err
-		}
-		count++
+	}
+	if err := flush(); err != nil {
+		return count, err
 	}
 	if _, err := dst.Write(sum.Sum(nil)); err != nil {
 		return count, err
@@ -222,6 +298,22 @@ func (h hits) Less(i, j int) bool { return rankHit(h[i], h[j]) > 0 }
 func (h hits) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *hits) Push(v any)        { *h = append(*h, v.(Hit)) }
 func (h *hits) Pop() any          { a := *h; *h = a[:len(a)-1]; return a[len(a)-1] }
+
+// shortHit embeds the hybrid term tags directly in the heap entry, avoiding
+// a per-shortlist-entry map.
+type shortHit struct {
+	Hit
+	tags [64]byte
+}
+
+type shortHits []shortHit
+
+func (h shortHits) Len() int           { return len(h) }
+func (h shortHits) Less(i, j int) bool { return rankHit(h[i].Hit, h[j].Hit) > 0 }
+func (h shortHits) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *shortHits) Push(v any)        { *h = append(*h, v.(shortHit)) }
+func (h *shortHits) Pop() any          { a := *h; *h = a[:len(a)-1]; return a[len(a)-1] }
+
 func rankHit(a, b Hit) int {
 	if c := cmp.Compare(b.Score, a.Score); c != 0 {
 		return c
@@ -238,54 +330,118 @@ func (idx *Index) Search(text string, k int) ([]Hit, error) {
 	}
 	var q []float32
 	var terms []term
-	var tags map[int64][64]byte
-	score := score4
 	limit := k
-	if idx.hybrid {
+	hybrid := idx.hybrid
+	if hybrid {
 		if k > shortlist {
 			return nil, fmt.Errorf("hybrid search supports at most %d hits", shortlist)
 		}
 		q, terms = idx.model.hybridEmbedding(text)
-		tags = make(map[int64][64]byte, shortlist)
-		score = score3
 		limit = shortlist
 	} else {
 		q = idx.model.Embed(text)
 	}
+	// Pre-convert the query once; per-row scoring reuses these exact values.
+	q64 := make([]float64, len(q))
+	for i, v := range q {
+		q64[i] = float64(v)
+	}
 	width := len(q) / 2
-	src := bufio.NewReaderSize(io.NewSectionReader(idx.src, indexHeaderSize, idx.count*int64(width)), 64<<10)
-	best := make(hits, 0, min(int64(limit), idx.count, 1024))
-	row := make([]byte, width)
-	for i := int64(0); i < idx.count; i++ {
-		if _, err := io.ReadFull(src, row); err != nil {
-			return nil, err
+	workers := 1
+	if idx.count >= 2048 {
+		workers = min(runtime.GOMAXPROCS(0), int(idx.count))
+		if workers < 1 {
+			workers = 1
 		}
-		h := Hit{Row: i, Score: score(q, row)}
-		if len(best) == limit && rankHit(h, best[0]) >= 0 {
+	}
+	results := make([]shortHits, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	chunk := int64(1)
+	if workers > 0 {
+		chunk = (idx.count + int64(workers) - 1) / int64(workers)
+		if chunk < 1 {
+			chunk = 1
+		}
+	}
+	for w := 0; w < workers; w++ {
+		start := int64(w) * chunk
+		end := min(idx.count, start+chunk)
+		if start >= end {
+			results[w] = nil
 			continue
 		}
-		if idx.hybrid {
-			if len(best) == limit {
-				delete(tags, best[0].Row)
+		wg.Add(1)
+		go func(w int, start, end int64) {
+			defer wg.Done()
+			src := bufio.NewReaderSize(io.NewSectionReader(idx.src, indexHeaderSize+start*int64(width), (end-start)*int64(width)), 64<<10)
+			best := make(shortHits, 0, min(int64(limit), end-start, 1024))
+			row := make([]byte, width)
+			for i := start; i < end; i++ {
+				if _, err := io.ReadFull(src, row); err != nil {
+					errs[w] = err
+					return
+				}
+				var sc float64
+				if hybrid {
+					sc = score3f(q64, row)
+				} else {
+					sc = score4f(q64, row)
+				}
+				h := shortHit{Hit: Hit{Row: i, Score: sc}}
+				if len(best) == limit && rankHit(h.Hit, best[0].Hit) >= 0 {
+					continue
+				}
+				if hybrid {
+					copy(h.tags[:], row[vectorBytes:])
+				}
+				if len(best) < limit {
+					best = append(best, h)
+					if len(best) == limit {
+						heap.Init(&best)
+					}
+				} else {
+					best[0] = h
+					heap.Fix(&best, 0)
+				}
 			}
-			tags[i] = [64]byte(row[vectorBytes:])
-		}
-		if len(best) < limit {
-			best = append(best, h)
-			if len(best) == limit {
-				heap.Init(&best)
-			}
-		} else {
-			best[0] = h
-			heap.Fix(&best, 0)
+			results[w] = best
+		}(w, start, end)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
-	if idx.hybrid {
+	// Deterministic merge: the top-limit set under the total rankHit order
+	// does not depend on insertion order.
+	best := make(shortHits, 0, min(int64(limit), idx.count, 1024))
+	for _, part := range results {
+		for _, h := range part {
+			if len(best) == limit && rankHit(h.Hit, best[0].Hit) >= 0 {
+				continue
+			}
+			if len(best) < limit {
+				best = append(best, h)
+				if len(best) == limit {
+					heap.Init(&best)
+				}
+			} else {
+				best[0] = h
+				heap.Fix(&best, 0)
+			}
+		}
+	}
+	if hybrid {
 		for i := range best {
-			hashes := tags[best[i].Row]
-			best[i].Score += bonus * overlap(terms, hashes[:])
+			best[i].Score += bonus * overlap(terms, best[i].tags[:])
 		}
 	}
-	slices.SortFunc(best, rankHit)
-	return best[:min(k, len(best))], nil
+	slices.SortFunc(best, func(a, b shortHit) int { return rankHit(a.Hit, b.Hit) })
+	out := make([]Hit, min(k, len(best)))
+	for i := range out {
+		out[i] = best[i].Hit
+	}
+	return out, nil
 }

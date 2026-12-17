@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	eosruntime "m31labs.dev/eos/runtime"
 )
@@ -104,15 +106,9 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 		parts = append(parts, filepath.Base(fp))
 	}
 	if tgt := strings.TrimSpace(req.Target); tgt != "" {
-		if len(tgt) > 256 {
-			tgt = tgt[:256]
-		}
-		parts = append(parts, tgt)
+		parts = append(parts, truncateRunesPrefix(tgt, 256))
 	} else if pref := strings.TrimSpace(req.Prefix); pref != "" {
-		if len(pref) > 256 {
-			pref = pref[len(pref)-256:]
-		}
-		parts = append(parts, pref)
+		parts = append(parts, truncateRunesSuffix(pref, 256))
 	}
 	queryText := strings.TrimSpace(strings.Join(parts, "\n"))
 	if queryText == "" {
@@ -129,25 +125,69 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 		filters = append(filters, Filter("language", strings.ToLower(strings.TrimSpace(req.Language))))
 	}
 
+	// Resolve the search mode once, then pre-encode the query exactly once.
+	// The encoded vector is reused by both the language-filtered search and
+	// the unfiltered fallback below (previously each searchOnce call ran the
+	// provider's EncodeQuery again). Remote collections keep the text paths
+	// (encoding happens server-side); federated AutoBM25 keeps the text path
+	// so SearchMulti surfaces its unsupported error without a wasted encode.
+	autoBM25 := p.coll.AutoBM25Enabled()
+	var dense []float32
+	useVector := false
+	if p.coll.remote == nil && p.coll.encoder != nil && p.coll.encoder.provider != nil &&
+		!(autoBM25 && p.coll.db.shouldFederate()) {
+		if err := p.coll.usable(); err != nil {
+			return "", err
+		}
+		encoded, err := p.coll.encoder.EncodeQuery(queryText)
+		if err != nil {
+			return "", err
+		}
+		dense = encoded
+		useVector = true
+	}
+
+	depth := p.rerankDepth
+	if depth <= 0 {
+		depth = max(k*4, 20)
+	}
+
 	var results []SearchResult
 	var err error
 	searchOnce := func(f []FilterOption) ([]SearchResult, error) {
-		if p.coll.hasAutoBM25() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch {
+		case autoBM25:
 			return p.coll.SearchMulti(MultiQuery{
 				Text:             queryText,
+				Dense:            dense,
 				Filters:          f,
 				Reranker:         p.reranker,
 				RerankCandidates: p.rerankDepth,
 			}, k)
-		}
-		if p.reranker != nil {
-			depth := p.rerankDepth
-			if depth <= 0 {
-				depth = max(k*4, 20)
+		case p.reranker != nil && useVector:
+			// Vector equivalent of SearchReranked (which re-encodes internally).
+			if k <= 0 {
+				return nil, nil
 			}
+			candidates, err := p.coll.SearchVector(dense, max(k, depth), f...)
+			if err != nil || len(candidates) == 0 {
+				return candidates, err
+			}
+			reranked, err := p.reranker.Rerank(queryText, candidates)
+			if err != nil {
+				return nil, err
+			}
+			return reranked[:min(k, len(reranked))], nil
+		case p.reranker != nil:
 			return p.coll.SearchReranked(queryText, k, depth, p.reranker, f...)
+		case useVector:
+			return p.coll.SearchVector(dense, k, f...)
+		default:
+			return p.coll.Search(queryText, k, f...)
 		}
-		return p.coll.Search(queryText, k, f...)
 	}
 	results, err = searchOnce(filters)
 	if err != nil {
@@ -163,7 +203,18 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 		return "", nil
 	}
 
+	// Format directly into a pre-sized Builder — no per-hit fmt.Sprintf block
+	// allocation. The byte budget semantics (full block, else a >16-byte
+	// partial block, else stop) are preserved exactly.
 	var b strings.Builder
+	if p.maxBytes > 0 {
+		hint := p.maxBytes
+		if hint > 8192 {
+			hint = 8192
+		}
+		b.Grow(hint)
+	}
+	var scoreBuf [32]byte
 	for _, r := range results {
 		snippet := strings.TrimSpace(r.Text)
 		if snippet == "" {
@@ -176,15 +227,50 @@ func (p *FactoryRepoContextProvider) RetrieveContext(ctx context.Context, req eo
 		if header == "" {
 			header = r.ID
 		}
-		block := fmt.Sprintf("// ref: %s (score=%.3f)\n%s\n", header, r.Score, snippet)
-		if b.Len()+len(block) > p.maxBytes {
-			remain := p.maxBytes - b.Len()
-			if remain > 16 {
-				b.WriteString(block[:remain])
-			}
+		score := strconv.AppendFloat(scoreBuf[:0], float64(r.Score), 'f', 3, 32)
+		blockLen := len("// ref: ") + len(header) + len(" (score=") + len(score) + len(")\n") + len(snippet) + len("\n")
+		if b.Len()+blockLen <= p.maxBytes {
+			b.WriteString("// ref: ")
+			b.WriteString(header)
+			b.WriteString(" (score=")
+			b.Write(score)
+			b.WriteString(")\n")
+			b.WriteString(snippet)
+			b.WriteString("\n")
+			continue
+		}
+		remain := p.maxBytes - b.Len()
+		if remain <= 16 {
 			break
 		}
-		b.WriteString(block)
+		writeBounded := func(s string) {
+			if remain <= 0 {
+				return
+			}
+			if len(s) <= remain {
+				b.WriteString(s)
+				remain -= len(s)
+				return
+			}
+			b.WriteString(s[:remain])
+			remain = 0
+		}
+		writeBounded("// ref: ")
+		writeBounded(header)
+		writeBounded(" (score=")
+		if remain > 0 {
+			if len(score) <= remain {
+				b.Write(score)
+				remain -= len(score)
+			} else {
+				b.Write(score[:remain])
+				remain = 0
+			}
+		}
+		writeBounded(")\n")
+		writeBounded(snippet)
+		writeBounded("\n")
+		break
 	}
 	return strings.TrimSpace(b.String()), nil
 }
@@ -196,4 +282,38 @@ func (c *Collection) hasAutoBM25() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.autoBM25 && c.bm25 != nil
+}
+
+// truncateRunesPrefix returns at most maxRunes runes of s from the start,
+// never splitting a UTF-8 sequence.
+func truncateRunesPrefix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+// truncateRunesSuffix returns at most maxRunes runes from the end of s,
+// never splitting a UTF-8 sequence.
+func truncateRunesSuffix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := len(s); i > 0; {
+		_, size := utf8.DecodeLastRuneInString(s[:i])
+		i -= size
+		count++
+		if count == maxRunes {
+			return s[i:]
+		}
+	}
+	return s
 }

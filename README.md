@@ -29,7 +29,7 @@ Agents working with CorkScrewDB should use the [using-corkscrewdb](https://githu
 
 ## Status
 
-`v0.8.0` — Shared-flock read-only mode & hardening release: `OpenReadOnly` / `ErrReadOnly` with shared OS advisory locks (concurrent readers allowed, mutually exclusive with read-write `Open`), read-only `rawstore.OpenReadOnly` for zero-write cold-raw inspection on read-only filesystems, and full `ErrReadOnly` enforcement across local collections, rebalance, replication applier, and gRPC write RPCs. See [CHANGELOG.md](CHANGELOG.md) for `v0.7.1` (CUDA build-tag gating), `v0.7.0` (embedded Omni-563K default embedder, Matryoshka funnel, reranking, AST entity locks), `v0.4.0`, and `v0.3.0` milestones.
+`v0.9.0` — S3/GCS cold-storage offload, hot-path optimizations & storage hardening release: pure-Go S3 and Google Cloud Storage cold-storage offload (`offload.NewS3Backend`, `offload.NewGCSBackend`), single-slab version history (`3 allocs/op`), `9.3×` faster cold `Open`/`Close`, L1 stack-tiled Matryoshka scoring (`7.4 KB/op`), persistent sparse inverted index, WAL/RawStore group commit, `FilterExists`/`NotExists`/`NotIn`/`RangeFloat`/`RangeInt` pushdown + gRPC parity, `Collection`/`DB` convenience APIs, end-to-end `ErrPullTooOld` snapshot catch-up, torn-tail WAL/RawStore truncation, `os.OpenRoot` symlink confinement, and concurrency/memory hardening. See [CHANGELOG.md](CHANGELOG.md) for `v0.8.0`, `v0.7.1`, `v0.7.0`, `v0.4.0`, and `v0.3.0` milestones.
 
 ## Install
 

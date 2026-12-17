@@ -2,6 +2,7 @@ package corkscrewdb
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"m31labs.dev/turboquant"
@@ -32,6 +33,49 @@ func DefaultMatryoshkaSpec(dim int) (turboquant.MatryoshkaSpec, bool) {
 	}
 }
 
+// matTileBlocks is the number of FastScan blocks scored per worker tile. With
+// FastScanBlockSize=32 the stack tile is 8*32*4 = 1 KiB, staying L1-resident.
+const matTileBlocks = 8
+
+// fastHitPush inserts (index, score) into a bounded min-heap of FastScanHit
+// (worst kept on the root). h must have been pre-sized with cap >= k.
+func fastHitPush(h []turboquant.FastScanHit, k int, index int, score float32) []turboquant.FastScanHit {
+	if len(h) < k {
+		h = append(h, turboquant.FastScanHit{Index: index, Score: score})
+		i := len(h) - 1
+		for i > 0 {
+			p := (i - 1) / 2
+			if h[p].Score <= h[i].Score {
+				break
+			}
+			h[p], h[i] = h[i], h[p]
+			i = p
+		}
+		return h
+	}
+	if k <= 0 || score <= h[0].Score {
+		return h
+	}
+	h[0] = turboquant.FastScanHit{Index: index, Score: score}
+	i := 0
+	for {
+		l, r := 2*i+1, 2*i+2
+		smallest := i
+		if l < len(h) && h[l].Score < h[smallest].Score {
+			smallest = l
+		}
+		if r < len(h) && h[r].Score < h[smallest].Score {
+			smallest = r
+		}
+		if smallest == i {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
+	return h
+}
+
 // matryoshkaIndex maintains an incremental band-major MatryoshkaCorpus
 // (B0 -> B1..Bm) backed by compact MatryoshkaIPQuantized codes (never retaining
 // raw float32 vectors in RAM).
@@ -42,24 +86,33 @@ type matryoshkaIndex struct {
 	quantizer       *turboquant.MatryoshkaIPQuantizer
 	corpus          *turboquant.MatryoshkaCorpus
 	rowToID         []string
+	rowToSlot       []int // corpus row -> flat entry slot, synced with flat.mutationGen (flatGen)
+	flatGen         uint64
 	deadRows        []bool
 	deadCount       int
 	idToRow         map[string]int
 	codesByID       map[string]turboquant.MatryoshkaIPQuantized
 	dirty           bool
+	pqPool          sync.Pool // *turboquant.MatryoshkaPreparedQuery
 }
 
 func newMatryoshkaIndex(spec turboquant.MatryoshkaSpec, seed int64, shortlistFactor int) *matryoshkaIndex {
 	if shortlistFactor <= 0 {
 		shortlistFactor = 6
 	}
-	return &matryoshkaIndex{
+	mi := &matryoshkaIndex{
 		spec:            spec,
 		shortlistFactor: shortlistFactor,
 		quantizer:       turboquant.NewMatryoshkaIPWithSeed(spec, seed),
 		idToRow:         make(map[string]int),
 		codesByID:       make(map[string]turboquant.MatryoshkaIPQuantized),
 	}
+	q := mi.quantizer
+	mi.pqPool.New = func() any {
+		mpq := q.AllocPreparedQuery()
+		return &mpq
+	}
+	return mi
 }
 
 func (m *matryoshkaIndex) markDirty() {
@@ -133,6 +186,7 @@ func (m *matryoshkaIndex) recordCode(id string, qx turboquant.MatryoshkaIPQuanti
 		newRow := m.corpus.Len()
 		m.corpus.Append(qx)
 		m.rowToID = append(m.rowToID, id)
+		m.rowToSlot = append(m.rowToSlot, -1) // unknown until next search syncs with flat
 		m.deadRows = append(m.deadRows, false)
 		m.idToRow[id] = newRow
 	}
@@ -180,6 +234,8 @@ func (m *matryoshkaIndex) loadCachedCodes(codes map[string]turboquant.Matryoshka
 	}
 	m.corpus = nil
 	m.rowToID = nil
+	m.rowToSlot = nil
+	m.flatGen = 0
 	m.deadRows = nil
 	m.deadCount = 0
 	m.idToRow = make(map[string]int, len(codes))
@@ -250,6 +306,8 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 	if liveCount == 0 {
 		m.corpus = nil
 		m.rowToID = nil
+		m.rowToSlot = nil
+		m.flatGen = flat.mutationGen
 		m.deadRows = nil
 		m.deadCount = 0
 		m.idToRow = make(map[string]int)
@@ -258,6 +316,7 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 	}
 	corpus := turboquant.NewMatryoshkaCorpusCap(m.quantizer, liveCount)
 	rowToID := make([]string, 0, liveCount)
+	rowToSlot := make([]int, 0, liveCount)
 	deadRows := make([]bool, 0, liveCount)
 	idToRow := make(map[string]int, liveCount)
 	for i := range flat.entries {
@@ -280,15 +339,41 @@ func (m *matryoshkaIndex) rebuildLocked(flat *index) {
 		row := corpus.Len()
 		corpus.Append(qx)
 		rowToID = append(rowToID, e.id)
+		rowToSlot = append(rowToSlot, i)
 		deadRows = append(deadRows, false)
 		idToRow[e.id] = row
 	}
 	m.corpus = corpus
 	m.rowToID = rowToID
+	m.rowToSlot = rowToSlot
+	m.flatGen = flat.mutationGen
 	m.deadRows = deadRows
 	m.deadCount = 0
 	m.idToRow = idToRow
 	m.dirty = false
+}
+
+// search executes the two-stage Matryoshka prefix funnel (Stage 1: L1-resident
+// SIMD FastScan over B0 -> Stage 2: exact expansion across B1..Bm). Supports
+// full-dim queries as well as any valid prefix dimension in spec.PrefixDims().
+// Caller holds flat.mu.RLock().
+// ensureRowToSlotLocked syncs rowToSlot with flat.mutationGen. Caller holds
+// m.mu (write) and flat.mu.RLock(). After this, row->slot is O(1) indexing
+// instead of a flat.idIndex string-map lookup per row.
+func (m *matryoshkaIndex) ensureRowToSlotLocked(flat *index) {
+	if len(m.rowToSlot) == len(m.rowToID) && m.flatGen == flat.mutationGen {
+		return
+	}
+	slotOf := make([]int, len(m.rowToID))
+	for row, id := range m.rowToID {
+		if slot, ok := flat.idIndex[id]; ok {
+			slotOf[row] = slot
+		} else {
+			slotOf[row] = -1
+		}
+	}
+	m.rowToSlot = slotOf
+	m.flatGen = flat.mutationGen
 }
 
 // search executes the two-stage Matryoshka prefix funnel (Stage 1: L1-resident
@@ -319,8 +404,32 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 	if corpus == nil || corpus.Len() == 0 {
 		return nil, nil
 	}
+	// Sync rowToSlot under write lock if flat mutated since last search.
+	// Upgrade only when stale to keep the common path on RLock.
+	if len(m.rowToSlot) != len(m.rowToID) || m.flatGen != flat.mutationGen {
+		m.mu.RUnlock()
+		m.mu.Lock()
+		m.ensureRowToSlotLocked(flat)
+		m.mu.Unlock()
+		m.mu.RLock()
+		corpus = m.corpus
+		if corpus == nil || corpus.Len() == 0 {
+			return nil, nil
+		}
+	}
 
-	mpq := m.quantizer.PrepareQuery(query)
+	// Pool the MatryoshkaPreparedQuery (AllocPreparedQuery + PrepareQueryTo).
+	var mpqPtr *turboquant.MatryoshkaPreparedQuery
+	if pooled := m.pqPool.Get(); pooled != nil {
+		mpqPtr = pooled.(*turboquant.MatryoshkaPreparedQuery)
+	} else {
+		fresh := m.quantizer.AllocPreparedQuery()
+		mpqPtr = &fresh
+	}
+	m.quantizer.PrepareQueryTo(mpqPtr, query)
+	mpq := *mpqPtr
+	defer m.pqPool.Put(mpqPtr)
+
 	shortlistK := k * m.shortlistFactor
 	if shortlistK < 64 {
 		shortlistK = 64
@@ -328,26 +437,138 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 	if shortlistK > corpus.Len() {
 		shortlistK = corpus.Len()
 	}
+	stage1K := shortlistK
+	if numBands == 1 {
+		stage1K = k
+	}
+
+	acceptRow := func(row int) bool {
+		if row < 0 || row >= len(m.deadRows) || m.deadRows[row] {
+			return false
+		}
+		if row >= len(m.rowToSlot) {
+			return false
+		}
+		slot := m.rowToSlot[row]
+		if slot < 0 || slot >= len(flat.entries) {
+			return false
+		}
+		e := &flat.entries[slot]
+		if e.child || e.dead {
+			return false
+		}
+		if filterBits != nil && !filterBits.Contains(slot) {
+			return false
+		}
+		return true
+	}
 
 	var hits []turboquant.FastScanHit
-	if filterBits != nil || m.deadCount > 0 {
-		acceptRow := func(row int) bool {
-			if row < 0 || row >= len(m.deadRows) || m.deadRows[row] {
-				return false
+	// Parallel Stage-1 B0 via BandFastScan(0).ScoreRangeTo across workers.
+	// Each worker scores fixed-size L1 tiles (matTileBlocks blocks) into a
+	// stack array and feeds a pre-sized FastScanHit min-heap directly; there is
+	// no O(n) score buffer and no ScoredHit->FastScanHit copy.
+	if fs := corpus.BandFastScan(0); fs != nil && len(mpq.BandFast) > 0 && fs.Len() == corpus.Len() {
+		n := corpus.Len()
+		fq := mpq.BandFast[0]
+		numBlocks := fs.NumBlocks()
+		workers := runtime.GOMAXPROCS(0)
+		var cands []turboquant.FastScanHit
+		if numBlocks >= 16 && workers > 1 {
+			if workers > numBlocks/4 {
+				workers = numBlocks / 4
+				if workers < 1 {
+					workers = 1
+				}
 			}
-			slot, exists := flat.idIndex[m.rowToID[row]]
-			if !exists || slot < 0 || slot >= len(flat.entries) {
-				return false
+			blocksPerWorker := (numBlocks + workers - 1) / workers
+			heaps := make([][]turboquant.FastScanHit, workers)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				sb := w * blocksPerWorker
+				if sb >= numBlocks {
+					break
+				}
+				eb := sb + blocksPerWorker
+				if eb > numBlocks {
+					eb = numBlocks
+				}
+				wg.Add(1)
+				go func(wi, startB, endB int) {
+					defer wg.Done()
+					var tile [matTileBlocks * turboquant.FastScanBlockSize]float32
+					h := make([]turboquant.FastScanHit, 0, stage1K)
+					for tb := startB; tb < endB; tb += matTileBlocks {
+						te := tb + matTileBlocks
+						if te > endB {
+							te = endB
+						}
+						startIdx := tb * turboquant.FastScanBlockSize
+						endIdx := te * turboquant.FastScanBlockSize
+						if endIdx > n {
+							endIdx = n
+						}
+						chunk := tile[:endIdx-startIdx]
+						fs.ScoreRangeTo(chunk, fq, tb, te)
+						for off, sc := range chunk {
+							row := startIdx + off
+							if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
+								continue
+							}
+							if len(h) == stage1K && sc <= h[0].Score {
+								continue
+							}
+							h = fastHitPush(h, stage1K, row, sc)
+						}
+					}
+					heaps[wi] = h
+				}(w, sb, eb)
 			}
-			e := &flat.entries[slot]
-			if e.child || e.dead {
-				return false
+			wg.Wait()
+			merged := make([]turboquant.FastScanHit, 0, stage1K)
+			for _, h := range heaps {
+				for _, c := range h {
+					if len(merged) == stage1K && c.Score <= merged[0].Score {
+						continue
+					}
+					merged = fastHitPush(merged, stage1K, c.Index, c.Score)
+				}
 			}
-			if filterBits != nil && !filterBits.Contains(slot) {
-				return false
+			cands = merged
+		} else if numBlocks > 0 {
+			var tile [matTileBlocks * turboquant.FastScanBlockSize]float32
+			h := make([]turboquant.FastScanHit, 0, stage1K)
+			for tb := 0; tb < numBlocks; tb += matTileBlocks {
+				te := tb + matTileBlocks
+				if te > numBlocks {
+					te = numBlocks
+				}
+				startIdx := tb * turboquant.FastScanBlockSize
+				endIdx := te * turboquant.FastScanBlockSize
+				if endIdx > n {
+					endIdx = n
+				}
+				chunk := tile[:endIdx-startIdx]
+				fs.ScoreRangeTo(chunk, fq, tb, te)
+				for off, sc := range chunk {
+					row := startIdx + off
+					if (filterBits != nil || m.deadCount > 0) && !acceptRow(row) {
+						continue
+					}
+					if len(h) == stage1K && sc <= h[0].Score {
+						continue
+					}
+					h = fastHitPush(h, stage1K, row, sc)
+				}
 			}
-			return true
+			cands = h
 		}
+		if numBands == 1 {
+			hits = cands
+		} else {
+			hits = corpus.ExpandTopK(cands, mpq, k)
+		}
+	} else if filterBits != nil || m.deadCount > 0 {
 		if numBands == 1 {
 			hits = corpus.ShortlistPrefixFiltered(mpq, 1, k, acceptRow)
 		} else {
@@ -364,11 +585,11 @@ func (m *matryoshkaIndex) search(flat *index, query []float32, k int, filterBits
 
 	out := make([]ScoredHit, 0, len(hits))
 	for _, h := range hits {
-		if h.Index < 0 || h.Index >= len(m.rowToID) {
+		if h.Index < 0 || h.Index >= len(m.rowToSlot) {
 			continue
 		}
-		slot, exists := flat.idIndex[m.rowToID[h.Index]]
-		if !exists || slot < 0 || slot >= len(flat.entries) {
+		slot := m.rowToSlot[h.Index]
+		if slot < 0 || slot >= len(flat.entries) {
 			continue
 		}
 		e := &flat.entries[slot]

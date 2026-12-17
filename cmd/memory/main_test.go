@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -100,6 +101,18 @@ func TestLoadConfigEmptyAgentTokens(t *testing.T) {
 	t.Setenv("MEMORY_AGENT_TOKENS", "{}")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected error when MEMORY_AGENT_TOKENS is empty map")
+	}
+}
+
+func TestLoadConfigRejectsAgentAdminTokenReuse(t *testing.T) {
+	os.Clearenv()
+	t.Setenv("CORKSCREWDB_ADDR_RW", "rw:4040")
+	t.Setenv("CORKSCREWDB_ADDR_RO", "ro:4040")
+	t.Setenv("CORKSCREWDB_TOKEN", "g")
+	t.Setenv("MEMORY_ADMIN_TOKEN", "shared")
+	t.Setenv("MEMORY_AGENT_TOKENS", `{"birch":"shared"}`)
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "MEMORY_ADMIN_TOKEN") {
+		t.Fatalf("expected clear token-reuse error, got %v", err)
 	}
 }
 

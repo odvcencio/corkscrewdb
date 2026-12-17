@@ -1,10 +1,10 @@
 package corkscrewdb
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"unsafe"
 
 	snap "m31labs.dev/corkscrewdb/snapshot"
 	walpkg "m31labs.dev/corkscrewdb/wal"
@@ -18,11 +18,35 @@ func indexTypeString(t IndexType) string {
 	return "flat"
 }
 
+// hostLittleEndian reports whether the host byte order is little-endian,
+// detected once at package init (the overwhelmingly common case); the raw
+// float32 fast path below is only valid when it is true.
+var hostLittleEndian = func() bool {
+	var i uint16 = 1
+	return *(*byte)(unsafe.Pointer(&i)) == 1
+}()
+
 // rawFloat32Bytes encodes a float32 slice little-endian for the raw store.
+// On little-endian hosts (detected once in hostLittleEndian) the encoding is
+// a single bulk copy of the vector's in-memory bytes, preserving every bit
+// pattern exactly (including NaN payloads and -0); on big-endian hosts it
+// falls back to explicit per-element little-endian shifts.
 func rawFloat32Bytes(vec []float32) []byte {
 	out := make([]byte, len(vec)*4)
+	if len(vec) == 0 {
+		return out
+	}
+	if hostLittleEndian {
+		copy(out, unsafe.Slice((*byte)(unsafe.Pointer(&vec[0])), len(vec)*4))
+		return out
+	}
 	for i, v := range vec {
-		binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(v))
+		bits := math.Float32bits(v)
+		o := i * 4
+		out[o] = byte(bits)
+		out[o+1] = byte(bits >> 8)
+		out[o+2] = byte(bits >> 16)
+		out[o+3] = byte(bits >> 24)
 	}
 	return out
 }
@@ -222,6 +246,28 @@ func fromSnapshotChildren(children []snap.ChildVector) []ChildVector {
 	return out
 }
 
+// validateQuantizedPayloadWithSizes validates qv against precomputed payload
+// sizes. Callers validating many vectors that share (dim, bitWidth) should
+// hoist the turboquant.IPQuantizedSizes call (and its panic guard) out of the
+// per-vector loop and pass the results here, keeping this hot path free of
+// any defer/recover closure. expectedDim is used for the dimension guard and
+// diagnostics; mseBytes/signBytes are the exact expected MSE/Signs lengths.
+func validateQuantizedPayloadWithSizes(qv *turboquant.IPQuantized, expectedDim, mseBytes, signBytes int) error {
+	if qv == nil {
+		return errors.New("corkscrewdb: missing quantized embedding")
+	}
+	if expectedDim <= 0 {
+		return errors.New("corkscrewdb: collection dimension is required for quantized versions")
+	}
+	if len(qv.MSE) != mseBytes {
+		return fmt.Errorf("corkscrewdb: invalid quantized payload MSE length %d for dim=%d, want %d", len(qv.MSE), expectedDim, mseBytes)
+	}
+	if len(qv.Signs) != signBytes {
+		return fmt.Errorf("corkscrewdb: invalid quantized payload sign length %d for dim=%d, want %d", len(qv.Signs), expectedDim, signBytes)
+	}
+	return nil
+}
+
 func validateQuantizedPayload(qv *turboquant.IPQuantized, dim, bitWidth int) error {
 	if qv == nil {
 		return errors.New("corkscrewdb: missing quantized embedding")
@@ -243,6 +289,9 @@ func validateQuantizedPayload(qv *turboquant.IPQuantized, dim, bitWidth int) err
 	if panicValue != nil {
 		return fmt.Errorf("corkscrewdb: invalid quantized payload parameters dim=%d bit_width=%d: %v", dim, bitWidth, panicValue)
 	}
+	// Preserve the historical bit_width-bearing diagnostics of this wrapper;
+	// validateQuantizedPayloadWithSizes (above) is the allocation/closure-free
+	// hot path for callers that hoist the sizes themselves.
 	if len(qv.MSE) != mseBytes {
 		return fmt.Errorf("corkscrewdb: invalid quantized payload MSE length %d for dim=%d bit_width=%d, want %d", len(qv.MSE), dim, bitWidth, mseBytes)
 	}

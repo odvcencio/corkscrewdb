@@ -2,6 +2,27 @@
 
 All notable changes to CorkScrewDB are documented here.
 
+## v0.9.0 — 2026-12-16
+
+### Added
+
+- **Pure-Go S3 & Google Cloud Storage cold-storage offload (`offload.NewS3Backend`, `offload.NewGCSBackend`)** — zero new dependencies (`go.mod`/`go.sum` unchanged vs `v0.8.0`); implements AWS SigV4 signing, GCS OAuth2/ADC/GCE-metadata authentication, S3 SSE/KMS/`StorageClass` and GCS `KMSKeyName`/`StorageClass`, SHA-256 HEAD deduplication, atomic `offload-manifest.json` ordering, parallel SHA-256/size-verified `RestoreWithOptions`, startup restore on empty DBs, `PruneRemote`/`PruneRemoteNow`, `Manager.Stats()`, and 9 CLI/env flags (`-offload-s3-sse`, `-offload-s3-kms-key-id`, `-offload-s3-storage-class`, `-offload-gcs-kms-key`, `-offload-gcs-storage-class`, `-offload-prune-remote`, `-wal-sync-mode`, `-checkpoint-interval`, `-replica-max-entries`).
+- **Extended metadata filter pushdown & gRPC parity** — added `FilterExists`, `FilterNotExists`, `FilterNotIn`, `FilterRangeFloat`, and `FilterRangeInt` with Roaring bitset evaluation in `metaIndex.Match` and full RPC/protobuf round-trip support.
+- **Collection, DB & RawStore convenience APIs** — added `Collection.Get`, `GetBatch`, `Count`, `DeleteBatch`, `DeleteByFilter`, `SearchBatch`, `SearchVectorBatch`, `SearchOptions`, `SearchWithOptions`, `SearchVectorWithOptions`, `Checkpoint`, and `CompactHistory`; `DB.Stats`, `DB.Checkpoint`, `DB.EmbeddingConfig`, `WithCheckpointInterval`, `WithReplicationMaxEntries`; `rawstore.Store.SetColdFetcher`, `EvictSegment`, `GetInto`, `GCSet`, and `Stats()`; `ErrRebalanceInProgress` concurrency guard for `OrchestrateRebalance`; and monotonic `EntityLockManager` `FenceToken`.
+
+### Performance
+
+- **Version history slab allocation (`cloneVersionsSlab`)** — `BenchmarkHistory-4` dropped from `402` to `3 allocs/op` (`-99.3%`).
+- **Fast open/close & pooled streaming (`snapshotWriter`/`snapshotReader`, lazy WAL open, 0-byte `.wal` skip)** — `BenchmarkOpenClose-4` improved from `34.35 ms / 6.91 MB / 53,530 allocs` (`v0.8.0`) to `3.69 ms / 4.41 MB / 19,297 allocs` (`9.3×` faster cold open/close).
+- **L1 stack-tiled Matryoshka scoring & persistent sparse index** — `BenchmarkSearchMatryoshka_10K-4` dropped from `207,646 B/op` to `7,444 B/op` (`-96.4%` bytes); `BenchmarkSearchMultiBM25F_10K-4` dropped from `304,915 B / 1,118 allocs` to `21,736 B / 66 allocs` with deferred winner-only metadata cloning.
+- **Group commit & batched operations** — leader/follower WAL & RawStore group commit, batched `loadImportedVersions`/`loadSnapshotVersions` under single lock + WAL batch, cached `corpusRowMapLocked` row maps, lock-free routing snapshots, and size-aware S3/GCS upload buffering (`xmlObjectStore.push`).
+
+### Fixed
+
+- **End-to-end `replica.ErrPullTooOld` handling** — propagated `ErrPullTooOld` over HTTP/gRPC (`codes.OutOfRange`) and replication pullers so lagging followers automatically trigger snapshot `CatchUp` without advancing past evicted gaps.
+- **Crash-recovery & 2PC durability** — truncated torn trailing WAL and RawStore frames on reopen; ran `pruneWALLocked()` unconditionally before `rawStore.GCSet` in `persistSnapshot`; executed final `offloadMgr.PushNow()` after `db.Close()` on shutdown; verified remote SHA-256 hashes before skipping reused immutable offload segment keys; atomically pre-validated batch dimensions in `loadImportedVersions`/`loadSnapshotVersions`; propagated `persistRebalanceLocked()` manifest-save errors with state rollback; and aborted all candidate losers (`abortAll(losers, epoch)`) on freeze failures.
+- **Security, bounds & concurrency hardening** — confined `offload.FSBackend` and `Restore` inside `os.OpenRoot` against symlink escapes; redacted `-token` args in `cmd/corkscrewdb-entrypoint` logs; enforced `subtle.ConstantTimeCompare` in `transport.go` `authorize()` and rejected shared agent/admin tokens in `cmd/memory`; blocked agent CRUD on reserved `__admin/` IDs (`403`); serialized `POST /admin/collections` and `DB.DropCollection` vs `DB.Collection`; bounded `astCache` (16 MiB byte budget), `omniFileCache` (16-entry LRU), and per-`omni.Model` tokenizer tables; rejected negative/oversized HNSW file neighbor indices; excluded `NaN` from numeric filter sorting; made equal-score `scorer.go` ties deterministic; guarded post-`Close` `rawstore` writes (`os.ErrClosed`); synchronized `CollectionView` `sparseIdx` init and detached metadata before external `Reranker.Rerank`; and added 30s unary gRPC client deadlines.
+
 ## v0.8.0 — 2026-12-13
 
 ### Added

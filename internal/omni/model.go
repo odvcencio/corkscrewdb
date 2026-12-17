@@ -13,6 +13,9 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -28,6 +31,8 @@ type Model struct {
 	scales      []float32
 	order       *orderPool
 	fingerprint [sha256.Size]byte
+	tokOnce     sync.Once
+	tok         *tokTables
 }
 
 type metadata struct {
@@ -243,10 +248,34 @@ func (m *Model) Embed(text string) []float32 {
 }
 
 // EmbedBatch processes each text independently and preserves input order.
+// Model is immutable after Decode, so Embed is safe for concurrent use
+// and batches of >= 4 are fanned out across workers; each index is
+// computed by the same Embed call as the sequential path, preserving
+// bit-for-bit results.
 func (m *Model) EmbedBatch(texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
-	for i, s := range texts {
-		out[i] = m.Embed(s)
+	if len(texts) < 4 {
+		for i, s := range texts {
+			out[i] = m.Embed(s)
+		}
+		return out, nil
 	}
+	workers := min(runtime.GOMAXPROCS(0), len(texts))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(texts) {
+					return
+				}
+				out[i] = m.Embed(texts[i])
+			}
+		}()
+	}
+	wg.Wait()
 	return out, nil
 }

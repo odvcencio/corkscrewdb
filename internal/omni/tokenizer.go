@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -11,6 +12,97 @@ import (
 )
 
 var specials = [...]string{"[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"}
+
+// ASCII classification tables mirror the exact predicate order in segment:
+// unicode.IsSpace first, then unicode.C, then the ASCII punctuation class.
+var asciiSpace = func() (table [128]bool) {
+	for i := range table {
+		table[i] = unicode.IsSpace(rune(i))
+	}
+	return
+}()
+
+var asciiIsC = func() (table [128]bool) {
+	for i := range table {
+		table[i] = unicode.Is(unicode.C, rune(i))
+	}
+	return
+}()
+
+var asciiPunctClass = func() (table [128]bool) {
+	for i := range table {
+		r := rune(i)
+		table[i] = i >= 33 && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	return
+}()
+
+var asciiLower = func() (table [128]byte) {
+	for i := range table {
+		table[i] = byte(i)
+		if i >= 'A' && i <= 'Z' {
+			table[i] = byte(i + 'a' - 'A')
+		}
+	}
+	return
+}()
+
+// per-model tokenizer lookups built once from the immutable vocabulary.
+type tokTables struct {
+	asciiPunct   [128]int32 // token ID for single-byte punctuation, else 1; -1 if not punctuation class
+	subvocab     map[string]int
+	maxWordBytes int
+	maxSubBytes  int
+}
+
+func (m *Model) tokTablesFor() *tokTables {
+	if m.order != nil && m.order.tok != nil {
+		return m.order.tok
+	}
+	m.tokOnce.Do(func() { m.tok = buildTokTables(m.vocab) })
+	return m.tok
+}
+
+var wordBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }}
+
+// maxPooledWordBuf caps the capacity of word buffers returned to wordBufPool
+// so one pathological input cannot pin a huge slice in the pool.
+const maxPooledWordBuf = 4096
+
+func putWordBuf(wb *[]byte, word []byte) {
+	if cap(word) > maxPooledWordBuf {
+		word = make([]byte, 0, 64)
+	}
+	*wb = word[:0]
+	wordBufPool.Put(wb)
+}
+
+func buildTokTables(vocab map[string]int) *tokTables {
+	t := &tokTables{subvocab: make(map[string]int, len(vocab))}
+	for b := range t.asciiPunct {
+		if asciiPunctClass[b] {
+			t.asciiPunct[b] = 1
+		} else {
+			t.asciiPunct[b] = -1
+		}
+	}
+	for tok, id := range vocab {
+		if rest, ok := strings.CutPrefix(tok, "##"); ok {
+			t.subvocab[rest] = id
+			if len(rest) > t.maxSubBytes {
+				t.maxSubBytes = len(rest)
+			}
+			continue
+		}
+		if len(tok) > t.maxWordBytes {
+			t.maxWordBytes = len(tok)
+		}
+		if len(tok) == 1 && tok[0] < 128 && asciiPunctClass[tok[0]] {
+			t.asciiPunct[tok[0]] = int32(id)
+		}
+	}
+	return t
+}
 
 func readVocabulary(data []byte, size int, coded bool) (map[string]int, error) {
 	var tok struct {
@@ -95,30 +187,78 @@ func expandVocabulary(words []string, prefixes string) error {
 // export. Literal special tokens match before normalization. No CLS/SEP is added.
 func (m *Model) Tokenize(text string) []int {
 	ids := make([]int, 0, 16)
-	start := 0
-	for i := 0; i < len(text); i++ {
-		if text[i] != '[' {
-			continue
+	segStart, search := 0, 0
+	for {
+		idx := strings.IndexByte(text[search:], '[')
+		if idx < 0 {
+			break
 		}
+		i := search + idx
+		search = i + 1
 		for id, marker := range specials {
 			if strings.HasPrefix(text[i:], marker) {
-				ids = m.segment(ids, text[start:i])
+				ids = m.segment(ids, text[segStart:i])
 				ids = append(ids, id)
-				start = i + len(marker)
-				i = start - 1
+				segStart = i + len(marker)
+				search = segStart
 				break
 			}
 		}
 	}
-	return m.segment(ids, text[start:])
+	return m.segment(ids, text[segStart:])
 }
 
 func (m *Model) segment(ids []int, text string) []int {
-	var word strings.Builder
+	tables := m.tokTablesFor()
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x80 {
+			continue
+		}
+		return m.segmentNFD(ids, text, tables)
+	}
+	return m.segmentASCII(ids, text, tables)
+}
+
+func (m *Model) segmentASCII(ids []int, text string, tables *tokTables) []int {
+	wb := wordBufPool.Get().(*[]byte)
+	word := (*wb)[:0]
+	defer putWordBuf(wb, word)
 	flush := func() {
-		if word.Len() > 0 {
-			ids = m.pieces(ids, word.String())
-			word.Reset()
+		if len(word) > 0 {
+			ids = m.piecesBytes(ids, word, tables)
+			word = word[:0]
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		switch {
+		case asciiSpace[b]:
+			flush()
+		case asciiIsC[b]:
+			continue
+		case asciiPunctClass[b]:
+			flush()
+			id := int(tables.asciiPunct[b])
+			if id < 0 {
+				id = 1
+			}
+			ids = append(ids, id)
+		default:
+			word = append(word, asciiLower[b])
+		}
+	}
+	flush()
+	return ids
+}
+
+func (m *Model) segmentNFD(ids []int, text string, tables *tokTables) []int {
+	wb := wordBufPool.Get().(*[]byte)
+	word := (*wb)[:0]
+	defer putWordBuf(wb, word)
+	flush := func() {
+		if len(word) > 0 {
+			ids = m.piecesBytes(ids, word, tables)
+			word = word[:0]
 		}
 	}
 	for _, r := range norm.NFD.String(text) {
@@ -129,13 +269,23 @@ func (m *Model) segment(ids []int, text string) []int {
 			continue
 		case (r < 128 && r >= 33 && !unicode.IsLetter(r) && !unicode.IsDigit(r)) || unicode.IsPunct(r) || chinese(r):
 			flush()
-			id, ok := m.vocab[string(r)]
-			if !ok {
-				id = 1
+			id := 1
+			if r < 128 {
+				if v := int(tables.asciiPunct[byte(r)]); v >= 0 {
+					id = v
+				}
+			} else {
+				var buf [utf8.UTFMax]byte
+				n := utf8.EncodeRune(buf[:], r)
+				if v, ok := m.vocab[string(buf[:n])]; ok {
+					id = v
+				}
 			}
 			ids = append(ids, id)
 		default:
-			word.WriteRune(unicode.ToLower(r))
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], unicode.ToLower(r))
+			word = append(word, buf[:n]...)
 		}
 	}
 	flush()
@@ -150,23 +300,50 @@ func chinese(r rune) bool {
 }
 
 func (m *Model) pieces(ids []int, word string) []int {
-	if utf8.RuneCountInString(word) > 100 {
+	return m.piecesBytes(ids, []byte(word), m.tokTablesFor())
+}
+
+func (m *Model) piecesBytes(ids []int, word []byte, tables *tokTables) []int {
+	if utf8.RuneCount(word) > 100 {
 		return append(ids, 1)
 	}
 	original := len(ids)
-	for len(word) > 0 {
-		end := len(word)
-		for end > 0 {
-			key := word[:end]
-			if len(ids) > original {
-				key = "##" + key
+	rest := word
+	first := true
+	for len(rest) > 0 {
+		limit := 0
+		if tables != nil {
+			if first {
+				limit = tables.maxWordBytes
+			} else {
+				limit = tables.maxSubBytes
 			}
-			if id, ok := m.vocab[key]; ok {
+		}
+		end := len(rest)
+		if limit > 0 && limit < end {
+			end = limit
+			for end > 0 && end < len(rest) && !utf8.RuneStart(rest[end]) {
+				end--
+			}
+		}
+		for end > 0 {
+			var id int
+			var ok bool
+			if first {
+				id, ok = m.vocab[string(rest[:end])]
+			} else if tables != nil {
+				id, ok = tables.subvocab[string(rest[:end])]
+			} else {
+				buf := append([]byte{'#', '#'}, rest[:end]...)
+				id, ok = m.vocab[string(buf)]
+			}
+			if ok {
 				ids = append(ids, id)
-				word = word[end:]
+				rest = rest[end:]
+				first = false
 				break
 			}
-			_, n := utf8.DecodeLastRuneInString(word[:end])
+			_, n := utf8.DecodeLastRune(rest[:end])
 			end -= n
 		}
 		if end == 0 {
