@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -128,20 +129,23 @@ func newEmbeddedOmniProvider(id string, assets fs.FS, path, expectedSHA256 strin
 
 // maxOmniFileBytes bounds how much of an .omni artifact is read into memory.
 const maxOmniFileBytes = 64 << 20
+const maxOmniFileCacheEntries = 16
 
 // omniFileCacheEntry caches a decoded model keyed by absolute path and the
 // file's size and mtime. The model is immutable after Decode, so sharing it
 // across providers is safe and the output is unchanged.
 type omniFileCacheEntry struct {
-	size   int64
-	mtime  int64
-	model  *omni.Model
-	sumHex string
+	modelPath string
+	size      int64
+	mtime     int64
+	model     *omni.Model
+	sumHex    string
 }
 
 var (
-	omniFileCacheMu sync.Mutex
-	omniFileCache   = map[string]omniFileCacheEntry{}
+	omniFileCacheMu  sync.Mutex
+	omniFileCacheLRU = list.New()
+	omniFileCache    = map[string]*list.Element{}
 )
 
 // loadOmniFileCached reads and decodes an .omni file, enforcing the 64 MiB
@@ -170,9 +174,15 @@ func loadOmniFileCached(path string) (*omni.Model, string, error) {
 	mtime := fi.ModTime().UnixNano()
 
 	omniFileCacheMu.Lock()
-	if e, ok := omniFileCache[abs]; ok && e.size == fi.Size() && e.mtime == mtime {
-		omniFileCacheMu.Unlock()
-		return e.model, e.sumHex, nil
+	if el, ok := omniFileCache[abs]; ok {
+		e := el.Value.(*omniFileCacheEntry)
+		if e.size == fi.Size() && e.mtime == mtime {
+			omniFileCacheLRU.MoveToFront(el)
+			omniFileCacheMu.Unlock()
+			return e.model, e.sumHex, nil
+		}
+		omniFileCacheLRU.Remove(el)
+		delete(omniFileCache, abs)
 	}
 	omniFileCacheMu.Unlock()
 
@@ -193,7 +203,13 @@ func loadOmniFileCached(path string) (*omni.Model, string, error) {
 	}
 
 	omniFileCacheMu.Lock()
-	omniFileCache[abs] = omniFileCacheEntry{size: fi.Size(), mtime: mtime, model: model, sumHex: sumHex}
+	el := omniFileCacheLRU.PushFront(&omniFileCacheEntry{modelPath: abs, size: fi.Size(), mtime: mtime, model: model, sumHex: sumHex})
+	omniFileCache[abs] = el
+	for omniFileCacheLRU.Len() > maxOmniFileCacheEntries {
+		oldest := omniFileCacheLRU.Back()
+		delete(omniFileCache, oldest.Value.(*omniFileCacheEntry).modelPath)
+		omniFileCacheLRU.Remove(oldest)
+	}
 	omniFileCacheMu.Unlock()
 	return model, sumHex, nil
 }

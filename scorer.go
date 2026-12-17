@@ -142,7 +142,7 @@ func pushHit(h *scoredHitHeap, k int, idx int, score float32) {
 	if h.Len() < k {
 		*h = append(*h, hit)
 		h.siftUp(len(*h) - 1)
-	} else if k > 0 && score > (*h)[0].Score {
+	} else if k > 0 && (score > (*h)[0].Score || (score == (*h)[0].Score && idx < (*h)[0].Index)) {
 		(*h)[0] = hit
 		h.siftDown(0)
 	}
@@ -890,9 +890,11 @@ func (a *autoGPUScorer) Close() error {
 
 type scoredHitHeap []ScoredHit
 
-func (h scoredHitHeap) Len() int           { return len(h) }
-func (h scoredHitHeap) Less(i, j int) bool { return h[i].Score < h[j].Score }
-func (h scoredHitHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h scoredHitHeap) Len() int { return len(h) }
+func (h scoredHitHeap) Less(i, j int) bool {
+	return h[i].Score < h[j].Score || (h[i].Score == h[j].Score && h[i].Index > h[j].Index)
+}
+func (h scoredHitHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 
 func (h *scoredHitHeap) siftUp(i int) {
 	for i > 0 {

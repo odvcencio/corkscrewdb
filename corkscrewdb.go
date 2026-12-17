@@ -175,6 +175,7 @@ type DB struct {
 	mu          sync.RWMutex
 	manifest    manifest
 	collections map[string]*Collection
+	dropping    map[string]chan struct{} // entries being closed and removed, guarded by mu
 	peerClients map[string]remoteClient
 	streamer    *replica.Streamer
 	closed      bool
@@ -195,7 +196,8 @@ type DB struct {
 	// rebalance holds the in-memory 2PC rebalance state (epoch / phase /
 	// coordinator / pending layout), guarded by db.mu and mirrored to the
 	// manifest on FROZEN/PREPARED transitions for crash recovery.
-	rebalance rebalanceState
+	rebalanceOrchestrateMu sync.Mutex
+	rebalance              rebalanceState
 
 	// rebalanceHooks is a test-only injectable set of function seams used to
 	// deterministically interleave the 2PC phases (freeze barrier, gainer pull,
@@ -503,6 +505,7 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		return db.remoteCollection(name, opts...)
 	}
 
+retryLookup:
 	// Fast path: with no options there is nothing to validate or re-apply, so
 	// an existing collection can be served under a read lock. db.mu is
 	// released before existing.mu is taken, preserving the global
@@ -513,6 +516,11 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 		if db.closed {
 			db.mu.RUnlock()
 			return &Collection{err: errors.New("corkscrewdb: database is closed"), db: db, encoder: db.encoder}
+		}
+		if ch, ok := db.dropping[name]; ok {
+			db.mu.RUnlock()
+			<-ch
+			goto retryLookup
 		}
 		existing, ok := db.collections[name]
 		db.mu.RUnlock()
@@ -543,6 +551,12 @@ func (db *DB) Collection(name string, opts ...CollectionOption) *Collection {
 	if db.closed {
 		db.mu.Unlock()
 		return &Collection{err: errors.New("corkscrewdb: database is closed"), db: db, encoder: db.encoder}
+	}
+
+	if ch, ok := db.dropping[name]; ok {
+		db.mu.Unlock()
+		<-ch
+		goto retryLookup
 	}
 
 	if existing, ok := db.collections[name]; ok {
@@ -812,24 +826,41 @@ func (db *DB) DropCollection(name string) error {
 	// release db.mu before calling close()/os.RemoveAll, exactly like Close().
 	// Holding db.mu across close() reintroduces the db.mu->c.mu vs c.mu->db.mu
 	// AB-BA deadlock with a concurrent first-write.
-	db.mu.Lock()
-	coll, ok := db.collections[name]
-	if !ok {
+	for {
+		db.mu.Lock()
+		if ch, ok := db.dropping[name]; ok {
+			db.mu.Unlock()
+			<-ch
+			continue
+		}
+		coll, ok := db.collections[name]
+		if !ok {
+			db.mu.Unlock()
+			return nil
+		}
+		if db.dropping == nil {
+			db.dropping = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		db.dropping[name] = done
+		delete(db.collections, name)
+		delete(db.manifest.Collections, name)
+		saveErr := db.saveManifestLocked()
 		db.mu.Unlock()
-		return nil
-	}
-	delete(db.collections, name)
-	delete(db.manifest.Collections, name)
-	saveErr := db.saveManifestLocked()
-	db.mu.Unlock()
 
-	if err := coll.close(); err != nil {
-		return err
+		var closeErr, removeErr error
+		func() {
+			defer func() {
+				db.mu.Lock()
+				delete(db.dropping, name)
+				close(done)
+				db.mu.Unlock()
+			}()
+			closeErr = coll.close()
+			removeErr = os.RemoveAll(db.collectionDir(name))
+		}()
+		return errors.Join(saveErr, closeErr, removeErr)
 	}
-	if saveErr != nil {
-		return saveErr
-	}
-	return os.RemoveAll(db.collectionDir(name))
 }
 
 // Close flushes snapshots and closes all active WAL writers.

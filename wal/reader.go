@@ -80,8 +80,9 @@ func (r *Reader) Next() bool {
 	return false
 }
 
-func (r *Reader) Entry() Entry { return r.entry }
-func (r *Reader) Err() error   { return r.err }
+func (r *Reader) Entry() Entry  { return r.entry }
+func (r *Reader) Offset() int64 { return r.offset }
+func (r *Reader) Err() error    { return r.err }
 
 func (r *Reader) Close() error {
 	if r.br != nil {

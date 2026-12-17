@@ -1368,3 +1368,71 @@ func hasSnapshotFile(dir string) bool {
 	})
 	return found
 }
+
+func TestDropCollectionConcurrentCollectionWaitsForRemoval(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "drop-collection-race.csdb"), WithProvider(&mockProvider{dim: 8}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const name = "racing"
+	coll := db.Collection(name, WithBitWidth(2))
+	if coll.err != nil {
+		t.Fatal(coll.err)
+	}
+
+	// Keep close() from finishing until the concurrent Collection call reaches
+	// the registered dropping state.
+	coll.mu.Lock()
+	dropDone := make(chan error, 1)
+	go func() { dropDone <- db.DropCollection(name) }()
+
+	var dropping chan struct{}
+	deadline := time.After(5 * time.Second)
+	for {
+		db.mu.RLock()
+		dropping = db.dropping[name]
+		db.mu.RUnlock()
+		if dropping != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			coll.mu.Unlock()
+			t.Fatal("DropCollection did not register its in-progress removal")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	collectionDone := make(chan *Collection, 1)
+	go func() { collectionDone <- db.Collection(name, WithBitWidth(2)) }()
+	select {
+	case <-collectionDone:
+		coll.mu.Unlock()
+		t.Fatal("Collection returned before DropCollection finished removing the collection")
+	case <-time.After(10 * time.Millisecond):
+	}
+	coll.mu.Unlock()
+
+	select {
+	case err := <-dropDone:
+		if err != nil {
+			t.Fatalf("DropCollection: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DropCollection did not finish")
+	}
+	select {
+	case recreated := <-collectionDone:
+		if recreated == nil || recreated.err != nil {
+			t.Fatalf("Collection after drop = %#v", recreated)
+		}
+		if recreated == coll {
+			t.Fatal("Collection returned the collection being dropped")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Collection did not resume after DropCollection")
+	}
+}

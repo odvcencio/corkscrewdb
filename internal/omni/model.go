@@ -31,6 +31,8 @@ type Model struct {
 	scales      []float32
 	order       *orderPool
 	fingerprint [sha256.Size]byte
+	tokOnce     sync.Once
+	tok         *tokTables
 }
 
 type metadata struct {

@@ -18,11 +18,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	grpcapi "m31labs.dev/corkscrewdb/grpc"
 	"m31labs.dev/corkscrewdb/rawstore"
+	"m31labs.dev/corkscrewdb/replica"
 	walpkg "m31labs.dev/corkscrewdb/wal"
 )
 
 const (
 	defaultGRPCDialTimeout        = 5 * time.Second
+	defaultGRPCUnaryTimeout       = 30 * time.Second
 	defaultGRPCMaxMessage         = 256 << 20
 	defaultReplicaStreamHeartbeat = 2 * time.Second
 	// HTTP/2 flow-control windows: larger than the gRPC defaults
@@ -38,6 +40,10 @@ const (
 	// after this the server is force-stopped (see serveGRPC).
 	defaultGRPCGracefulStopTimeout = 5 * time.Second
 )
+
+func unaryCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), defaultGRPCUnaryTimeout)
+}
 
 type grpcClient struct {
 	conn   *grpcgo.ClientConn
@@ -1156,6 +1162,9 @@ func grpcStatusError(err error) error {
 	if errors.Is(err, ErrUnauthorized) {
 		return status.Error(codes.Unauthenticated, ErrUnauthorized.Error())
 	}
+	if errors.Is(err, replica.ErrPullTooOld) {
+		return status.Error(codes.OutOfRange, replica.ErrPullTooOld.Error())
+	}
 	// Raw-store failure modes carry distinct retry semantics for the follower:
 	// not-found is terminal (codes.NotFound), integrity-mismatch is retriable
 	// (codes.DataLoss).
@@ -1202,6 +1211,11 @@ func normalizeTransportError(err error) error {
 		return nil
 	case codes.Unauthenticated:
 		return ErrUnauthorized
+	case codes.OutOfRange:
+		if strings.Contains(strings.ToLower(st.Message()), "pull too old") {
+			return replica.ErrPullTooOld
+		}
+		return errors.New(st.Message())
 	case codes.FailedPrecondition:
 		return fmt.Errorf("%w: %s", ErrStaleEpoch, st.Message())
 	case codes.AlreadyExists:

@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"math"
 	"math/bits"
 	"sort"
 	"strconv"
@@ -305,7 +306,7 @@ func (mk *metaKeyIndex) numericValues() *numericValsCache {
 		if bs.Count() == 0 {
 			continue
 		}
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) {
 			pvs = append(pvs, pv{raw: v, f: f})
 		}
 	}
@@ -471,6 +472,9 @@ func (m *metaIndex) Match(filters []FilterOption) (matched *roaringBitset, total
 				lo, hi = float64(ilo), float64(ihi)
 			} else {
 				lo, hi = f.fMin, f.fMax
+				if math.IsNaN(lo) || math.IsNaN(hi) {
+					return newRoaringBitset(), totalLive
+				}
 			}
 			start := sort.SearchFloat64s(nc.nums, lo)
 			for i := start; i < len(nc.nums) && nc.nums[i] <= hi; i++ {

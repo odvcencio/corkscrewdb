@@ -429,11 +429,11 @@ func (m *Manager) processJob(ctx context.Context, job fileJob, remote map[string
 		return jobResult{entry: entry, skipped: true}, nil // unchanged since we pushed it
 	}
 	if _, exists := remote[job.key]; exists && !job.mutable && !known {
-		// Immutable object already in cold storage (pushed by a prior
-		// process): trust its name and skip the upload, but remember
-		// the local hash so a later in-place change is detected.
-		m.rememberPushed(job.key, hash)
-		return jobResult{entry: entry, skipped: true}, nil
+		// A reused immutable key may refer to stale content; confirm it.
+		if remoteHash, herr := m.remoteHash(ctx, job.key); herr == nil && remoteHash == hash {
+			m.rememberPushed(job.key, hash)
+			return jobResult{entry: entry, skipped: true}, nil
+		}
 	}
 	if _, exists := remote[job.key]; exists && job.mutable && !known {
 		// Mutable object from a prior process: compare remote SHA-256
@@ -845,42 +845,56 @@ func RestoreWithOptions(ctx context.Context, backend Backend, targetDir string, 
 // restoreOne downloads key to dest atomically and verifies it against the
 // manifest entry when one exists.
 func restoreOne(ctx context.Context, backend Backend, key, dest string, expected map[string]ManifestEntry) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
+	base := dest
+	for range strings.Split(filepath.ToSlash(key), "/") {
+		base = filepath.Dir(base)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".offload-restore-*")
+	root, err := os.OpenRoot(base)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
+	defer root.Close()
+	rel, err := filepath.Rel(base, dest)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(rel)
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpName := filepath.Join(dir, fmt.Sprintf(".offload-restore-%d", time.Now().UnixNano()))
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		_ = tmp.Close()
+		if !ok {
+			_ = root.Remove(tmpName)
+		}
+	}()
 	h := sha256.New()
 	if err := backendPull(ctx, backend, key, io.MultiWriter(tmp, h)); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
 		return fmt.Errorf("offload: restore %q: %w", key, err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("offload: restore %q: %w", key, err)
+		return err
 	}
 	size, _ := tmp.Seek(0, io.SeekCurrent)
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("offload: restore %q: %w", key, err)
+		return err
 	}
-	if want, ok := expected[key]; ok {
+	if want, exists := expected[key]; exists {
 		got := hex.EncodeToString(h.Sum(nil))
 		if got != want.SHA256 || size != want.Size {
-			_ = os.Remove(tmpName)
-			return fmt.Errorf("offload: restore %q: manifest verification failed (size %d want %d, sha256 %s want %s)",
-				key, size, want.Size, got, want.SHA256)
+			return fmt.Errorf("offload: restore %q: manifest verification failed (size %d want %d, sha256 %s want %s)", key, size, want.Size, got, want.SHA256)
 		}
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		_ = os.Remove(tmpName)
+	if err := root.Rename(tmpName, rel); err != nil {
 		return fmt.Errorf("offload: restore %q: %w", key, err)
 	}
+	ok = true
 	syncDirBestEffort(filepath.Dir(dest))
 	return nil
 }
@@ -943,43 +957,51 @@ func (b *FSBackend) PushContext(ctx context.Context, key string, reader io.Reade
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path, err := b.resolve(key)
+	name, err := b.resolve(key)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".offload-tmp-*")
+	rel, err := filepath.Rel(b.root, name)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := io.Copy(tmp, reader); err != nil {
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir := filepath.Dir(rel)
+	if err := root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpName := filepath.Join(dir, fmt.Sprintf(".offload-tmp-%d", time.Now().UnixNano()))
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		if !ok {
+			_ = root.Remove(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, reader); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := root.Rename(tmpName, rel); err != nil {
 		return err
 	}
-	syncDirBestEffort(dir)
+	ok = true
 	return nil
 }
 
@@ -1004,7 +1026,10 @@ func (b *FSBackend) ListContext(ctx context.Context, prefix string) ([]string, e
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".offload-tmp-") || strings.HasPrefix(d.Name(), ".offload-restore-") {
@@ -1035,11 +1060,20 @@ func (b *FSBackend) PullContext(ctx context.Context, key string, writer io.Write
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path, err := b.resolve(key)
+	name, err := b.resolve(key)
 	if err != nil {
 		return err
 	}
-	file, err := os.Open(path)
+	rel, err := filepath.Rel(b.root, name)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	file, err := root.Open(rel)
 	if err != nil {
 		return err
 	}
@@ -1094,11 +1128,20 @@ func (b *FSBackend) DeleteContext(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path, err := b.resolve(key)
+	name, err := b.resolve(key)
 	if err != nil {
 		return err
 	}
-	return os.Remove(path)
+	rel, err := filepath.Rel(b.root, name)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Remove(rel)
 }
 
 var (

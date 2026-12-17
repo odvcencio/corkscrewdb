@@ -3,6 +3,7 @@ package corkscrewdb
 import (
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -205,4 +206,32 @@ func itoa(i int) string {
 		b[pos] = '-'
 	}
 	return string(b[pos:])
+}
+
+func TestFreezeManifestSaveFailureRollsBackState(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "manifest-rollback.csdb"), WithProvider(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	path := db.path
+	db.path = filepath.Join(t.TempDir(), "missing-parent", "db")
+	defer func() { db.path = path }()
+	oldState, oldManifest := db.rebalance, db.manifest
+	if err := db.installFreeze(7, "coordinator", []ShardAssignment{{ID: "next", Owner: "owner", End: ^uint64(0)}}); err == nil {
+		t.Fatal("installFreeze succeeded without a manifest parent directory")
+	}
+	if !reflect.DeepEqual(db.rebalance, oldState) || !reflect.DeepEqual(db.manifest, oldManifest) {
+		t.Fatalf("installFreeze did not roll back state: state=%+v manifest=%+v", db.rebalance, db.manifest)
+	}
+	db.mu.Lock()
+	db.rebalance = rebalanceState{epoch: 8, coordinator: "coordinator", pending: []ShardAssignment{{ID: "pending", Owner: "owner", End: ^uint64(0)}}, phase: phasePrepared}
+	db.mu.Unlock()
+	oldState, oldManifest = db.rebalance, db.manifest
+	if err := db.commitEpoch(9); err == nil {
+		t.Fatal("commitEpoch succeeded without a manifest parent directory")
+	}
+	if !reflect.DeepEqual(db.rebalance, oldState) || !reflect.DeepEqual(db.manifest, oldManifest) {
+		t.Fatalf("commitEpoch did not roll back state: state=%+v manifest=%+v", db.rebalance, db.manifest)
+	}
 }

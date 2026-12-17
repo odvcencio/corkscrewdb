@@ -108,26 +108,32 @@ func (db *DB) checkEpoch(epoch uint64) error {
 // installFreeze records a FROZEN rebalance for epoch over the next (L1) layout,
 // persisting the coordinator address and phase durably so recovery can resolve
 // it. The current layout (L0) remains db.manifest.Shards until commit.
-func (db *DB) installFreeze(epoch uint64, coordinator string, next []ShardAssignment) {
+func (db *DB) installFreeze(epoch uint64, coordinator string, next []ShardAssignment) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	oldState, oldManifest := db.rebalance, db.manifest
 	db.rebalance.epoch = epoch
 	db.rebalance.coordinator = coordinator
 	db.rebalance.pending = cloneShardAssignments(next)
 	db.rebalance.phase = phaseFrozen
-	db.persistRebalanceLocked()
+	if err := db.persistRebalanceLocked(); err != nil {
+		db.rebalance, db.manifest = oldState, oldManifest
+		db.refreshRoutingLocked()
+		return err
+	}
+	return nil
 }
 
 // markPrepared transitions a frozen participant to PREPARED (it has pulled all
 // moving data) and persists the phase.
-func (db *DB) markPrepared() {
+func (db *DB) markPrepared() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.rebalance.phase == phaseIdle {
-		return
+		return nil
 	}
 	db.rebalance.phase = phasePrepared
-	db.persistRebalanceLocked()
+	return db.persistRebalanceLocked()
 }
 
 // commitEpoch durably records epoch as the committed floor (the linearization
@@ -140,11 +146,16 @@ func (db *DB) commitEpoch(epoch uint64) error {
 	if epoch <= db.manifest.RebalanceEpoch {
 		return ErrStaleEpoch
 	}
+	oldState, oldManifest := db.rebalance, db.manifest
 	db.manifest.RebalanceEpoch = epoch
 	db.manifest.PendingShards = cloneShardAssignments(db.rebalance.pending)
 	db.rebalance.phase = phaseCommitting
 	db.rebalance.epoch = epoch
-	db.persistRebalanceLocked()
+	if err := db.persistRebalanceLocked(); err != nil {
+		db.rebalance, db.manifest = oldState, oldManifest
+		db.refreshRoutingLocked()
+		return err
+	}
 	return nil
 }
 
@@ -153,9 +164,10 @@ func (db *DB) commitEpoch(epoch uint64) error {
 // a coordinator (abort if no commit record) from a participant (query the
 // coordinator). Does not install a key freeze — the coordinator only freezes if
 // it is also a loser.
-func (db *DB) installCoordinatorState(epoch uint64, next []ShardAssignment) {
+func (db *DB) installCoordinatorState(epoch uint64, next []ShardAssignment) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	oldState, oldManifest := db.rebalance, db.manifest
 	db.rebalance.epoch = epoch
 	db.rebalance.isCoordinator = true
 	db.rebalance.coordinator = db.localMemberIDLocked()
@@ -165,20 +177,25 @@ func (db *DB) installCoordinatorState(epoch uint64, next []ShardAssignment) {
 	if len(db.rebalance.pending) == 0 {
 		db.rebalance.pending = cloneShardAssignments(next)
 	}
-	db.persistRebalanceLocked()
+	if err := db.persistRebalanceLocked(); err != nil {
+		db.rebalance, db.manifest = oldState, oldManifest
+		db.refreshRoutingLocked()
+		return err
+	}
+	return nil
 }
 
 // clearRebalance returns to IDLE, clearing the freeze, pending layout, and
 // coordinator, and persisting the cleared state. The committed RebalanceEpoch
 // floor is preserved.
-func (db *DB) clearRebalance() {
+func (db *DB) clearRebalance() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.rebalance.phase = phaseIdle
 	db.rebalance.coordinator = ""
 	db.rebalance.isCoordinator = false
 	db.rebalance.pending = nil
-	db.persistRebalanceLocked()
+	return db.persistRebalanceLocked()
 }
 
 // persistRebalanceLocked mirrors db.rebalance into the manifest and persists it
@@ -187,7 +204,7 @@ func (db *DB) clearRebalance() {
 // (fsync). Caller holds db.mu. Every rebalance mutator funnels through here,
 // so the routing snapshot is refreshed here as well: the freeze phase and
 // pending layout it carries are exactly what isFrozenKey serves lock-free.
-func (db *DB) persistRebalanceLocked() {
+func (db *DB) persistRebalanceLocked() error {
 	db.manifest.RebalancePhase = db.rebalance.phase.String()
 	db.manifest.RebalanceCoordinator = db.rebalance.coordinator
 	db.manifest.RebalanceIsCoordinator = db.rebalance.isCoordinator
@@ -200,9 +217,7 @@ func (db *DB) persistRebalanceLocked() {
 		db.manifest.RebalanceInFlightEpoch = db.rebalance.epoch
 	}
 	db.refreshRoutingLocked()
-	// Best-effort persist: a save failure leaves the in-memory state intact;
-	// recovery falls back to the committed floor.
-	_ = db.saveManifestLocked()
+	return db.saveManifestLocked()
 }
 
 // rebalanceSnapshot returns a copy of the current rebalance state under the lock.

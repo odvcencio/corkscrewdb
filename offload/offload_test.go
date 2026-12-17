@@ -3,6 +3,8 @@ package offload
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -486,6 +488,91 @@ func TestFSBackendRejectsPathTraversal(t *testing.T) {
 	if err := b.Push("ok/nested.txt", bytes.NewReader([]byte("fine"))); err != nil {
 		t.Fatalf("safe push: %v", err)
 	}
+}
+
+func TestFSBackendAndRestoreRejectSymlinkEscape(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(victim, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	b := NewFSBackend(root)
+	var buf bytes.Buffer
+	if err := b.Pull("escape/victim", &buf); err == nil {
+		t.Fatal("Pull followed symlink outside backend root")
+	}
+	if err := b.Push("escape/victim", bytes.NewReader([]byte("overwrite"))); err == nil {
+		t.Fatal("Push followed symlink outside backend root")
+	}
+	if err := b.Delete("escape/victim"); err == nil {
+		t.Fatal("Delete followed symlink outside backend root")
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "safe" {
+		t.Fatalf("outside victim changed: %q err=%v", got, err)
+	}
+
+	remote := t.TempDir()
+	if err := NewFSBackend(remote).Push("collections/docs/wal/000001.wal", bytes.NewReader([]byte("remote"))); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(target, "collections")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := Restore(context.Background(), NewFSBackend(remote), target); err == nil {
+		t.Fatal("Restore followed target symlink outside restore root")
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "safe" {
+		t.Fatalf("restore changed outside victim: %q err=%v", got, err)
+	}
+}
+
+func TestManagerImmutableHashMismatchReuploads(t *testing.T) {
+	dbDir := writeTestDB(t)
+	local := filepath.Join(dbDir, "collections", "docs", "wal", "000001.wal")
+	content := []byte("replacement local bytes")
+	if err := os.WriteFile(local, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cold := t.TempDir()
+	backend := NewFSBackend(cold)
+	key := "collections/docs/wal/000001.wal"
+	if err := backend.Push(key, bytes.NewReader([]byte("stale remote bytes"))); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Config{Backend: backend, DBPath: dbDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.PushNow(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(cold, filepath.FromSlash(key)))
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("remote = %q err=%v, want replacement", got, err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(cold, ManifestKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man Manifest
+	if err := json.Unmarshal(manifest, &man); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(content)
+	for _, entry := range man.Objects {
+		if entry.Key == key {
+			if entry.SHA256 != hex.EncodeToString(want[:]) {
+				t.Fatalf("manifest SHA256 = %q want %x", entry.SHA256, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("manifest has no entry for %q", key)
 }
 
 func TestManagerStatsCounters(t *testing.T) {

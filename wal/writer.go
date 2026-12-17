@@ -63,6 +63,37 @@ func (w *Writer) ensureOpenLocked() error {
 		}
 		created = true
 	}
+	if info, statErr := os.Stat(w.path); statErr == nil && info.Size() > 0 {
+		r, err := NewReader(w.path)
+		if err != nil {
+			return err
+		}
+		for r.Next() {
+		}
+		validOffset := r.Offset()
+		scanErr := r.Err()
+		closeErr := r.Close()
+		if scanErr != nil {
+			return scanErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if validOffset < info.Size() {
+			if err := os.Truncate(w.path, validOffset); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(w.path, os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			err = f.Sync()
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err

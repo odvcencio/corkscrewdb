@@ -87,6 +87,7 @@ type CollectionView struct {
 	history         map[string][]Version
 	sparseSet       map[string]*SparseVector
 	sparseIdx       *sparseInvertedIndex // lazily built inverted index over sparseSet (multi.go)
+	sparseOnce      sync.Once
 	sparseEnabled   bool
 	autoBM25        bool
 	bm25            *bm25Index
@@ -2724,16 +2725,20 @@ func (c *Collection) putVector(id string, vector []float32, text string, metadat
 }
 
 func (c *Collection) validateVersionLocked(version Version) error {
+	return c.validateVersionForDimLocked(version, c.dim)
+}
+
+func (c *Collection) validateVersionForDimLocked(version Version, collectionDim int) error {
 	if version.Tombstone {
 		return nil
 	}
-	if c.dim == 0 && version.dim == 0 {
+	if collectionDim == 0 && version.dim == 0 {
 		return errors.New("corkscrewdb: collection dimension is required for dense versions")
 	}
-	if c.dim != 0 && version.dim != 0 && version.dim != c.dim {
-		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", version.dim, c.dim)
+	if collectionDim != 0 && version.dim != 0 && version.dim != collectionDim {
+		return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", version.dim, collectionDim)
 	}
-	dim := c.dim
+	dim := collectionDim
 	if dim == 0 {
 		dim = version.dim
 	}
@@ -3270,7 +3275,11 @@ func (c *Collection) persistSnapshot() error {
 		return c.db.pruneSnapshots(c.name, path)
 	}
 	// The snapshot is the durable full-state copy after pruning. Keep writers
-	// blocked between this clock check and the raw-store GC + WAL reset.
+	// blocked between this clock check and the WAL reset + raw-store GC.
+	if err := c.pruneWALLocked(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	if c.rawStoreEnabled && c.rawStore != nil {
 		// reachable = union(history RawHashes, post-snapshot-WAL RawHashes).
 		// Phase 1: single-writer under c.mu, MaxLamport == c.clock.Current(), so the
@@ -3282,10 +3291,6 @@ func (c *Collection) persistSnapshot() error {
 			c.mu.Unlock()
 			return err
 		}
-	}
-	if err := c.pruneWALLocked(); err != nil {
-		c.mu.Unlock()
-		return err
 	}
 	c.dirty = false
 	c.mu.Unlock()
@@ -3407,11 +3412,21 @@ func (c *Collection) loadImportedVersions(items []importedItem) error {
 	// Phase 1: validate and dedup. Items that duplicate an existing version, or
 	// an earlier item in this same batch, are skipped (no WAL, no apply).
 	pending := make([]importedItem, 0, len(items))
-	seen := make(map[string]map[[2]string]struct{})
+	batchDim := c.dim
 	for _, it := range items {
-		if err := c.validateVersionLocked(it.v); err != nil {
+		if !it.v.Tombstone && it.v.dim != 0 {
+			if batchDim == 0 {
+				batchDim = it.v.dim
+			} else if it.v.dim != batchDim {
+				return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", it.v.dim, batchDim)
+			}
+		}
+		if err := c.validateVersionForDimLocked(it.v, batchDim); err != nil {
 			return err
 		}
+	}
+	seen := make(map[string]map[[2]string]struct{})
+	for _, it := range items {
 		if c.importedVersionPresentLocked(it.id, it.v) {
 			continue
 		}
@@ -3498,6 +3513,19 @@ func (c *Collection) loadSnapshotVersions(items []importedItem) error {
 			c.mu.Unlock()
 		}
 	}()
+	batchDim := c.dim
+	for _, it := range items {
+		if !it.v.Tombstone && it.v.dim != 0 {
+			if batchDim == 0 {
+				batchDim = it.v.dim
+			} else if it.v.dim != batchDim {
+				return fmt.Errorf("corkscrewdb: vector dimension %d does not match collection dimension %d", it.v.dim, batchDim)
+			}
+		}
+		if err := c.validateVersionForDimLocked(it.v, batchDim); err != nil {
+			return err
+		}
+	}
 	if len(c.history) == 0 {
 		c.history = make(map[string][]Version, len(items))
 	}
@@ -3647,7 +3675,8 @@ func (c *Collection) DeleteByFilter(filters ...FilterOption) (int, error) {
 	if err := c.usable(); err != nil {
 		return 0, err
 	}
-	c.mu.RLock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ids := make([]string, 0)
 	for id, versions := range c.history {
 		if len(versions) == 0 {
@@ -3662,13 +3691,49 @@ func (c *Collection) DeleteByFilter(filters ...FilterOption) (int, error) {
 		}
 		ids = append(ids, id)
 	}
-	c.mu.RUnlock()
 	sort.Strings(ids)
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	if err := c.deleteBatch(ids); err != nil {
-		return 0, err
+	walEntries := make([]walpkg.Entry, 0, len(ids))
+	versions := make([]Version, 0, len(ids))
+	for _, id := range ids {
+		if c.db != nil && c.db.isFrozenKey(c.name, id) {
+			return 0, ErrRebalanceInProgress
+		}
+		latest := c.history[id][len(c.history[id])-1]
+		version := Version{
+			Text:         latest.Text,
+			Metadata:     cloneMetadata(latest.Metadata),
+			LamportClock: c.clock.Now(),
+			ActorID:      c.clock.ActorID(),
+			WallClock:    time.Now().UTC(),
+			Tombstone:    true,
+		}
+		versions = append(versions, version)
+		walEntries = append(walEntries, walpkg.Entry{
+			Kind:         walpkg.EntryTombstone,
+			CollectionID: c.name,
+			VectorID:     id,
+			Text:         version.Text,
+			Metadata:     cloneMetadata(version.Metadata),
+			LamportClock: version.LamportClock,
+			ActorID:      version.ActorID,
+			WallClock:    version.WallClock,
+		})
+	}
+	if c.wal != nil {
+		if err := c.wal.AppendBatch(walEntries); err != nil {
+			return 0, err
+		}
+	}
+	if c.db != nil && c.db.streamer != nil {
+		c.db.streamer.RecordBatch(c.name, toReplicaEntries(walEntries))
+	}
+	for i, id := range ids {
+		if _, err := c.applyVersionLocked(id, versions[i], true); err != nil {
+			return 0, err
+		}
 	}
 	return len(ids), nil
 }

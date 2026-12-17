@@ -143,3 +143,16 @@ func TestMetaIndexPushdownNewOps(t *testing.T) {
 		}
 	}
 }
+
+func TestMetaIndexNumericNaNExcluded(t *testing.T) {
+	m := newMetaIndex()
+	m.SetSlot(0, map[string]string{"score": "0.7"})
+	m.SetSlot(1, map[string]string{"score": "NaN"})
+	m.SetSlot(2, map[string]string{"score": "2.5"})
+
+	bs, _ := m.Match([]FilterOption{FilterRangeFloat("score", 0.5, 3.0)})
+	got := bs.Positions()
+	if len(got) != 2 || got[0] != 0 || got[1] != 2 {
+		t.Fatalf("rangeFloat with NaN present: got %v, want [0 2]", got)
+	}
+}

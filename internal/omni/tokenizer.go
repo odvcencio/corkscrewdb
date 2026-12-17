@@ -47,9 +47,7 @@ var asciiLower = func() (table [128]byte) {
 	return
 }()
 
-// tokTables holds per-model tokenizer lookups built once from the immutable
-// vocabulary. Ordered models carry theirs on orderPool (built in readOrder,
-// i.e. during Decode); orderless models use tokTablesCache.
+// per-model tokenizer lookups built once from the immutable vocabulary.
 type tokTables struct {
 	asciiPunct   [128]int32 // token ID for single-byte punctuation, else 1; -1 if not punctuation class
 	subvocab     map[string]int
@@ -57,7 +55,13 @@ type tokTables struct {
 	maxSubBytes  int
 }
 
-var tokTablesCache sync.Map // *Model -> *tokTables (orderless models only)
+func (m *Model) tokTablesFor() *tokTables {
+	if m.order != nil && m.order.tok != nil {
+		return m.order.tok
+	}
+	m.tokOnce.Do(func() { m.tok = buildTokTables(m.vocab) })
+	return m.tok
+}
 
 var wordBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }}
 
@@ -98,18 +102,6 @@ func buildTokTables(vocab map[string]int) *tokTables {
 		}
 	}
 	return t
-}
-
-func (m *Model) tokTablesFor() *tokTables {
-	if m.order != nil && m.order.tok != nil {
-		return m.order.tok
-	}
-	if v, ok := tokTablesCache.Load(m); ok {
-		return v.(*tokTables)
-	}
-	t := buildTokTables(m.vocab)
-	v, _ := tokTablesCache.LoadOrStore(m, t)
-	return v.(*tokTables)
 }
 
 func readVocabulary(data []byte, size int, coded bool) (map[string]int, error) {

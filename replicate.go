@@ -56,6 +56,9 @@ func (p *RPCPuller) PullEntries(req replica.PullRequest) (replica.PullResponse, 
 		MaxEntries: req.MaxEntries,
 	})
 	if err != nil {
+		if errors.Is(err, replica.ErrPullTooOld) {
+			return replica.PullResponse{Err: replica.ErrPullTooOld, TooOld: true}, nil
+		}
 		return replica.PullResponse{}, err
 	}
 	entries := make([]replica.Entry, len(resp.Entries))
@@ -112,7 +115,7 @@ func (p *RPCPuller) PullSnapshot(req replica.SnapshotRequest) (replica.SnapshotR
 }
 
 func (p *RPCPuller) StreamEntries(ctx context.Context, req replica.PullRequest, handle func(replica.PullResponse) error) error {
-	return p.remote.StreamEntries(ctx, RPCPullEntriesRequest{
+	err := p.remote.StreamEntries(ctx, RPCPullEntriesRequest{
 		Token:      req.Token,
 		Collection: req.Collection,
 		SinceClock: req.SinceClock,
@@ -128,6 +131,10 @@ func (p *RPCPuller) StreamEntries(ctx context.Context, req replica.PullRequest, 
 			HasMore:     resp.HasMore,
 		})
 	})
+	if errors.Is(err, replica.ErrPullTooOld) {
+		return handle(replica.PullResponse{Err: replica.ErrPullTooOld, TooOld: true})
+	}
+	return err
 }
 
 // DBApplier adapts a local DB to the replica.Applier interface for receiving

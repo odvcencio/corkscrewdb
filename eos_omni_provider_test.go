@@ -1,7 +1,10 @@
 package corkscrewdb
 
 import (
+	"container/list"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -86,5 +89,43 @@ func TestOpenDefaultOmniProvider(t *testing.T) {
 				t.Fatalf("expected nil provider on error, got %v", p)
 			}
 		})
+	}
+}
+
+func TestOmniFileCacheEvictsLeastRecentlyUsedAtCapacity(t *testing.T) {
+	omniFileCacheMu.Lock()
+	oldLRU, oldCache := omniFileCacheLRU, omniFileCache
+	omniFileCacheLRU = list.New()
+	omniFileCache = make(map[string]*list.Element)
+	omniFileCacheMu.Unlock()
+	t.Cleanup(func() {
+		omniFileCacheMu.Lock()
+		omniFileCacheLRU, omniFileCache = oldLRU, oldCache
+		omniFileCacheMu.Unlock()
+	})
+	data, err := defaultOmniEmbedderAssets.ReadFile(defaultOmniEmbedderAssetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "model.omni")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxOmniFileCacheEntries; i++ {
+		key := filepath.Join(dir, "fake-"+itoa(i))
+		el := omniFileCacheLRU.PushFront(&omniFileCacheEntry{modelPath: key})
+		omniFileCache[key] = el
+	}
+	if _, _, err := loadOmniFileCached(path); err != nil {
+		t.Fatal(err)
+	}
+	omniFileCacheMu.Lock()
+	defer omniFileCacheMu.Unlock()
+	if omniFileCacheLRU.Len() != maxOmniFileCacheEntries {
+		t.Fatalf("Omni cache length = %d, want max %d", omniFileCacheLRU.Len(), maxOmniFileCacheEntries)
+	}
+	if _, ok := omniFileCache[filepath.Join(dir, "fake-0")]; ok {
+		t.Fatal("least-recently-used Omni cache entry was not evicted")
 	}
 }

@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"container/list"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -281,5 +282,43 @@ func TestExtractCodeEntitiesASTCachePreservesSource(t *testing.T) {
 		if strings.TrimSpace(e.Source) == "" {
 			t.Fatalf("expected non-empty Source when includeSource=true at %d", i)
 		}
+	}
+}
+
+func TestASTCacheByteBudgetEvictsLeastRecentlyUsed(t *testing.T) {
+	astCache.Lock()
+	oldList, oldItems, oldBytes := astCache.ll, astCache.items, astCache.bytes
+	astCache.ll = list.New()
+	astCache.items = make(map[[32]byte]*list.Element)
+	astCache.bytes = 0
+	astCache.Unlock()
+	t.Cleanup(func() {
+		astCache.Lock()
+		astCache.ll, astCache.items, astCache.bytes = oldList, oldItems, oldBytes
+		astCache.Unlock()
+	})
+
+	// Four near-limit entries fit; adding a fifth exceeds the byte budget.
+	source := strings.Repeat("x", astCacheMaxBytes/4-256)
+	var keys [5][32]byte
+	for i := 0; i < 4; i++ {
+		keys[i][0] = byte(i + 1)
+		astCachePut(keys[i], []CodeEntity{{Source: source}})
+	}
+	if _, ok := astCacheGet(keys[0]); !ok {
+		t.Fatal("expected oldest entry to exist before refreshing its LRU position")
+	}
+	keys[4][0] = 5
+	astCachePut(keys[4], []CodeEntity{{Source: source}})
+	if _, ok := astCacheGet(keys[0]); !ok {
+		t.Fatal("recently used entry was evicted instead of the least-recently-used entry")
+	}
+	if _, ok := astCacheGet(keys[1]); ok {
+		t.Fatal("least-recently-used entry survived byte-budget eviction")
+	}
+	astCache.Lock()
+	defer astCache.Unlock()
+	if astCache.bytes > astCacheMaxBytes {
+		t.Fatalf("cache byte size = %d, exceeds budget %d", astCache.bytes, astCacheMaxBytes)
 	}
 }

@@ -198,7 +198,7 @@ func (h *AdminHandler) writeCollectionRecord(req createCollectionRequest) (colle
 	// read it from history[0] so future rewrites don't perturb it.
 	rec.CreatedHLC = history[0].LamportClock
 
-	if err := h.appendRegistry(req.Name); err != nil {
+	if err := h.appendRegistryLocked(req.Name); err != nil {
 		return collectionRecord{}, err
 	}
 	return rec, nil
@@ -217,12 +217,7 @@ func (e *adminInternalError) Error() string { return e.msg }
 // appendRegistry adds name to the registry entry (idempotent). The
 // registry is stored as a JSON array of strings in the agent-memory
 // collection. A missing registry is treated as empty.
-func (h *AdminHandler) appendRegistry(name string) error {
-	// Serialize the read-modify-write: two concurrent creates reading
-	// the same registry would otherwise both append and the second
-	// Put would clobber the first registration.
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *AdminHandler) appendRegistryLocked(name string) error {
 	coll := h.clients.WriteClient().Collection(systemCollectionName)
 	names, err := h.readRegistry()
 	if err != nil {
@@ -293,6 +288,8 @@ func (h *AdminHandler) handleCreateCollection(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	existing, found, err := h.readCollectionRecord(req.Name)
 	if err != nil {
 		h.logger.Printf("admin: read record: %v", err)

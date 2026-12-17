@@ -308,8 +308,8 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 		if err != nil {
 			return nil, err
 		}
-		if numNodes < 0 {
-			return nil, fmt.Errorf("corkscrewdb: hnsw layer %d node count negative %d", l, numNodes)
+		if numNodes < 0 || int(numNodes) > n {
+			return nil, fmt.Errorf("corkscrewdb: corrupt hnsw layer %d node count %d for %d nodes", l, numNodes, n)
 		}
 		lists := make([][]int32, numNodes)
 		// Stage per-node counts and the flat neighbour stream, then allocate the
@@ -330,6 +330,9 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 				v, err := rd.i32()
 				if err != nil {
 					return nil, err
+				}
+				if v < 0 || int(v) >= n {
+					return nil, fmt.Errorf("corkscrewdb: corrupt hnsw neighbor index %d", v)
 				}
 				flatNbrs = append(flatNbrs, v)
 			}
@@ -385,9 +388,7 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 	for level := range layers {
 		for _, neighbors := range layers[level] {
 			for _, dst := range neighbors {
-				if int(dst) >= 0 && int(dst) < n {
-					inboundCount[dst]++
-				}
+				inboundCount[dst]++
 			}
 		}
 	}
@@ -401,9 +402,7 @@ func loadHNSWFile(path string, flat *index, params HNSWParams) (*hnswIndex, erro
 	for level := range h.layers {
 		for node := range h.layers[level] {
 			for _, dst := range h.layers[level][node] {
-				if int(dst) < n {
-					h.inbound[dst] = append(h.inbound[dst], int32(node))
-				}
+				h.inbound[dst] = append(h.inbound[dst], int32(node))
 			}
 		}
 	}

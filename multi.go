@@ -193,6 +193,7 @@ func (c *Collection) SearchMulti(q MultiQuery, k int) ([]SearchResult, error) {
 
 	fused := fuseMultiRankings(q.Fusion, denseRanking, sparseRanking, bm25Ranking, sparsePresent, bm25Present, fuseK)
 	if rerankActive && len(fused) > 0 {
+		fused = cloneFusedMetadata(fused)
 		reranked, err := activeReranker.Rerank(q.Text, fused)
 		if err != nil {
 			return nil, err
@@ -612,9 +613,9 @@ func (v *CollectionView) SearchMulti(q MultiQuery, k int) ([]SearchResult, error
 			latest := versions[len(versions)-1]
 			return latest.Text, latest.Metadata, latest.LamportClock
 		}
-		if v.sparseIdx == nil {
+		v.sparseOnce.Do(func() {
 			v.sparseIdx = newSparseInvertedIndex(v.sparseSet)
-		}
+		})
 		sparseRanking = v.sparseIdx.search(q.Sparse, depth, accept, hydrate)
 	}
 

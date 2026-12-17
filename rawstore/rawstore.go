@@ -81,6 +81,7 @@ type Store struct {
 	activeNum int
 	activeSz  int64
 	readOnly  bool
+	closed    bool
 	dirty     bool // active segment has bytes not yet fsynced
 
 	qmu     sync.Mutex
@@ -131,13 +132,15 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	var lastValidOffset int64
 	for _, num := range segs {
-		if err := s.scanSegment(num); err != nil {
+		lastValidOffset, err = s.scanSegment(num)
+		if err != nil {
 			s.closeReadFDsLocked()
 			return nil, err
 		}
 	}
-	if err := s.openActive(segs); err != nil {
+	if err := s.openActive(segs, lastValidOffset); err != nil {
 		s.closeReadFDsLocked()
 		return nil, err
 	}
@@ -154,7 +157,7 @@ func OpenReadOnly(dir string) (*Store, error) {
 		return nil, err
 	}
 	for _, num := range segs {
-		if err := s.scanSegment(num); err != nil {
+		if _, err := s.scanSegment(num); err != nil {
 			s.closeReadFDsLocked()
 			return nil, err
 		}
@@ -162,7 +165,7 @@ func OpenReadOnly(dir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) openActive(segs []int) error {
+func (s *Store) openActive(segs []int, lastValidOffset int64) error {
 	num := 1
 	if len(segs) > 0 {
 		num = segs[len(segs)-1]
@@ -178,6 +181,21 @@ func (s *Store) openActive(segs []int) error {
 		_ = f.Close()
 		return err
 	}
+	if len(segs) > 0 && lastValidOffset < info.Size() {
+		if err := f.Truncate(lastValidOffset); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		info, err = f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if info.Size() == 0 {
 		if err := writeSegmentHeader(f); err != nil {
 			_ = f.Close()
@@ -189,8 +207,6 @@ func (s *Store) openActive(segs []int) error {
 		}
 		info, _ = f.Stat()
 	}
-	// A brand-new segment's directory entry must be fsynced so the filename
-	// survives a crash; one dir-fsync per creation, never per append.
 	if created {
 		if err := fsyncDir(s.dir); err != nil {
 			_ = f.Close()
@@ -203,28 +219,28 @@ func (s *Store) openActive(segs []int) error {
 	return nil
 }
 
-func (s *Store) scanSegment(num int) error {
+func (s *Store) scanSegment(num int) (int64, error) {
 	f, err := os.Open(segmentPath(s.dir, num))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return err
+		return 0, err
 	}
 	fileSize := info.Size()
 	var segHdr [headerLen]byte
 	if _, err := f.ReadAt(segHdr[:], 0); err != nil {
 		_ = f.Close()
 		if errors.Is(err, io.EOF) {
-			return ErrRVSFormat
+			return 0, ErrRVSFormat
 		}
-		return err
+		return 0, err
 	}
 	if err := checkSegmentHeader(segHdr[:]); err != nil {
 		_ = f.Close()
-		return err
+		return 0, err
 	}
 	if s.index == nil {
 		s.index = make(map[[32]byte]location)
@@ -234,6 +250,7 @@ func (s *Store) scanSegment(num int) error {
 	}
 	// One reused frame-header buffer for the whole scan: ReadAt at an explicit
 	// offset avoids a Seek per frame and keeps the buffer off the heap.
+	validOffset := int64(headerLen)
 	var hdr [frameHeaderLen]byte
 	offset := int64(headerLen)
 	for {
@@ -254,11 +271,15 @@ func (s *Store) scanSegment(num int) error {
 		}
 		s.index[key] = location{segment: num, offset: offset, valLen: valLen}
 		offset += frameHeaderLen + int64(valLen)
+		validOffset = offset
 	}
 	// Retain this read-only handle as the cached pread FD for the segment;
 	// ReadAt ignores any file position.
+	if num == s.activeNum {
+		s.activeSz = validOffset
+	}
 	s.readFDs[num] = f
-	return nil
+	return validOffset, nil
 }
 
 func keyArray(key []byte) ([32]byte, bool) {
@@ -348,6 +369,10 @@ func (s *Store) commit(raws [][]byte) ([][]byte, error) {
 	// Dedup fast path under RLock: blobs already indexed cost no write.
 	needed := make([]int, 0, len(raws))
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, os.ErrClosed
+	}
 	for i := range sums {
 		if _, ok := s.index[sums[i]]; ok {
 			s.dedups.Add(1)
@@ -425,6 +450,13 @@ func (s *Store) submitPut(pw *pendingPut) error {
 func (s *Store) commitBatch(batch []*pendingPut) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		s.failAll(batch, os.ErrClosed)
+		return
+	}
 
 	type published struct {
 		key [32]byte
@@ -956,6 +988,7 @@ func (s *Store) Close() error {
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	var firstErr error
 	if s.active != nil {
 		if s.dirty {

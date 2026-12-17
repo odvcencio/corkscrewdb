@@ -29,6 +29,18 @@ func buildScorerCorpus(t testing.TB, dim, bits int, seed int64, n int) (*turboqu
 	return qz, corpus
 }
 
+func TestScoredHitTieBreak(t *testing.T) {
+	h := &scoredHitHeap{}
+	pushHit(h, 2, 7, 1)
+	pushHit(h, 2, 5, 1)
+	pushHit(h, 2, 3, 1)
+	out := append([]ScoredHit(nil), (*h)...)
+	sortScoredHits(out)
+	if len(out) != 2 || out[0].Index != 3 || out[1].Index != 5 {
+		t.Fatalf("tie ordering = %+v, want indices [3 5]", out)
+	}
+}
+
 func TestScoreTopKMultiEqualsSingle(t *testing.T) {
 	dim := 16
 	// Cover unrolled 1-4 and generic N>4 query batch sizes, plus a non-LUT width (3).

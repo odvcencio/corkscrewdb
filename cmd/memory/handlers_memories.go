@@ -144,6 +144,10 @@ func (h *MemoriesHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := strings.TrimSpace(req.ID)
+	if strings.HasPrefix(id, "__admin/") {
+		h.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	if id == "" {
 		generated, err := newEntryID()
 		if err != nil {
@@ -191,6 +195,10 @@ func (h *MemoriesHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if collection == "" || id == "" {
 		h.writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if strings.HasPrefix(id, "__admin/") {
+		h.writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 
@@ -243,6 +251,14 @@ func (h *MemoriesHandler) handleVersions(w http.ResponseWriter, r *http.Request)
 		h.writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	if strings.HasPrefix(id, "__admin/") {
+		h.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if strings.HasPrefix(id, "__admin/") {
+		h.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 
 	db := h.clients.ReadClient(staleReadOK(r))
 	coll := db.Collection(collection)
@@ -274,6 +290,10 @@ func (h *MemoriesHandler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if collection == "" || id == "" {
 		h.writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if strings.HasPrefix(id, "__admin/") {
+		h.writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 

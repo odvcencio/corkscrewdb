@@ -1,6 +1,7 @@
 package corkscrewdb
 
 import (
+	"errors"
 	"net"
 	"path/filepath"
 	"testing"
@@ -278,4 +279,86 @@ func TestReplicationStreamingFollowerReceivesLiveWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Fatalf("stream follower did not receive live write: %+v", history)
+}
+
+func TestReplicationGRPCPullTooOldCatchesUpFromSnapshot(t *testing.T) {
+	const entryCount = 6
+	primaryDB, err := Open(filepath.Join(t.TempDir(), "primary-too-old.csdb"), WithProvider(&mockProvider{dim: 16}), WithToken("secret"), WithReplicationMaxEntries(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primaryDB.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go primaryDB.Serve(listener)
+	for i := 0; i < entryCount; i++ {
+		id := "doc-too-old-" + itoa(i)
+		if err := primaryDB.Collection("docs", WithBitWidth(2)).Put(id, Entry{Text: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantClock := primaryDB.Collection("docs").clock.Current()
+	pr := primaryDB.streamer.Pull("docs", 0, 1000)
+	if !errors.Is(pr.Err, replica.ErrPullTooOld) {
+		t.Fatalf("local streamer response = %+v, want ErrPullTooOld", pr)
+	}
+	client, err := Connect(listener.Addr().String(), WithToken("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	puller, err := NewRPCPuller(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := puller.PullEntries(replica.PullRequest{Collection: "docs", SinceClock: 0, MaxEntries: 1000})
+	if err != nil {
+		t.Fatalf("gRPC PullEntries returned transport error: %v", err)
+	}
+	if !errors.Is(response.Err, replica.ErrPullTooOld) || !response.TooOld {
+		t.Fatalf("gRPC PullEntries response = %+v, want ErrPullTooOld and TooOld", response)
+	}
+	followerDB, err := Open(filepath.Join(t.TempDir(), "follower-too-old.csdb"), WithProvider(&mockProvider{dim: 16}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer followerDB.Close()
+	applier, err := NewDBApplier(followerDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower, err := replica.NewFollower(replica.FollowerConfig{Collection: "docs", Applier: applier, Puller: puller, Interval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower.Start()
+	defer follower.Stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		stats := follower.Stats()
+		if stats.CatchUps > 0 && stats.LastClock >= wantClock {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stats := follower.Stats()
+	if stats.TooOld == 0 || stats.CatchUps == 0 {
+		t.Fatalf("follower stats = %+v, want too-old response and snapshot catch-up", stats)
+	}
+	if stats.LastClock != wantClock {
+		t.Fatalf("follower last clock = %d, want %d", stats.LastClock, wantClock)
+	}
+	for i := 0; i < entryCount; i++ {
+		id := "doc-too-old-" + itoa(i)
+		history, err := followerDB.Collection("docs").History(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(history) != 1 || history[0].Text != id {
+			t.Fatalf("follower history for %q = %+v, want exactly one snapshot entry", id, history)
+		}
+	}
 }

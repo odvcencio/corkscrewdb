@@ -47,7 +47,6 @@ func (db *DB) RebalanceShards(shards ...ShardAssignment) error {
 	return db.pruneUnownedData(normalized)
 }
 
-// OrchestrateRebalance coordinates a cluster-wide rebalance with the 2PC
 // protocol (§5.2-§5.4):
 //
 //	Freeze (all losers install a range freeze + ACK)
@@ -66,6 +65,10 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 	if db == nil {
 		return errors.New("corkscrewdb: nil database")
 	}
+	if !db.rebalanceOrchestrateMu.TryLock() {
+		return ErrRebalanceInProgress
+	}
+	defer db.rebalanceOrchestrateMu.Unlock()
 	if db.remote != nil {
 		return errors.New("corkscrewdb: remote clients cannot orchestrate rebalances")
 	}
@@ -98,7 +101,9 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 
 	// Durably record that this node is driving epoch for L1 (before any peer
 	// RPC) so a crash mid-flight is recoverable as a coordinator-abort.
-	db.installCoordinatorState(epoch, l1)
+	if err := db.installCoordinatorState(epoch, l1); err != nil {
+		return err
+	}
 
 	losers, gainers := db.rebalanceRoles(l0, l1)
 
@@ -121,9 +126,8 @@ func (db *DB) OrchestrateRebalance(shards ...ShardAssignment) error {
 		frozen = append(frozen, target)
 	}
 	if freezeErr != nil {
-		// Roll back every loser that froze (including the coordinator if it
-		// froze locally), then surface the error.
-		db.abortAll(frozen, epoch)
+		// Abort every candidate loser, including those whose Freeze failed.
+		db.abortAll(losers, epoch)
 		return freezeErr
 	}
 
@@ -485,8 +489,7 @@ func (db *DB) freezeRebalanceShards(epoch uint64, coordinator string, next []Sha
 	if err != nil {
 		return err
 	}
-	db.installFreeze(epoch, coordinator, normalized)
-	return nil
+	return db.installFreeze(epoch, coordinator, normalized)
 }
 
 // pullRebalanceShards runs the local gainer pull sub-phase: it pulls every
@@ -505,7 +508,9 @@ func (db *DB) pullRebalanceShards(epoch uint64, coordinator string, next []Shard
 	// the pending layout installed so isFrozenKey is well-defined during pull.
 	st := db.rebalanceSnapshot()
 	if st.phase == phaseIdle || st.epoch != epoch {
-		db.installFreeze(epoch, coordinator, normalized)
+		if err := db.installFreeze(epoch, coordinator, normalized); err != nil {
+			return err
+		}
 	}
 	oldShards := db.shardAssignments()
 	oldMembers := db.legacyShardMembers()
@@ -514,8 +519,7 @@ func (db *DB) pullRebalanceShards(epoch uint64, coordinator string, next []Shard
 			return err
 		}
 	}
-	db.markPrepared()
-	return nil
+	return db.markPrepared()
 }
 
 // resolveRebalanceDecision is the coordinator's answer to a recovered

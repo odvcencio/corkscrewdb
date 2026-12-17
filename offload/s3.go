@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -545,16 +546,38 @@ type pushOptions struct {
 // single PUT; larger payloads use multipart upload with a single reusable
 // part buffer (no per-part double-buffering).
 func (s *xmlObjectStore) push(ctx context.Context, key string, reader io.Reader, opts pushOptions) error {
-	buf := make([]byte, s.partSize)
+	initial := int64(64 << 10)
+	if initial > s.partSize {
+		initial = s.partSize
+	}
+	if statter, ok := reader.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if info, err := statter.Stat(); err == nil && info.Size() >= 0 && info.Size() < s.partSize {
+			initial = info.Size() + 1
+			if initial < 512 {
+				initial = 512
+			}
+		}
+	}
+	buf := make([]byte, int(initial))
 	n, err := io.ReadFull(reader, buf)
-	switch {
-	case err == io.EOF || err == io.ErrUnexpectedEOF:
-		// Entire object fits in one PUT.
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
 		return s.putObject(ctx, key, buf[:n], s.metaHeaders(opts))
-	case err != nil:
+	}
+	if err != nil {
 		return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, err)
 	}
-	// Buffer full: probe for more data with a 1-byte read. If none, one PUT.
+	if int64(len(buf)) < s.partSize {
+		full := make([]byte, int(s.partSize))
+		copy(full, buf)
+		more, rerr := io.ReadFull(reader, full[len(buf):])
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, rerr)
+		}
+		buf = full[:len(buf)+more]
+		if len(buf) < int(s.partSize) {
+			return s.putObject(ctx, key, buf, s.metaHeaders(opts))
+		}
+	}
 	var probe [1]byte
 	pn, perr := io.ReadFull(reader, probe[:])
 	if pn == 0 {
@@ -566,9 +589,7 @@ func (s *xmlObjectStore) push(ctx context.Context, key string, reader io.Reader,
 	if perr != nil && perr != io.EOF && perr != io.ErrUnexpectedEOF {
 		return fmt.Errorf("offload: %s: read %q: %w", s.kind, key, perr)
 	}
-	// Multipart: the probe byte is prepended to the remainder of the stream.
-	rest := io.MultiReader(bytes.NewReader(probe[:pn]), reader)
-	return s.pushMultipart(ctx, key, rest, buf, opts)
+	return s.pushMultipart(ctx, key, io.MultiReader(bytes.NewReader(probe[:pn]), reader), buf, opts)
 }
 
 // metaHeaders turns opts into request headers, including the user metadata.

@@ -1394,3 +1394,72 @@ func TestFactoryTruncateRunesUTF8Safe(t *testing.T) {
 		t.Fatalf("short prefix = %q", got)
 	}
 }
+
+func TestLoadVersionBatchesValidateAtomically(t *testing.T) {
+	db, err := Open(t.TempDir(), WithProvider(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	source4 := db.Collection("source4", WithBitWidth(2))
+	source8 := db.Collection("source8", WithBitWidth(2))
+	if err := source4.PutVector("v4", []float32{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source8.PutVector("v8", []float32{1, 0, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	source4.mu.RLock()
+	v4 := cloneVersion(source4.history["v4"][0])
+	source4.mu.RUnlock()
+	source8.mu.RLock()
+	v8 := cloneVersion(source8.history["v8"][0])
+	source8.mu.RUnlock()
+
+	loaders := []struct {
+		name string
+		load func(*Collection, []importedItem) error
+	}{
+		{name: "imported", load: (*Collection).loadImportedVersions},
+		{name: "snapshot", load: (*Collection).loadSnapshotVersions},
+	}
+	cases := []struct {
+		name  string
+		items func() []importedItem
+	}{
+		{name: "mixed dimensions", items: func() []importedItem {
+			return []importedItem{{id: "first", v: v4}, {id: "second", v: v8}}
+		}},
+		{name: "invalid later item", items: func() []importedItem {
+			invalid := cloneVersion(v4)
+			invalid.Quantized = nil
+			return []importedItem{{id: "first", v: v4}, {id: "second", v: invalid}}
+		}},
+	}
+
+	for _, loader := range loaders {
+		for _, tc := range cases {
+			t.Run(loader.name+"/"+tc.name, func(t *testing.T) {
+				coll := db.Collection("target-"+loader.name+"-"+strings.ReplaceAll(tc.name, " ", "-"), WithBitWidth(2))
+				if coll.err != nil {
+					t.Fatal(coll.err)
+				}
+				walDir := filepath.Join(db.path, "collections", coll.name, "wal")
+				walBefore := totalWALBytes(t, walDir)
+				if err := loader.load(coll, tc.items()); err == nil {
+					t.Fatal("invalid batch unexpectedly succeeded")
+				}
+				if got := totalWALBytes(t, walDir); got != walBefore {
+					t.Fatalf("WAL bytes = %d, want unchanged at %d", got, walBefore)
+				}
+				coll.mu.RLock()
+				historyLen, dim := len(coll.history), coll.dim
+				coll.mu.RUnlock()
+				if historyLen != 0 || dim != 0 {
+					t.Fatalf("partial state after invalid batch: history entries=%d dim=%d", historyLen, dim)
+				}
+			})
+		}
+	}
+}

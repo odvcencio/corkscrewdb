@@ -1135,6 +1135,12 @@ func (s *transportServer) pullEntries(req RPCPullEntriesRequest) (RPCPullEntries
 		return RPCPullEntriesResponse{}, errStreamerUnavailable
 	}
 	pr := s.db.streamer.Pull(req.Collection, req.SinceClock, req.MaxEntries)
+	if pr.Err != nil {
+		return RPCPullEntriesResponse{}, pr.Err
+	}
+	if pr.TooOld {
+		return RPCPullEntriesResponse{}, replica.ErrPullTooOld
+	}
 	return toRPCPullEntriesResponse(pr), nil
 }
 
@@ -1149,6 +1155,12 @@ func (s *transportServer) pullEntriesBlocking(ctx context.Context, req RPCPullEn
 		ctx = context.Background()
 	}
 	pr := s.db.streamer.PullBlockingContext(ctx, req.Collection, req.SinceClock, req.MaxEntries, wait)
+	if pr.Err != nil {
+		return RPCPullEntriesResponse{}, pr.Err
+	}
+	if pr.TooOld {
+		return RPCPullEntriesResponse{}, replica.ErrPullTooOld
+	}
 	return toRPCPullEntriesResponse(pr), nil
 }
 

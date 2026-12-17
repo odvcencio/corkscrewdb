@@ -66,6 +66,31 @@ func postMemory(t *testing.T, h *MemoriesHandler, agent string, body any) (*http
 	return rec, out
 }
 
+func TestMemoriesHandlers_ReservedIDsForbidden(t *testing.T) {
+	h := newMemoriesHandler(t)
+	for _, id := range []string{"__admin/registry", "__admin/collections/x"} {
+		rec, _ := postMemory(t, h, "birch", map[string]any{"collection": "agent-memory", "id": id, "text": "no"})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("POST %s status=%d want 403", id, rec.Code)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodDelete} {
+			req := httptest.NewRequest(method, "/memories/agent-memory/x", nil)
+			req.SetPathValue("collection", "agent-memory")
+			req.SetPathValue("id", id)
+			req = withAgent(req, "birch")
+			resp := httptest.NewRecorder()
+			if method == http.MethodGet {
+				h.handleGet(resp, req)
+			} else {
+				h.handleDelete(resp, req)
+			}
+			if resp.Code != http.StatusForbidden {
+				t.Errorf("%s %s status=%d want 403", method, id, resp.Code)
+			}
+		}
+	}
+}
+
 func TestMemoriesHandlers_PostAutoID(t *testing.T) {
 	h := newMemoriesHandler(t)
 	rec, body := postMemory(t, h, "birch", map[string]any{

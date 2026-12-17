@@ -60,6 +60,68 @@ func TestPutGetDedupReopen(t *testing.T) {
 	}
 }
 
+func TestStoreTruncatesTornTrailingFrameOnReopen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valueA := floatBytes(1, 2, 3)
+	keyA, err := s.Put(valueA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(segmentPath(dir, 1), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, keyLen+2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valueB := floatBytes(4, 5, 6)
+	keyB, err := s.Put(valueB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, item := range []struct{ key, value []byte }{{keyA, valueA}, {keyB, valueB}} {
+		got, err := s.Get(item.key)
+		if err != nil || !bytes.Equal(got, item.value) {
+			t.Fatalf("Get(%x) = %x, %v; want %x", item.key, got, err, item.value)
+		}
+	}
+}
+
+func TestStorePutAfterCloseReturnsErrClosed(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(floatBytes(1, 2)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Put after Close err = %v, want os.ErrClosed", err)
+	}
+}
+
 func TestGetDetectsCorruption(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)

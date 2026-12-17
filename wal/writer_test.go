@@ -48,6 +48,62 @@ func TestWriterAppendAndReaderReplay(t *testing.T) {
 	}
 }
 
+func TestWriterTruncatesTornTrailingFrameOnReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "000001.wal")
+	w, err := NewWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := Entry{Kind: EntryPut, CollectionID: "docs", VectorID: "before", LamportClock: 1}
+	if err := w.Append(before); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn, err := (Entry{Kind: EntryPut, CollectionID: "docs", VectorID: "torn", LamportClock: 2}).appendBinary(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(torn[:len(torn)-1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = NewWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := Entry{Kind: EntryPut, CollectionID: "docs", VectorID: "after", LamportClock: 2}
+	if err := w.Append(after); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var ids []string
+	for r.Next() {
+		ids = append(ids, r.Entry().VectorID)
+	}
+	if err := r.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != before.VectorID || ids[1] != after.VectorID {
+		t.Fatalf("replayed vector IDs = %v, want [%s %s]", ids, before.VectorID, after.VectorID)
+	}
+}
+
 func TestWriterCreatesFileOnFirstAppend(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.wal")

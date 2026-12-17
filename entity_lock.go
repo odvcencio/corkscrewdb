@@ -95,16 +95,19 @@ type cachedEntityParser struct {
 
 // astCacheMax bounds the content-hash AST extraction cache.
 const astCacheMax = 256
+const astCacheMaxBytes = 16 << 20
 
 type astCacheEntry struct {
 	key      [32]byte
 	entities []CodeEntity
+	size     int
 }
 
 var astCache = struct {
 	sync.Mutex
 	ll    *list.List
 	items map[[32]byte]*list.Element
+	bytes int
 }{ll: list.New(), items: make(map[[32]byte]*list.Element)}
 
 func astCacheKey(filePath string, src []byte) [32]byte {
@@ -131,17 +134,27 @@ func astCacheGet(k [32]byte) ([]CodeEntity, bool) {
 func astCachePut(k [32]byte, ents []CodeEntity) {
 	astCache.Lock()
 	defer astCache.Unlock()
-	if el, ok := astCache.items[k]; ok {
-		astCache.ll.MoveToFront(el)
-		el.Value.(*astCacheEntry).entities = ents
+	size := len(ents) * 128
+	for _, ent := range ents {
+		size += len(ent.Key) + len(ent.Kind) + len(ent.Name) + len(ent.QualifiedName) + len(ent.NodeType) + len(ent.Language) + len(ent.FilePath) + len(ent.Source)
+	}
+	if size > astCacheMaxBytes/4 {
 		return
 	}
-	el := astCache.ll.PushFront(&astCacheEntry{key: k, entities: ents})
+	if el, ok := astCache.items[k]; ok {
+		astCache.bytes -= el.Value.(*astCacheEntry).size
+		astCache.ll.Remove(el)
+		delete(astCache.items, k)
+	}
+	el := astCache.ll.PushFront(&astCacheEntry{key: k, entities: ents, size: size})
 	astCache.items[k] = el
-	for astCache.ll.Len() > astCacheMax {
+	astCache.bytes += size
+	for astCache.ll.Len() > astCacheMax || astCache.bytes > astCacheMaxBytes {
 		back := astCache.ll.Back()
+		entry := back.Value.(*astCacheEntry)
+		astCache.bytes -= entry.size
 		astCache.ll.Remove(back)
-		delete(astCache.items, back.Value.(*astCacheEntry).key)
+		delete(astCache.items, entry.key)
 	}
 }
 

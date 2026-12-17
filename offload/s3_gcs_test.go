@@ -533,6 +533,37 @@ func TestS3DefaultsAndPartSizeClamp(t *testing.T) {
 
 // ---------- S3 tests ----------
 
+func TestXMLObjectStorePushSmallObject(t *testing.T) {
+	payload := []byte("small xml object payload")
+	var puts int
+	var gotBody []byte
+	var gotSHA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("method = %s, want PUT", r.Method)
+		}
+		puts++
+		gotBody, _ = io.ReadAll(r.Body)
+		gotSHA = r.Header.Get("x-amz-meta-sha256")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	b, err := NewS3Backend(S3Config{Bucket: "bkt", Endpoint: srv.URL, ForcePathStyle: true, PartSize: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.push(context.Background(), "small", bytes.NewReader(payload), pushOptions{meta: map[string]string{"sha256": sha256Hex(payload)}}); err != nil {
+		t.Fatal(err)
+	}
+	if puts != 1 || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("PUTs=%d body=%q", puts, gotBody)
+	}
+	want := sha256.Sum256(payload)
+	if gotSHA != hex.EncodeToString(want[:]) {
+		t.Fatalf("sha256 metadata = %q want %x", gotSHA, want)
+	}
+}
+
 func TestS3SigV4SessionTokenAndRange(t *testing.T) {
 	f := newFakeStore(1000, true, "AKIDEXAMPLE", "secret-example")
 	srv := newFakeServer(t, f)
